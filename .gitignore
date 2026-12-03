@@ -1,0 +1,27 @@
+# dependencies
+node_modules/
+/frontend/.pnp*
+
+# compiled output
+/backend/dist/
+/frontend/dist/
+/frontend/tmp/
+*.tsbuildinfo
+
+# environment (frontend/.env.development is meant to be committed)
+/backend/**/.env
+/backend/**/.env.*
+!/backend/**/.env.example
+*.local
+
+# caches, coverage and logs
+.eslintcache
+/frontend/coverage/
+*.log
+npm-debug.log*
+
+# broccoli-debug
+/frontend/DEBUG/
+
+# misc
+.DS_Store
