@@ -1,0 +1,36 @@
+name: whiteboard
+
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: whiteboard
+      POSTGRES_PASSWORD: whiteboard
+      POSTGRES_DB: whiteboard
+    ports:
+      - '127.0.0.1:5432:5432'
+    volumes:
+      - db-data:/var/lib/postgresql
+    healthcheck:
+      &healthcheck # TCP, because the image's setup phase already answers on the socket.
+      test: ['CMD', 'pg_isready', '-h', '127.0.0.1', '-U', 'whiteboard']
+      interval: 1s
+      timeout: 3s
+      retries: 60
+
+  # Recreated, empty, by every `npm test`.
+  test-db:
+    profiles: ['test']
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: whiteboard
+      POSTGRES_PASSWORD: whiteboard
+      POSTGRES_DB: whiteboard
+    ports:
+      - '127.0.0.1:5433:5432'
+    tmpfs:
+      - /var/lib/postgresql
+    healthcheck: *healthcheck
+
+volumes:
+  db-data:

@@ -60,4 +60,19 @@ function setupTest(hooks: NestedHooks, options?: SetupTestOptions) {
   // Additional setup for unit tests can be done here.
 }
 
-export { setupApplicationTest, setupRenderingTest, setupTest };
+/**
+ * For lookups a test relies on, so a missing one fails with a clear message,
+ * e.g. `present(find(CANVAS), 'the canvas')`.
+ *
+ * @param value - what was looked up
+ * @param description - what it is
+ * @returns it, unless it's `null` or `undefined`, when it throws
+ */
+function present<T>(value: T | null | undefined, description: string): T {
+  if (value === null || value === undefined) {
+    throw new Error(`Expected ${description} to be present`);
+  }
+  return value;
+}
+
+export { present, setupApplicationTest, setupRenderingTest, setupTest };

@@ -1,0 +1,388 @@
+import { find, triggerEvent, triggerKeyEvent } from '@ember/test-helpers';
+import { present } from 'whiteboard-frontend/tests/helpers';
+
+// Pointer helpers for drawing on a drawing editor's `svg[data-drawing]`.
+
+const DRAWING = 'svg[data-drawing]';
+
+/**
+ * Maps drawing units to client coordinates with the drawing's current screen
+ * matrix, which accounts for the test container's 0.5 scale.
+ *
+ * @param svg - the drawing
+ * @param x - the x coordinate
+ * @param y - the y coordinate
+ * @returns the client coordinates
+ */
+export function client(svg: SVGSVGElement, x: number, y: number) {
+  const point = new DOMPoint(x, y).matrixTransform(
+    present(svg.getScreenCTM(), "the drawing's screen matrix"),
+  );
+  return { clientX: point.x, clientY: point.y };
+}
+
+/**
+ * `triggerEvent` builds plain `Event`s, so every pointer property the editor
+ * reads is given.  pointerId 1 is Chrome's always-present mouse pointer,
+ * so `setPointerCapture` accepts it.
+ *
+ * @param coords - where it is, in client coordinates
+ * @param coords.clientX - its x
+ * @param coords.clientY - its y
+ * @returns the event's properties
+ */
+export function pointer(coords: { clientX: number; clientY: number }) {
+  return {
+    pointerId: 1,
+    pointerType: 'mouse',
+    isPrimary: true,
+    button: 0,
+    ...coords,
+  };
+}
+
+/**
+ * What a browser sends after a drag's `pointerup` (Chrome's order, as traced
+ * with real input):  a mouse or pen loses the capture, then clicks; a finger
+ * loses the capture, then leaves the element, as it can't hover.
+ */
+const AFTER_UP: Record<string, string[]> = {
+  mouse: ['lostpointercapture', 'click'],
+  pen: ['lostpointercapture', 'click'],
+  touch: ['lostpointercapture', 'pointerout', 'pointerleave'],
+};
+
+/**
+ * The events a browser sends as a drag's pointer lifts at `init`
+ * (whose `pointerType` picks them, see `AFTER_UP`), each with the element it
+ * goes to:  everything to the drag's element (the canvas), which has
+ * the capture, but `pointerup` to the drawing, as the helpers always have,
+ * from which it bubbles there.
+ *
+ * @param svg - the drawing
+ * @param init - the lifting pointer's properties
+ * @returns each element, event type and properties, in order
+ */
+export function release(
+  svg: SVGSVGElement,
+  init: PointerEventInit,
+): [Element, string, PointerEventInit][] {
+  const canvas = present(svg.closest('[role="application"]'), 'the canvas');
+  const after = AFTER_UP[init.pointerType ?? 'mouse'] ?? [];
+  return [
+    [svg, 'pointerup', init],
+    ...after.map((type): [Element, string, PointerEventInit] => [
+      canvas,
+      type,
+      init,
+    ]),
+  ];
+}
+
+/**
+ * Lifts the pointer as `release` describes, one settled event at a time.
+ *
+ * @param svg - the drawing
+ * @param init - the lifting pointer's properties
+ */
+async function lift(svg: SVGSVGElement, init: PointerEventInit) {
+  for (const [on, type, event] of release(svg, init)) {
+    await triggerEvent(on, type, { ...event });
+  }
+}
+
+/**
+ * Every point along an L:  right from (100, 100) to (300, 100), then down to
+ * (300, 300), every 10 units.
+ *
+ * @returns the points
+ */
+export function lShape(): [number, number][] {
+  const points: [number, number][] = [];
+  for (let x = 100; x <= 300; x += 10) points.push([x, 100]);
+  for (let y = 110; y <= 300; y += 10) points.push([300, y]);
+  return points;
+}
+
+/**
+ * The modifier keys (or anything else) held during a pointer event,
+ * e.g. `{ shiftKey: true }`.
+ */
+export type Keys = PointerEventInit;
+
+/**
+ * Shift, held.
+ */
+export const SHIFT: Keys = { shiftKey: true };
+
+/**
+ * A point in drawing units, with the keys held as the pointer gets there.
+ */
+export type At = readonly [number, number] | readonly [number, number, Keys];
+
+/**
+ * What every pointer helper may start with:  the element pressed on, as if it
+ * were under the pointer (the only drawing by default; any other element
+ * stands for the drawing it's in), then the keys held as it's pressed.
+ */
+type Lead = [] | [Element] | [Keys] | [Element, Keys];
+
+/**
+ * Splits a pointer helper's arguments into the drawing, the element pressed
+ * on, the keys held as it's pressed, and the rest.
+ *
+ * @param args - see `Lead`
+ * @returns the parts
+ */
+function lead<T>(args: unknown[]): {
+  svg: SVGSVGElement;
+  target: Element;
+  keys: Keys;
+  rest: T[];
+} {
+  const rest = [...args];
+  const target =
+    rest[0] instanceof Element
+      ? (rest.shift() as Element)
+      : present(find(DRAWING), 'the drawing');
+  const keys = rest[0] && !Array.isArray(rest[0]) ? (rest.shift() as Keys) : {};
+  const svg = present(target.closest(DRAWING), 'the drawing pressed on');
+  return { svg: svg as SVGSVGElement, target, keys, rest: rest as T[] };
+}
+
+/**
+ * Drags through the points (in drawing units, all mapped before
+ * the drag starts), one settled event at a time,
+ * e.g. `drag(path, SHIFT, [100, 100], [200, 100])`.  See `Lead` for what may
+ * come before them.
+ *
+ * @param args - see `Lead`
+ */
+export async function drag(...args: [...Lead, ...At[]]): Promise<void> {
+  const { svg, target, keys, rest } = lead<At>(args);
+  const coords = rest.map(([x, y, held = {}]) => ({
+    ...client(svg, x, y),
+    ...held,
+  }));
+  const [first, ...moves] = coords;
+  const last = present(coords.at(-1), 'the last point');
+  const kind = { pointerType: keys.pointerType ?? 'mouse' };
+  await triggerEvent(target, 'pointerdown', {
+    ...pointer(present(first, 'a point')),
+    ...keys,
+  });
+  for (const point of moves) {
+    await triggerEvent(svg, 'pointermove', { ...pointer(point), ...kind });
+  }
+  await lift(svg, { ...pointer(last), ...kind });
+}
+
+/**
+ * A pointer pressed by `press`, to move and lift one step at a time.
+ */
+export interface Press {
+  /**
+   * Where it was pressed, in client coordinates.
+   */
+  start: { clientX: number; clientY: number };
+  /**
+   * Moves it to (x, y), in drawing units, mapped as it moves there.
+   */
+  move: (x: number, y: number, keys?: Keys) => Promise<void>;
+  /**
+   * Moves it by (dx, dy) client pixels from where it was pressed.
+   */
+  nudge: (dx: number, dy: number) => Promise<void>;
+  /**
+   * Lifts it where it last was (`keys` may say otherwise), followed by what
+   * a browser sends next (see `release`).
+   */
+  up: (keys?: Keys) => Promise<void>;
+  /**
+   * Cancels it where it last was.
+   */
+  cancel: () => Promise<void>;
+}
+
+/**
+ * Presses at a point (in drawing units), as `drag` does, and settles,
+ * e.g. `const p = await press([100, 100])`, then `p.move(200, 100)`, `p.up()`.
+ * Every later event goes to the drawing pressed on.
+ *
+ * @param args - see `Lead`
+ * @returns the pressed pointer
+ */
+export async function press(...args: [...Lead, At]): Promise<Press> {
+  const { svg, target, keys, rest } = lead<At>(args);
+  const [x, y, held = {}] = present(rest[0], 'a point');
+  const start = client(svg, x, y);
+  let last = start;
+  const kind = { pointerType: keys.pointerType ?? held.pointerType ?? 'mouse' };
+  await triggerEvent(target, 'pointerdown', {
+    ...pointer(start),
+    ...held,
+    ...keys,
+  });
+  /**
+   * Moves the pointer.
+   *
+   * @param to - where, in client coordinates
+   * @param moved - the keys held
+   */
+  const moveTo = async (to: typeof start, moved: Keys = {}) => {
+    last = to;
+    await triggerEvent(svg, 'pointermove', {
+      ...pointer(to),
+      ...kind,
+      ...moved,
+    });
+  };
+  return {
+    start,
+    /**
+     * @param x - where, in drawing units
+     * @param y - where, in drawing units
+     * @param moved - the keys held
+     * @returns when it's settled
+     */
+    move(x, y, moved) {
+      return moveTo(client(svg, x, y), moved);
+    },
+    /**
+     * @param dx - client pixels right of the press
+     * @param dy - client pixels below it
+     * @returns when it's settled
+     */
+    nudge(dx, dy) {
+      return moveTo({
+        clientX: start.clientX + dx,
+        clientY: start.clientY + dy,
+      });
+    },
+    /**
+     * @param lifted - other properties
+     * @returns when it's settled
+     */
+    up(lifted = {}) {
+      return lift(svg, { ...pointer(last), ...kind, ...lifted });
+    },
+    /**
+     * @returns when it's settled
+     */
+    cancel() {
+      return triggerEvent(svg, 'pointercancel', { ...pointer(last), ...kind });
+    },
+  };
+}
+
+/**
+ * Moves the pointer to a point (in drawing units) with no drag in progress,
+ * over the element `drag` would press on.
+ *
+ * @param args - see `Lead`
+ */
+export async function hover(...args: [...Lead, At]): Promise<void> {
+  const { svg, target, keys, rest } = lead<At>(args);
+  const [x, y, held = {}] = present(rest[0], 'a point');
+  await triggerEvent(target, 'pointermove', {
+    ...pointer(client(svg, x, y)),
+    ...held,
+    ...keys,
+  });
+}
+
+/**
+ * Drags through the points as `drag` does, but with real,
+ * synchronously dispatched events, so nothing settles in between.
+ *
+ * @param args - see `Lead`
+ */
+export function dragNow(...args: [...Lead, ...At[]]): void {
+  const { svg, target, keys, rest } = lead<At>(args);
+  const coords = rest.map(([x, y, held = {}]) => ({
+    ...client(svg, x, y),
+    ...held,
+  }));
+  /**
+   * @param on - the element
+   * @param type - the event's type
+   * @param init - its properties
+   * @returns whether it's not default-prevented
+   */
+  const dispatch = (on: Element, type: string, init: PointerEventInit) =>
+    on.dispatchEvent(
+      new PointerEvent(type, { bubbles: true, cancelable: true, ...init }),
+    );
+  const [first, ...moves] = coords;
+  dispatch(target, 'pointerdown', {
+    ...pointer(present(first, 'a point')),
+    ...keys,
+  });
+  for (const point of moves) dispatch(svg, 'pointermove', pointer(point));
+  const last = pointer(present(coords.at(-1), 'the last point'));
+  for (const [on, type, init] of release(svg, last)) dispatch(on, type, init);
+}
+
+/**
+ * Presses `key` on `target` with `triggerKeyEvent` (which resolves
+ * to nothing), and resolves to whether the keydown was default-prevented,
+ * as seen once it has bubbled all the way up.
+ *
+ * @param target - where it is pressed
+ * @param key - the key
+ * @returns whether it was default-prevented
+ */
+export async function pressKey(target: Element, key: string): Promise<boolean> {
+  let prevented: boolean | undefined;
+  /**
+   * Notes whether it's default-prevented.
+   *
+   * @param event - the keydown
+   */
+  const listener = (event: Event) => {
+    prevented = event.defaultPrevented;
+  };
+  document.addEventListener('keydown', listener);
+  try {
+    await triggerKeyEvent(target, 'keydown', key);
+  } finally {
+    document.removeEventListener('keydown', listener);
+  }
+  return present(prevented, 'the keydown');
+}
+
+/**
+ * Client-pixel offsets from the press that a real click's pointer drifts
+ * through before it lifts:  a move right where it was pressed, half a pixel,
+ * then 2px, all short of the drag threshold.
+ */
+export const JITTER: [number, number][] = [
+  [0, 0],
+  [0.5, 0],
+  [1.2, 1.6],
+];
+
+/**
+ * Presses at a point (in drawing units), as `drag` does, moves the pointer
+ * through the offsets after it (in client pixels from the press, so the test
+ * container's scale doesn't shrink them), then lifts it at the last,
+ * one settled event at a time.  With no offsets, it's a jittery click.
+ *
+ * @param args - see `Lead`
+ */
+export async function pressAndMove(
+  ...args: [...Lead, At, ...[number, number][]]
+): Promise<void> {
+  const { svg, target, keys, rest } = lead<[number, number]>(args);
+  const [at, ...offsets] = rest;
+  const start = client(svg, ...present(at, 'a point'));
+  const coords = (offsets.length ? offsets : JITTER).map(([dx, dy]) => ({
+    clientX: start.clientX + dx,
+    clientY: start.clientY + dy,
+  }));
+  await triggerEvent(target, 'pointerdown', { ...pointer(start), ...keys });
+  for (const point of coords) {
+    await triggerEvent(svg, 'pointermove', pointer(point));
+  }
+  await lift(svg, pointer(coords.at(-1) ?? start));
+}

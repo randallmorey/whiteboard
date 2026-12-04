@@ -1,0 +1,72 @@
+/*
+ * The drawing editor's color and size pickers are customizable selects, so
+ * their options can be swatches and dots rather than text. They're styled to
+ * match the toolbar's buttons, with a picker that follows the theme.
+ */
+.drawing-select {
+  display: flex;
+  align-items: center;
+  gap: calc(var(--spacing) * 1);
+  border: none;
+  border-radius: var(--radius-md);
+  background-color: transparent;
+  cursor: pointer;
+  padding-inline: calc(var(--spacing) * 2);
+  height: calc(var(--spacing) * 8);
+  color: var(--color-default-500);
+  appearance: base-select;
+
+  &:hover {
+    background-color: var(--color-default-100);
+  }
+
+  &:open {
+    background-color: var(--color-primary-50);
+    color: var(--color-primary-700);
+  }
+
+  &::picker-icon {
+    transition: rotate 0.15s ease-out;
+    color: var(--color-default-400);
+  }
+
+  &:open::picker-icon {
+    rotate: 180deg;
+  }
+
+  &::picker(select) {
+    margin-block: calc(var(--spacing) * 1);
+    box-shadow: var(--shadow-md);
+    border: 1px solid var(--color-default-200);
+    border-radius: var(--radius-md);
+    background-color: var(--color-background);
+    padding: calc(var(--spacing) * 1);
+    appearance: base-select;
+  }
+
+  option {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    padding: calc(var(--spacing) * 2);
+    color: var(--color-default-500);
+  }
+
+  option:hover,
+  option:focus-visible {
+    outline: none;
+    background-color: var(--color-default-100);
+  }
+
+  option:checked {
+    background-color: var(--color-primary-50);
+    color: var(--color-primary-700);
+  }
+
+  /* The highlighted background already marks the chosen option. */
+  option::checkmark {
+    display: none;
+  }
+}

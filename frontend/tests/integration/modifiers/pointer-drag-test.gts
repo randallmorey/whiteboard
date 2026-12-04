@@ -1,0 +1,299 @@
+import { module, test } from 'qunit';
+import { find, render, rerender, triggerEvent } from '@ember/test-helpers';
+import { tracked } from '@glimmer/tracking';
+import { present, setupRenderingTest } from 'whiteboard-frontend/tests/helpers';
+import pointerDrag from 'whiteboard-frontend/modifiers/pointer-drag';
+
+const TARGET = '[data-test-target]';
+
+/**
+ * pointerId 1 is Chrome's always-present mouse pointer,
+ * so `setPointerCapture` accepts it (same convention as note-row-test).
+ *
+ * @param x - the x coordinate
+ * @param y - the y coordinate
+ * @returns the event's properties
+ */
+function pointer(x: number, y = 50) {
+  return { pointerId: 1, isPrimary: true, button: 0, clientX: x, clientY: y };
+}
+
+/**
+ * A second, non-primary pointer (e.g. another finger).
+ *
+ * @param x - the x coordinate
+ * @param y - the y coordinate
+ * @returns the event's properties
+ */
+function otherPointer(x: number, y = 50) {
+  return { ...pointer(x, y), pointerId: 2, isPrimary: false };
+}
+
+/**
+ * What the modifier is rendered with, so a test can change it.
+ */
+class Callbacks {
+  /**
+   * Passed as `onStart`.
+   */
+  @tracked onStart;
+  /**
+   * Passed as `onMove`.
+   */
+  @tracked onMove;
+  /**
+   * Passed as `onEnd`.
+   */
+  @tracked onEnd;
+
+  /**
+   * @param log - makes a callback that logs its name
+   */
+  constructor(log: (name: string) => (event: PointerEvent) => void) {
+    this.onStart = log('start');
+    this.onMove = log('move');
+    this.onEnd = log('end');
+  }
+}
+
+module('Integration | Modifier | pointer-drag', function (hooks) {
+  setupRenderingTest(hooks);
+
+  let calls: string[];
+  let events: Event[];
+  let callbacks: Callbacks;
+
+  /**
+   * Each callback logs `<name> <event type> <clientX>`, so tests can check
+   * order, the event passed through, and which callbacks were used.
+   *
+   * @param name - what it's called
+   * @returns the callback
+   */
+  const log = (name: string) => (event: PointerEvent) => {
+    events.push(event);
+    calls.push(`${name} ${event.type} ${event.clientX}`);
+  };
+
+  hooks.beforeEach(async function () {
+    calls = [];
+    events = [];
+    callbacks = new Callbacks(log);
+    const state = callbacks;
+
+    await render(
+      <template>
+        <div
+          data-test-target
+          {{pointerDrag
+            onStart=state.onStart
+            onMove=state.onMove
+            onEnd=state.onEnd
+          }}
+        >
+          Drag me
+        </div>
+      </template>,
+    );
+  });
+
+  test('a drag calls onStart, onMove and onEnd in order with its events', async function (assert) {
+    await triggerEvent(TARGET, 'pointerdown', pointer(10));
+    await triggerEvent(TARGET, 'pointermove', pointer(20));
+    await triggerEvent(TARGET, 'pointermove', pointer(30));
+    await triggerEvent(TARGET, 'pointerup', pointer(30));
+
+    assert.deepEqual(calls, [
+      'start pointerdown 10',
+      'move pointermove 20',
+      'move pointermove 30',
+      'end pointerup 30',
+    ]);
+    assert.strictEqual(events.length, 4);
+  });
+
+  test('moves before a drag starts are ignored', async function (assert) {
+    await triggerEvent(TARGET, 'pointermove', pointer(20));
+    await triggerEvent(TARGET, 'pointerup', pointer(20));
+
+    assert.deepEqual(calls, []);
+  });
+
+  test('other pointers are ignored during a drag', async function (assert) {
+    await triggerEvent(TARGET, 'pointerdown', pointer(10));
+    await triggerEvent(TARGET, 'pointerdown', otherPointer(100));
+    await triggerEvent(TARGET, 'pointermove', otherPointer(110));
+    await triggerEvent(TARGET, 'pointerup', otherPointer(110));
+    await triggerEvent(TARGET, 'pointermove', pointer(20));
+
+    assert.deepEqual(calls, ['start pointerdown 10', 'move pointermove 20']);
+  });
+
+  test('a second pointerdown of the same pointer does not restart the drag', async function (assert) {
+    await triggerEvent(TARGET, 'pointerdown', pointer(10));
+    await triggerEvent(TARGET, 'pointerdown', pointer(15));
+
+    assert.deepEqual(calls, ['start pointerdown 10']);
+  });
+
+  test('non-primary buttons are ignored', async function (assert) {
+    await triggerEvent(TARGET, 'pointerdown', { ...pointer(10), button: 2 });
+    await triggerEvent(TARGET, 'pointermove', pointer(20));
+
+    assert.deepEqual(calls, []);
+  });
+
+  test('pointercancel ends the drag', async function (assert) {
+    await triggerEvent(TARGET, 'pointerdown', pointer(10));
+    await triggerEvent(TARGET, 'pointercancel', pointer(10));
+
+    assert.deepEqual(calls, ['start pointerdown 10', 'end pointercancel 10']);
+  });
+
+  test('lostpointercapture ends the drag', async function (assert) {
+    await triggerEvent(TARGET, 'pointerdown', pointer(10));
+    await triggerEvent(TARGET, 'lostpointercapture', pointer(10));
+
+    assert.deepEqual(calls, [
+      'start pointerdown 10',
+      'end lostpointercapture 10',
+    ]);
+  });
+
+  test('events after the drag ends are ignored until the next drag', async function (assert) {
+    await triggerEvent(TARGET, 'pointerdown', pointer(10));
+    await triggerEvent(TARGET, 'pointerup', pointer(10));
+    await triggerEvent(TARGET, 'pointermove', pointer(20));
+    await triggerEvent(TARGET, 'lostpointercapture', pointer(20));
+    await triggerEvent(TARGET, 'pointerdown', pointer(30));
+
+    assert.deepEqual(calls, [
+      'start pointerdown 10',
+      'end pointerup 10',
+      'start pointerdown 30',
+    ]);
+  });
+
+  test('new callbacks take over a drag in progress', async function (assert) {
+    await triggerEvent(TARGET, 'pointerdown', pointer(10));
+    callbacks.onMove = log('new move');
+    callbacks.onEnd = log('new end');
+    await rerender();
+    await triggerEvent(TARGET, 'pointermove', pointer(20));
+    await triggerEvent(TARGET, 'pointerup', pointer(20));
+
+    assert.deepEqual(calls, [
+      'start pointerdown 10',
+      'new move pointermove 20',
+      'new end pointerup 20',
+    ]);
+  });
+
+  test('pointerdown is default-prevented', async function (assert) {
+    await triggerEvent(TARGET, 'pointerdown', pointer(10));
+
+    assert.true(events[0]?.defaultPrevented);
+  });
+
+  test('the drag captures the pointer and releases it at the end', async function (assert) {
+    const target = present(find(TARGET), 'the target');
+    // Synthetic pointer events don't make the pointer active, so real
+    // capture never sticks: fake it.
+    let captured: number | null = null;
+    let released = 0;
+
+    /**
+     * Pretends to capture.
+     *
+     * @param pointerId - the pointer
+     */
+    target.setPointerCapture = (pointerId) => {
+      captured = pointerId;
+    };
+    /**
+     * @param pointerId - a pointer
+     * @returns whether it's captured
+     */
+    target.hasPointerCapture = (pointerId) => captured === pointerId;
+    /**
+     * Ends the pretend capture.
+     */
+    target.releasePointerCapture = () => {
+      captured = null;
+      released++;
+    };
+
+    await triggerEvent(target, 'pointerdown', pointer(10));
+    assert.strictEqual(captured, 1, 'captured on start');
+
+    await triggerEvent(target, 'pointerup', pointer(10));
+    assert.strictEqual(captured, null, 'released at the end');
+    assert.strictEqual(released, 1);
+  });
+});
+
+module('Integration | Modifier | pointer-drag | onHover', function (hooks) {
+  setupRenderingTest(hooks);
+
+  let calls: string[];
+
+  hooks.beforeEach(async function () {
+    calls = [];
+    /**
+     * @param name - what to log
+     * @returns a callback that logs it
+     */
+    const log = (name: string) => (event: PointerEvent) => {
+      calls.push(`${name} ${event.type} ${event.clientX}`);
+    };
+    const onStart = log('start');
+    const onMove = log('move');
+    const onEnd = log('end');
+    const onHover = log('hover');
+
+    await render(
+      <template>
+        <div
+          data-test-target
+          {{pointerDrag
+            onStart=onStart
+            onMove=onMove
+            onEnd=onEnd
+            onHover=onHover
+          }}
+        >
+          Hover over me
+        </div>
+      </template>,
+    );
+  });
+
+  test('moves with no drag in progress are hovers', async function (assert) {
+    await triggerEvent(TARGET, 'pointermove', pointer(5));
+    await triggerEvent(TARGET, 'pointerdown', pointer(10));
+    await triggerEvent(TARGET, 'pointermove', pointer(20));
+    await triggerEvent(TARGET, 'pointermove', otherPointer(25));
+    await triggerEvent(TARGET, 'pointerup', pointer(20));
+    await triggerEvent(TARGET, 'pointermove', {
+      ...pointer(30),
+      pointerType: 'pen',
+    });
+
+    assert.deepEqual(calls, [
+      'hover pointermove 5',
+      'start pointerdown 10',
+      'move pointermove 20',
+      'end pointerup 20',
+      'hover pointermove 30',
+    ]);
+  });
+
+  test('a touch never hovers', async function (assert) {
+    await triggerEvent(TARGET, 'pointermove', {
+      ...pointer(5),
+      pointerType: 'touch',
+    });
+
+    assert.deepEqual(calls, []);
+  });
+});

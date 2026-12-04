@@ -1,0 +1,241 @@
+import { assert } from '@ember/debug';
+import type { Point } from 'whiteboard-frontend/utils/path-data';
+
+/**
+ * Axis-aligned; width and height are never negative.
+ */
+export interface Rect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Normalized, so a drag in any direction gives the same rectangle.
+ *
+ * @param a - a corner
+ * @param b - the opposite corner
+ * @returns the rectangle
+ */
+export function rectFromPoints(a: Point, b: Point): Rect {
+  return {
+    x: Math.min(a.x, b.x),
+    y: Math.min(a.y, b.y),
+    width: Math.abs(b.x - a.x),
+    height: Math.abs(b.y - a.y),
+  };
+}
+
+/**
+ * Liang–Barsky clipping, which needs no special case for a zero-length
+ * segment or one along an edge.  Edges count as inside.
+ *
+ * @param a - the segment's start
+ * @param b - the segment's end
+ * @param rect - the rectangle
+ * @returns whether they share any point
+ */
+export function segmentIntersectsRect(a: Point, b: Point, rect: Rect): boolean {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  // Each edge as `p·t ≤ q`, which holds where `a + t(b − a)` is inside it.
+  const edges: [p: number, q: number][] = [
+    [-dx, a.x - rect.x],
+    [dx, rect.x + rect.width - a.x],
+    [-dy, a.y - rect.y],
+    [dy, rect.y + rect.height - a.y],
+  ];
+  // The span of `t` inside every edge so far.
+  let t0 = 0;
+  let t1 = 1;
+  for (const [p, q] of edges) {
+    if (p === 0) {
+      // Parallel: wholly inside this edge or wholly outside.
+      if (q < 0) return false;
+    } else if (p < 0) {
+      // Entering: clip the start.
+      t0 = Math.max(t0, q / p);
+    } else {
+      // Leaving: clip the end.
+      t1 = Math.min(t1, q / p);
+    }
+    if (t0 > t1) return false;
+  }
+  return true;
+}
+
+/**
+ * Edges count as inside.  A lone point counts, as it renders as a dot.
+ *
+ * @param points - in order
+ * @param rect - the rectangle
+ * @returns whether they share any point
+ */
+export function polylineIntersectsRect(points: Point[], rect: Rect): boolean {
+  // The first point pairs with itself, so a lone point counts.
+  return points.some((point, index) =>
+    segmentIntersectsRect(points[index - 1] ?? point, point, rect),
+  );
+}
+
+/**
+ * Measures to the segment, not its line, so a point past an end isn't near it,
+ * and a zero-length segment (a closed stroke's chord) still works.
+ *
+ * @param point - the point
+ * @param a - the segment's start
+ * @param b - the segment's end
+ * @returns the distance
+ */
+export function distanceToSegment(point: Point, a: Point, b: Point): number {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const lengthSquared = dx * dx + dy * dy;
+  const t =
+    lengthSquared === 0
+      ? 0
+      : Math.min(
+          1,
+          Math.max(
+            0,
+            ((point.x - a.x) * dx + (point.y - a.y) * dy) / lengthSquared,
+          ),
+        );
+  return Math.hypot(point.x - (a.x + t * dx), point.y - (a.y + t * dy));
+}
+
+/**
+ * A 2D affine matrix (`x' = a·x + c·y + e`, `y' = b·x + d·y + f`), named as
+ * in `DOMMatrix` so one can be passed in without this module needing the DOM.
+ */
+export interface AffineMatrix {
+  a: number;
+  b: number;
+  c: number;
+  d: number;
+  e: number;
+  f: number;
+}
+
+/**
+ * @param matrix - the matrix
+ * @param point - the point
+ * @returns the mapped point
+ */
+export function applyMatrix(matrix: AffineMatrix, point: Point): Point {
+  const { a, b, c, d, e, f } = matrix;
+  return { x: a * point.x + c * point.y + e, y: b * point.x + d * point.y + f };
+}
+
+/**
+ * Maps by `n` first, then `m`, like `DOMMatrix.multiply`.
+ *
+ * @param m - applied second
+ * @param n - applied first
+ * @returns `m·n`
+ */
+export function multiplyMatrices(
+  m: AffineMatrix,
+  n: AffineMatrix,
+): AffineMatrix {
+  return {
+    a: m.a * n.a + m.c * n.b,
+    b: m.b * n.a + m.d * n.b,
+    c: m.a * n.c + m.c * n.d,
+    d: m.b * n.c + m.d * n.d,
+    e: m.a * n.e + m.c * n.f + m.e,
+    f: m.b * n.e + m.d * n.f + m.f,
+  };
+}
+
+/**
+ * @param dx - the offset along x
+ * @param dy - the offset along y
+ * @returns the matrix
+ */
+export function translation(dx: number, dy: number): AffineMatrix {
+  return { a: 1, b: 0, c: 0, d: 1, e: dx, f: dy };
+}
+
+/**
+ * Positive angles turn clockwise, as SVG's y axis points down.
+ *
+ * @param center - the fixed point
+ * @param radians - the turn
+ * @returns the matrix
+ */
+export function rotationAbout(center: Point, radians: number): AffineMatrix {
+  const cos = Math.cos(radians);
+  const sin = Math.sin(radians);
+  return {
+    a: cos,
+    b: sin,
+    c: -sin,
+    d: cos,
+    e: center.x - cos * center.x + sin * center.y,
+    f: center.y - sin * center.x - cos * center.y,
+  };
+}
+
+/**
+ * Scales along axes turned by `angle`, so a rotated bounding box scales along
+ * its own sides.  A negative factor mirrors.
+ *
+ * @param origin - the fixed point
+ * @param angle - the axes' turn, in radians
+ * @param kx - the factor along the turned x axis
+ * @param ky - the factor along the turned y axis
+ * @returns the matrix
+ */
+export function scalingAbout(
+  origin: Point,
+  angle: number,
+  kx: number,
+  ky: number,
+): AffineMatrix {
+  const zero = { x: 0, y: 0 };
+  const { a, b, c, d } = multiplyMatrices(
+    rotationAbout(zero, angle),
+    multiplyMatrices(
+      { a: kx, b: 0, c: 0, d: ky, e: 0, f: 0 },
+      rotationAbout(zero, -angle),
+    ),
+  );
+  // Offset so `origin` stays put.
+  return {
+    a,
+    b,
+    c,
+    d,
+    e: origin.x - (a * origin.x + c * origin.y),
+    f: origin.y - (b * origin.x + d * origin.y),
+  };
+}
+
+/**
+ * @param points - at least one
+ * @returns their axis-aligned bounds
+ */
+export function boundsOfPoints(points: readonly Point[]): Rect {
+  assert('Bounds need at least one point', points.length > 0);
+  const xs = points.map(({ x }) => x);
+  const ys = points.map(({ y }) => y);
+  const x = Math.min(...xs);
+  const y = Math.min(...ys);
+  return { x, y, width: Math.max(...xs) - x, height: Math.max(...ys) - y };
+}
+
+/**
+ * @param rects - at least one
+ * @returns the smallest rectangle holding them all
+ */
+export function unionRects(rects: readonly Rect[]): Rect {
+  assert('A union needs at least one rectangle', rects.length > 0);
+  return boundsOfPoints(
+    rects.flatMap(({ x, y, width, height }) => [
+      { x, y },
+      { x: x + width, y: y + height },
+    ]),
+  );
+}

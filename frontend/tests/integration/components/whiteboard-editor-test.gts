@@ -1,0 +1,2613 @@
+import { module, test } from 'qunit';
+import {
+  click,
+  find,
+  findAll,
+  render,
+  select,
+  settled,
+  triggerEvent,
+  triggerKeyEvent,
+} from '@ember/test-helpers';
+import { tracked } from '@glimmer/tracking';
+import { present, setupRenderingTest } from 'whiteboard-frontend/tests/helpers';
+import {
+  client,
+  drag,
+  dragNow,
+  hover,
+  JITTER,
+  lShape,
+  pointer,
+  press,
+  pressAndMove,
+  pressKey,
+  SHIFT,
+} from 'whiteboard-frontend/tests/helpers/drawing';
+import { D, UUID } from 'whiteboard-frontend/tests/helpers/api';
+import {
+  allNodes,
+  formatPath,
+  parseShape,
+  type Point,
+} from 'whiteboard-frontend/utils/path-data';
+import { smoothPath } from 'whiteboard-frontend/components/whiteboard-editor/utils/smooth-path';
+import WhiteboardEditor, {
+  DRAG_THRESHOLD_PX,
+  HISTORY_DEPTH,
+  IS_APPLE,
+} from 'whiteboard-frontend/components/whiteboard-editor';
+import {
+  COLORS,
+  SIZES,
+  type Path,
+  type PathChanges,
+} from 'whiteboard-frontend/utils/drawing';
+
+const DRAWING = 'svg[data-drawing]';
+const OVERLAY = 'svg[data-overlay]';
+
+// The overlay's outlines of the selected paths, and their anchors' markers.
+const SELECTED = `${OVERLAY} > g[data-selection]`;
+const OUTLINE = `${SELECTED} > path[data-outline]`;
+const JOINT = `${SELECTED} > path[data-anchor]`;
+
+// The bounding box, its dashed outline, and its corner handles.
+const BOX = `${OVERLAY} > g[data-bounding-box]`;
+const BOX_OUTLINE = `${BOX} > path:not([data-box-handle])`;
+const BOX_HANDLE = `${BOX} > path[data-box-handle]`;
+
+// The overlay's marquee, its dashed outline, and its corner markers.
+const MARQUEE = `${OVERLAY} g[data-marquee]`;
+const MARQUEE_RECT = `${MARQUEE} > rect`;
+const MARQUEE_CORNER = `${MARQUEE} > path`;
+
+// ⌘ and Ctrl held without Shift, which act as a plain click or marquee: only
+// Shift builds on the selection. Both are held, so this covers every
+// platform's usual modifier at once.
+const MOD_NOT_SHIFT = { shiftKey: false, metaKey: true, ctrlKey: true };
+
+const CURVE = 'M100 300C150 250 250 250 300 300';
+
+/**
+ * @returns the live drawing
+ */
+function drawing(): SVGSVGElement {
+  return present(find(DRAWING), 'the drawing') as SVGSVGElement;
+}
+
+/**
+ * @returns the element the drag modifier is on, which carries
+ *          the cursor class
+ */
+function canvas(): HTMLElement {
+  return present(drawing().parentElement, 'the drawing canvas');
+}
+
+/**
+ * @returns the drawn paths, bottom to top
+ */
+function paths(): SVGPathElement[] {
+  return [...drawing().querySelectorAll('path')];
+}
+
+/**
+ * @param index - which one, from the bottom
+ * @returns a drawn path
+ */
+function path(index: number): SVGPathElement {
+  return present(paths()[index], `path ${index}`);
+}
+
+/**
+ * @returns the outlined paths' data, in order
+ */
+function outlined(): (string | null)[] {
+  return findAll(OUTLINE).map((outline) => outline.getAttribute('d'));
+}
+
+/**
+ * @returns the bounding box's outline's data
+ */
+function boxOutline(): string | null | undefined {
+  return find(BOX_OUTLINE)?.getAttribute('d');
+}
+
+/**
+ * @returns the box's handles' markers' data, in corner order (top left first,
+ *          then clockwise, in the box's own frame)
+ */
+function handleData(): (string | null)[] {
+  return findAll(BOX_HANDLE).map((handle) => handle.getAttribute('d'));
+}
+
+/**
+ * @returns where the box's handles are, in drawing units, in corner order
+ */
+function boxHandles(): Point[] {
+  return handleData().map((d) => {
+    const match = /^M(\S+) (\S+)h0$/.exec(d ?? '');
+    if (!match) throw new Error(`${d} is not a handle's marker`);
+    return { x: Number(match[1]), y: Number(match[2]) };
+  });
+}
+
+/**
+ * @returns which way the box's top side runs, from its top left handle to its
+ *          top right, in degrees clockwise from +x, rounded to a tenth
+ */
+function boxDirection(): number {
+  const [tl, tr] = boxHandles();
+  if (!tl || !tr) throw new Error('the box has no handles');
+  return (
+    Math.round((Math.atan2(tr.y - tl.y, tr.x - tl.x) * 1800) / Math.PI) / 10
+  );
+}
+
+/**
+ * @returns the length of the box's top side and its right side, in drawing
+ *          units, rounded to a tenth
+ */
+function boxSides(): [number, number] {
+  const [tl, tr, br] = boxHandles();
+  if (!tl || !tr || !br) throw new Error('the box has no handles');
+  /**
+   * @param a - one corner
+   * @param b - the next
+   * @returns how far apart they are
+   */
+  const length = (a: Point, b: Point) =>
+    Math.round(Math.hypot(b.x - a.x, b.y - a.y) * 10) / 10;
+  return [length(tl, tr), length(tr, br)];
+}
+
+/**
+ * @param element - where the pointer would be
+ * @returns the cursor shown over it, as computed
+ */
+function cursorOver(element: Element = canvas()): string {
+  return getComputedStyle(element).cursor;
+}
+
+/**
+ * @returns the cursor over the canvas, decoded, so its image's
+ *          SVG can be read
+ */
+function decodedCursor(): string {
+  return decodeURIComponent(cursorOver());
+}
+
+/**
+ * @param element - a rect
+ * @param name - an attribute of it
+ * @returns its value, rounded off the float error of mapping to
+ *          the screen and back
+ */
+function rounded(element: Element, name: string): number {
+  return Math.round(Number(element.getAttribute(name)) * 100) / 100;
+}
+
+/**
+ * @returns how many client pixels a drawing unit spans
+ */
+function pxPerUnit(): number {
+  const { a, b } = present(drawing().getScreenCTM(), 'the screen matrix');
+  return Math.hypot(a, b);
+}
+
+// Client pixel offsets that cross the drag threshold.
+const PAST_THRESHOLD: [number, number][] = [
+  [DRAG_THRESHOLD_PX - 1, 0],
+  [DRAG_THRESHOLD_PX + 1, 0],
+];
+
+/**
+ * @param from - the x of the first anchor of `path(0)`'s data, before a move
+ * @returns how far it has moved, in client pixels, rounded off the float
+ *          error of mapping to the screen and back
+ */
+function movedPx(from: number): number {
+  const x = Number(/^M(\S+)/.exec(path(0).getAttribute('d') ?? '')?.[1]);
+  return Math.round((x - from) * pxPerUnit() * 10) / 10;
+}
+
+/**
+ * @param specs - each path's data, or any of its fields
+ * @returns the paths, with IDs `p0`, `p1` and so on
+ */
+function drawingOf(...specs: (string | Partial<Path>)[]): Path[] {
+  return specs.map((spec, index) => ({
+    id: `p${index}`,
+    strokeColor: 'text-foreground',
+    strokeWidth: 4,
+    d: 'M0 0L1 1',
+    ...(typeof spec === 'string' ? { d: spec } : spec),
+  }));
+}
+
+// Two paths to select: a horizontal line at the top, and one lower down.
+const TWO_PATHS = drawingOf(
+  { d: 'M100 100L200 100', strokeColor: 'text-success-500', strokeWidth: 8 },
+  'M100 300L200 300',
+);
+
+// Three horizontal lines, 100 units long, at y = 100, 200, and 300: the top
+// two red, the bottom one green; the top one bold, the others fine.
+const THREE_PATHS = drawingOf(
+  { d: 'M100 100L200 100', strokeColor: 'text-danger-500', strokeWidth: 8 },
+  { d: 'M100 200L200 200', strokeColor: 'text-danger-500', strokeWidth: 2 },
+  { d: 'M100 300L200 300', strokeColor: 'text-success-500', strokeWidth: 2 },
+);
+
+/**
+ * What the rendered editor reports.
+ */
+type Edit =
+  ['create', Path] | ['update', string, PathChanges] | ['delete', string];
+
+/**
+ * Every edit reported, in order.
+ */
+let edits: Edit[];
+
+/**
+ * Every drag start and end reported, in order, with how many edits there
+ * were by then.
+ */
+let drags: [boolean, number][];
+
+/**
+ * @param created - the path drawn
+ * @returns how many edits that makes
+ */
+const onCreate = (created: Path) => edits.push(['create', created]);
+/**
+ * @param id - the path edited
+ * @param changes - what changed
+ * @returns how many edits that makes
+ */
+const onUpdate = (id: string, changes: PathChanges) =>
+  edits.push(['update', id, changes]);
+/**
+ * @param id - the path deleted
+ * @returns how many edits that makes
+ */
+const onDelete = (id: string) => edits.push(['delete', id]);
+/**
+ * @param dragging - whether a drag started
+ * @returns how many times this was called
+ */
+const onDragChange = (dragging: boolean) =>
+  drags.push([dragging, edits.length]);
+
+/**
+ * What the editor is rendered from, so a test can pass it other paths.
+ */
+class State {
+  /**
+   * Passed as `@paths`.
+   */
+  @tracked paths: readonly Path[] = [];
+}
+
+/**
+ * Renders the editor with the paths, then chooses the tool, if given.
+ * It's 1600px wide, which the test container halves, so a drawing unit is
+ * 0.5px:  exactly, unlike most scales, so no press is a rounding
+ * error off a path.
+ *
+ * @param given - the paths
+ * @param tool - the tool's label
+ * @returns what it's rendered from
+ */
+async function setupState(
+  given: readonly Path[] = [],
+  tool?: 'Select' | 'Marker',
+): Promise<State> {
+  const state = new State();
+  state.paths = given;
+  await render(
+    <template>
+      <WhiteboardEditor
+        class="h-240 w-400"
+        @paths={{state.paths}}
+        @onCreate={{onCreate}}
+        @onUpdate={{onUpdate}}
+        @onDelete={{onDelete}}
+        @onDragChange={{onDragChange}}
+      />
+    </template>,
+  );
+  if (tool) await click(`[aria-label="${tool}"]`);
+  return state;
+}
+
+/**
+ * As `setupState`, for tests that never pass other paths.
+ *
+ * @param given - the paths
+ * @param tool - the tool's label
+ */
+async function setup(
+  given: readonly Path[] = [],
+  tool?: 'Select' | 'Marker',
+): Promise<void> {
+  await setupState(given, tool);
+}
+
+// The platform's shortcut modifier, and the other platforms'.
+const MOD = IS_APPLE ? { metaKey: true } : { ctrlKey: true };
+const NOT_MOD = IS_APPLE ? { ctrlKey: true } : { metaKey: true };
+
+/**
+ * Presses a key with modifiers, and resolves to whether the keydown was
+ * default-prevented, as seen once it has bubbled all the way up.
+ *
+ * @param key - the key, as `KeyboardEvent.key` has it
+ * @param modifiers - the modifiers held
+ * @param target - where it's pressed
+ * @returns whether it was default-prevented
+ */
+async function pressShortcut(
+  key: string,
+  modifiers: Partial<KeyboardEventInit>,
+  target: Element | Document = document.body,
+): Promise<boolean> {
+  const event = new KeyboardEvent('keydown', {
+    key,
+    bubbles: true,
+    cancelable: true,
+    ...modifiers,
+  });
+  target.dispatchEvent(event);
+  await settled();
+  return event.defaultPrevented;
+}
+
+/**
+ * Undoes with the platform's shortcut.
+ *
+ * @returns whether it was default-prevented
+ */
+const undoKey = () => pressShortcut('z', MOD);
+
+/**
+ * Redoes with the platform's shortcut.
+ *
+ * @returns whether it was default-prevented
+ */
+const redoKey = () => pressShortcut('Z', { ...MOD, shiftKey: true });
+
+/**
+ * Lets everything settle, then asserts the editor reported no edit.
+ *
+ * @param assert - QUnit's
+ * @param message - what it shows
+ */
+async function settledWithNoEdits(
+  assert: Assert,
+  message?: string,
+): Promise<void> {
+  await settled();
+  assert.deepEqual(edits, [], message);
+}
+
+module('Integration | Component | whiteboard-editor', function (hooks) {
+  setupRenderingTest(hooks);
+
+  hooks.beforeEach(function () {
+    edits = [];
+    drags = [];
+  });
+
+  test('it draws the given paths in order, with nothing selected', async function (assert) {
+    await setup(THREE_PATHS);
+
+    assert.dom(DRAWING).hasAttribute('viewBox', '0 0 1600 900');
+    assert.dom(OVERLAY).hasAttribute('viewBox', '0 0 1600 900');
+    assert.deepEqual(
+      paths().map((element) =>
+        Object.fromEntries(
+          [...element.attributes].map(({ name, value }) => [name, value]),
+        ),
+      ),
+      THREE_PATHS.map(({ id, d, strokeColor, strokeWidth }) => ({
+        'data-id': id,
+        d,
+        class: strokeColor,
+        stroke: 'currentColor',
+        'stroke-width': String(strokeWidth),
+        fill: 'none',
+        'stroke-linecap': 'round',
+        'stroke-linejoin': 'round',
+      })),
+    );
+    assert.strictEqual(path(0).namespaceURI, 'http://www.w3.org/2000/svg');
+    assert.dom(`${OVERLAY} g`).doesNotExist();
+    assert.deepEqual(edits, []);
+  });
+
+  test('the overlay lines up with the drawing', async function (assert) {
+    await setup(TWO_PATHS);
+    const overlay = find(OVERLAY) as SVGSVGElement;
+
+    assert.strictEqual(
+      String(DOMMatrix.fromMatrix(overlay.getScreenCTM() ?? undefined)),
+      String(DOMMatrix.fromMatrix(drawing().getScreenCTM() ?? undefined)),
+    );
+    assert.strictEqual(Math.round(pxPerUnit() * 1000), 500, 'as tests assume');
+  });
+
+  test('it draws other paths it is passed, dropping the selection', async function (assert) {
+    const state = await setupState(TWO_PATHS, 'Select');
+    await drag(path(0), [150, 100]);
+
+    state.paths = drawingOf('M0 0L5 5');
+    await settled();
+
+    assert.deepEqual(
+      paths().map((element) => element.getAttribute('d')),
+      ['M0 0L5 5'],
+    );
+    assert.dom(`${OVERLAY} g`).doesNotExist();
+    assert.deepEqual(edits, []);
+  });
+
+  test('other paths passed mid-stroke drop it', async function (assert) {
+    const state = await setupState();
+    const p = await press([100, 100]);
+    await p.move(200, 200);
+
+    state.paths = drawingOf('M0 0L5 5');
+    await settled();
+    await p.move(300, 200);
+    await p.up();
+
+    assert.strictEqual(paths().length, 1);
+    assert.deepEqual(edits, []);
+  });
+
+  test('the marker draws a smoothed stroke and reports it once', async function (assert) {
+    await setup();
+
+    await drag(...lShape());
+
+    assert.strictEqual(paths().length, 1);
+    assert.dom(path(0)).hasAttribute('stroke', 'currentColor');
+    assert.dom(path(0)).hasAttribute('fill', 'none');
+    assert.dom(path(0)).hasAttribute('stroke-width', '4');
+    assert.dom(path(0)).hasAttribute('stroke-linecap', 'round');
+    assert.dom(path(0)).hasAttribute('stroke-linejoin', 'round');
+    assert.dom(path(0)).hasClass('text-foreground');
+    assert.dom(path(0)).hasAttribute('d', 'M100 100L300 100L300 300');
+    const id = path(0).dataset['id'] ?? '';
+    assert.true(UUID.test(id), id);
+    assert.deepEqual(edits, [
+      [
+        'create',
+        {
+          id,
+          strokeColor: 'text-foreground',
+          strokeWidth: 4,
+          d: 'M100 100L300 100L300 300',
+        },
+      ],
+    ]);
+  });
+
+  test('a curved stroke is smoothed to 6px on screen, whatever the scale', async function (assert) {
+    await setup();
+    const wave: [number, number][] = Array.from({ length: 121 }, (_, i) => [
+      100 + i * 4,
+      300 + 60 * Math.sin(i / 10) + (((i * 7) % 5) - 2),
+    ]);
+
+    await drag(...wave);
+
+    // Mapped to the screen and back, as the editor sees it.
+    const screen = DOMMatrix.fromMatrix(drawing().getScreenCTM() ?? undefined);
+    const points = wave.map(([x, y]) => {
+      const { clientX, clientY } = client(drawing(), x, y);
+      const at = new DOMPoint(clientX, clientY).matrixTransform(
+        screen.inverse(),
+      );
+      return { x: at.x, y: at.y };
+    });
+    const expected = formatPath(smoothPath(points, 6 / 0.5, 1 / 0.5));
+    assert.dom(path(0)).hasAttribute('d', expected);
+    assert.true(/^M\S+ [^L]+$/.test(expected), 'all curves');
+    assert.true(expected.split('C').length - 1 < 8, 'and few');
+  });
+
+  test('a stroke shows as drawn until it ends', async function (assert) {
+    await setup();
+
+    const p = await press([10, 20]);
+    assert.dom(`${DRAWING} path`).hasAttribute('d', 'M10 20L10 20');
+
+    await p.move(30, 20);
+    assert.dom(`${DRAWING} path`).hasAttribute('d', 'M10 20L10 20L30 20');
+    assert.deepEqual(edits, [], 'nothing is reported mid-stroke');
+
+    await p.up();
+    assert.dom(`${DRAWING} path`).hasAttribute('d', 'M10 20L30 20');
+    assert.strictEqual(edits.length, 1);
+  });
+
+  test('a cancelled stroke is kept', async function (assert) {
+    await setup();
+
+    const p = await press([10, 20]);
+    await p.move(30, 20);
+    await p.cancel();
+
+    assert.dom(`${DRAWING} path`).hasAttribute('d', 'M10 20L30 20');
+    assert.strictEqual(edits.length, 1);
+  });
+
+  test('a stroke that never moves is a dot', async function (assert) {
+    await setup();
+
+    await drag([50, 60]);
+
+    assert.dom(`${DRAWING} path`).hasAttribute('d', 'M50 60L50 60');
+    assert.strictEqual(edits.length, 1);
+  });
+
+  test('strokes in quick succession are each reported at once', async function (assert) {
+    await setup();
+
+    dragNow(...lShape());
+    assert.strictEqual(edits.length, 1);
+    dragNow([500, 100], [600, 200]);
+    assert.strictEqual(edits.length, 2);
+    assert.strictEqual(new Set(paths().map((p) => p.dataset['id'])).size, 2);
+
+    await settled();
+    assert.strictEqual(edits.length, 2, 'nothing more is reported later');
+  });
+
+  test('a secondary button or a second pointer draws nothing', async function (assert) {
+    await setup();
+
+    await triggerEvent(drawing(), 'pointerdown', {
+      ...pointer(client(drawing(), 10, 10)),
+      button: 2,
+    });
+    assert.strictEqual(paths().length, 0);
+
+    const p = await press([10, 10]);
+    await triggerEvent(drawing(), 'pointerdown', {
+      ...pointer(client(drawing(), 50, 50)),
+      pointerId: 2,
+      isPrimary: false,
+    });
+    await p.up();
+    assert.strictEqual(paths().length, 1);
+    assert.strictEqual(edits.length, 1);
+  });
+
+  test('it reports each drag, ending once its edits are reported', async function (assert) {
+    await setup();
+
+    const p = await press([10, 20]);
+    assert.deepEqual(drags, [[true, 0]]);
+    await p.up();
+    assert.deepEqual(drags, [
+      [true, 0],
+      [false, 1],
+    ]);
+  });
+
+  test('every edit’s data matches the grammar the API takes', async function (assert) {
+    await setup([], 'Marker');
+    await drag([10.123, 20.987]);
+    await drag([-60, -40], [-3.333, 5.777], [40.1, -7.999]);
+    const scribble: [number, number][] = Array.from({ length: 90 }, (_, i) => [
+      400 + 200 * Math.sin(i / 3) + i,
+      300 + 150 * Math.cos(i / 5),
+    ]);
+    await drag(...scribble);
+    await drag(...lShape());
+
+    await click('[aria-label="Select"]');
+    // Every path, then moved by its first; a turn; and a mirroring scale.
+    await drag([-300, -100], [1500, 800]);
+    assert.strictEqual(outlined().length, 4);
+    await drag(path(3), [200, 100], [-200.7, 55.3]);
+    const turn = present(boxHandles()[1], 'the top right handle');
+    await drag([turn.x + 30, turn.y - 30], [turn.x + 90, turn.y + 400]);
+    const corner = present(boxHandles()[2], 'the bottom right handle');
+    await drag([corner.x, corner.y], [corner.x - 2000, corner.y - 900, SHIFT]);
+
+    const written = edits.map((edit) => {
+      if (edit[0] === 'create') return edit[1].d;
+      return edit[0] === 'update' ? edit[2].d : undefined;
+    });
+    assert.strictEqual(written.length, 16, 'four of each');
+    for (const d of written) assert.true(D.test(d ?? ''), d);
+  });
+
+  test('stored data not written as the editor writes it is left until it moves', async function (assert) {
+    // A square, drawn back to its start before it closes.
+    const d = 'M100.50 100L200 100L200 200L100.50 100Z';
+    await setup(drawingOf(d), 'Select');
+
+    await drag(path(0), [150, 100]);
+    assert.dom(path(0)).hasAttribute('d', d);
+    await drag(path(0), [150, 100], [180, 130], [150, 100]);
+    assert.deepEqual(edits, [], 'a move back to the start');
+
+    await drag(path(0), [150, 100], [160, 110]);
+    assert.deepEqual(edits, [
+      ['update', 'p0', { d: 'M110.5 110L210 110L210 210Z' }],
+    ]);
+  });
+
+  test('the toolbar is labelled, and its icons are hidden', async function (assert) {
+    await setup();
+
+    assert.dom('[role="toolbar"]').hasAria('label', 'Drawing tools');
+    assert.deepEqual(
+      findAll('[role="toolbar"] [aria-label]').map((control) => [
+        control.getAttribute('aria-label'),
+        control.getAttribute('title'),
+      ]),
+      [
+        'Select',
+        'Marker',
+        'Color',
+        'Size',
+        'Delete selected paths',
+        'Undo',
+        'Redo',
+      ].map((label) => [label, label]),
+    );
+    for (const icon of findAll('[role="toolbar"] svg')) {
+      assert.dom(icon).hasAria('hidden', 'true');
+    }
+    assert.deepEqual(
+      findAll('[aria-label="Color"] option').map((option) => [
+        (option as HTMLOptionElement).value,
+        option.textContent.trim(),
+      ]),
+      COLORS.map(({ stroke, label }) => [stroke, label]),
+    );
+    assert.deepEqual(
+      findAll('[aria-label="Size"] option').map((option) => [
+        Number((option as HTMLOptionElement).value),
+        option.textContent.trim(),
+      ]),
+      SIZES.map(({ width, label }) => [width, label]),
+    );
+  });
+
+  test('the tool buttons choose the tool and cursor', async function (assert) {
+    await setup();
+
+    assert.dom('[aria-label="Marker"]').hasAria('pressed', 'true');
+    assert.dom('[aria-label="Select"]').hasAria('pressed', 'false');
+    assert.dom(canvas()).hasClass('cursor-crosshair');
+
+    await click('[aria-label="Select"]');
+    assert.dom('[aria-label="Select"]').hasAria('pressed', 'true');
+    assert.dom('[aria-label="Marker"]').hasAria('pressed', 'false');
+    assert.dom(canvas()).hasClass('cursor-default');
+
+    await click('[aria-label="Marker"]');
+    assert.dom(canvas()).hasClass('cursor-crosshair');
+  });
+
+  test('the color and size selects style the next stroke', async function (assert) {
+    await setup();
+
+    await select('[aria-label="Color"]', 'text-danger-500');
+    await select('[aria-label="Size"]', '16');
+
+    assert
+      .dom('[aria-label="Color"] selectedcontent .bg-danger-500')
+      .exists('the select shows the chosen swatch');
+    assert
+      .dom('[aria-label="Size"] selectedcontent .size-4')
+      .exists('the select shows the chosen dot');
+    assert.deepEqual(edits, [], 'with nothing selected, nothing is edited');
+
+    await drag([10, 10], [50, 50]);
+
+    assert.dom(`${DRAWING} path`).hasAttribute('class', 'text-danger-500');
+    assert.dom(`${DRAWING} path`).hasAttribute('stroke-width', '16');
+    assert.deepEqual(
+      edits.map(([, created]) => ({ ...(created as Path), id: '' })),
+      [
+        {
+          id: '',
+          strokeColor: 'text-danger-500',
+          strokeWidth: 16,
+          d: 'M10 10L50 50',
+        },
+      ],
+    );
+  });
+
+  test('each color is drawn in its own color', async function (assert) {
+    await setup();
+
+    for (const [index, color] of COLORS.entries()) {
+      await select('[aria-label="Color"]', color.stroke);
+      await drag([10, 10 + index * 20], [100, 10 + index * 20]);
+    }
+
+    assert.deepEqual(
+      paths().map((element) => element.getAttribute('class')),
+      COLORS.map((color) => color.stroke),
+    );
+    const computed = new Set(
+      paths().map((element) => getComputedStyle(element).stroke),
+    );
+    assert.strictEqual(computed.size, COLORS.length);
+  });
+
+  test('restyling selected paths sends nothing for those that already match', async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+    await drag([50, 50], [250, 350]);
+    assert.strictEqual(outlined().length, 3);
+
+    await select('[aria-label="Color"]', 'text-danger-500');
+    await select('[aria-label="Size"]', '2');
+
+    assert.deepEqual(edits, [
+      ['update', 'p2', { strokeColor: 'text-danger-500' }],
+      ['update', 'p0', { strokeWidth: 2 }],
+    ]);
+  });
+
+  test('restyling a selection also styles the next stroke', async function (assert) {
+    await setup(TWO_PATHS, 'Select');
+    await drag(path(0), [150, 100]);
+    await select('[aria-label="Color"]', 'text-primary-500');
+    await select('[aria-label="Size"]', '2');
+    await click('[aria-label="Marker"]');
+    await drag([500, 500], [600, 600]);
+
+    assert.dom(path(2)).hasAttribute('class', 'text-primary-500');
+    assert.dom(path(2)).hasAttribute('stroke-width', '2');
+  });
+
+  test('selecting a path shows its color and size in the selects', async function (assert) {
+    await setup(TWO_PATHS, 'Select');
+    await drag(path(0), [150, 100]);
+
+    assert.dom('[aria-label="Color"]').hasValue('text-success-500');
+    assert.dom('[aria-label="Size"]').hasValue('8');
+
+    await drag(path(1), [150, 300]);
+    assert.dom('[aria-label="Color"]').hasValue('text-foreground');
+    assert.dom('[aria-label="Size"]').hasValue('4');
+    assert.deepEqual(edits, [], 'selecting reports no edit');
+  });
+
+  test('choosing a tool mid-drag keeps what the drag showed, and ends it', async function (assert) {
+    await setup(TWO_PATHS, 'Select');
+    const p = await press(path(0), [150, 100]);
+    await p.move(160, 110);
+    await click('[aria-label="Marker"]');
+
+    assert.deepEqual(edits, [['update', 'p0', { d: 'M110 110L210 110' }]]);
+    await p.move(300, 300);
+    await p.up();
+    assert.dom(path(0)).hasAttribute('d', 'M110 110L210 110');
+    assert.strictEqual(edits.length, 1);
+  });
+
+  test('deleting mid-drag deletes for good', async function (assert) {
+    await setup(TWO_PATHS, 'Select');
+    const p = await press(path(0), [150, 100]);
+    await p.move(160, 110);
+    await pressKey(canvas(), 'Delete');
+    await p.move(300, 300);
+    await p.up();
+
+    assert.deepEqual(edits, [
+      ['update', 'p0', { d: 'M110 110L210 110' }],
+      ['delete', 'p0'],
+    ]);
+    assert.strictEqual(paths().length, 1);
+    assert.dom(`${OVERLAY} g`).doesNotExist();
+  });
+
+  test('the selects show their defaults from the first render', async function (assert) {
+    await setup();
+
+    assert.dom('[aria-label="Color"]').hasValue('text-foreground');
+    assert
+      .dom('[aria-label="Color"] option:checked')
+      .hasValue('text-foreground');
+    assert
+      .dom('[aria-label="Color"] selectedcontent .bg-foreground')
+      .exists('the color select shows the default swatch');
+    assert.dom('[aria-label="Size"]').hasValue('4');
+    assert.dom('[aria-label="Size"] option:checked').hasValue('4');
+    assert
+      .dom('[aria-label="Size"] selectedcontent .size-2')
+      .exists('the size select shows the Medium dot');
+  });
+
+  test("the selects show a selected path's style", async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+    await drag(path(0), [150, 100]);
+
+    assert
+      .dom('[aria-label="Color"] selectedcontent .bg-danger-500')
+      .exists("the color select shows the path's swatch");
+    assert
+      .dom('[aria-label="Color"] selectedcontent .bg-foreground')
+      .doesNotExist();
+    assert
+      .dom('[aria-label="Size"] selectedcontent .size-3')
+      .exists("the size select shows the path's dot");
+    assert.dom('[aria-label="Size"] selectedcontent .size-2').doesNotExist();
+  });
+
+  test('the delete button is disabled until a path is selected', async function (assert) {
+    await setup();
+
+    assert.dom('[aria-label="Delete selected paths"]').isDisabled();
+    assert.strictEqual(findAll('[role="toolbar"] select').length, 2);
+  });
+
+  test('clicking a path with the select tool outlines it and its joints', async function (assert) {
+    const d = 'M100 100L150 100L150 150C160 150 170 160 170 170L180 180Z';
+    await setup(drawingOf(d));
+
+    await click('[aria-label="Select"]');
+    assert.dom(OUTLINE).doesNotExist('nothing is selected yet');
+    await drag(path(0), [100, 100]);
+
+    assert.dom(OUTLINE).hasAttribute('d', d);
+    assert.dom(OUTLINE).hasAttribute('vector-effect', 'non-scaling-stroke');
+    assert.dom(`${OVERLAY} g`).hasClass('stroke-primary-500');
+    assert.deepEqual(
+      findAll(JOINT).map((joint) => joint.getAttribute('d')),
+      ['M100 100h0', 'M150 100h0', 'M150 150h0', 'M170 170h0', 'M180 180h0'],
+    );
+    assert.strictEqual(path(0).getAttribute('d'), d, 'the path is unchanged');
+    assert.deepEqual(edits, [], 'selecting reports no edit');
+  });
+
+  test('dragging a path with the select tool moves it', async function (assert) {
+    await setup(TWO_PATHS, 'Select');
+    await drag(path(0), [150, 100], [160, 120], [180, 140]);
+
+    assert.dom(path(0)).hasAttribute('d', 'M130 140L230 140');
+    assert.dom(path(0)).doesNotHaveAttribute('transform');
+    assert.dom(path(1)).hasAttribute('d', 'M100 300L200 300');
+    assert.dom(OUTLINE).hasAttribute('d', 'M130 140L230 140');
+    assert.deepEqual(
+      findAll(JOINT).map((joint) => joint.getAttribute('d')),
+      ['M130 140h0', 'M230 140h0'],
+    );
+    assert.deepEqual(edits, [['update', 'p0', { d: 'M130 140L230 140' }]]);
+  });
+
+  test('clicking empty canvas deselects, and another path selects it', async function (assert) {
+    await setup(TWO_PATHS, 'Select');
+    await drag(path(0), [150, 100]);
+    assert.dom(OUTLINE).hasAttribute('d', 'M100 100L200 100');
+
+    await drag(path(1), [150, 300]);
+    assert.dom(OUTLINE).exists({ count: 1 });
+    assert.dom(OUTLINE).hasAttribute('d', 'M100 300L200 300');
+
+    await drag([600, 200]);
+    assert.dom(`${OVERLAY} g`).doesNotExist();
+    assert.dom('[aria-label="Delete selected paths"]').isDisabled();
+    assert.deepEqual(edits, []);
+  });
+
+  test('the color and size selects restyle the selected path', async function (assert) {
+    await setup(TWO_PATHS, 'Select');
+    await drag(path(0), [150, 100]);
+    await select('[aria-label="Color"]', 'text-danger-500');
+
+    assert.dom(path(0)).hasClass('text-danger-500');
+    assert.dom(path(0)).doesNotHaveClass('text-success-500');
+    assert.dom(path(0)).hasAttribute('stroke', 'currentColor');
+    assert.deepEqual(edits, [
+      ['update', 'p0', { strokeColor: 'text-danger-500' }],
+    ]);
+
+    await select('[aria-label="Size"]', '16');
+
+    assert.dom(path(0)).hasAttribute('stroke-width', '16');
+    assert.dom(path(1)).hasAttribute('stroke-width', '4');
+    assert.dom(path(1)).hasClass('text-foreground');
+    assert.deepEqual(edits.slice(1), [['update', 'p0', { strokeWidth: 16 }]]);
+  });
+
+  test('the delete button deletes the selected path', async function (assert) {
+    await setup(TWO_PATHS);
+
+    assert.dom('[aria-label="Delete selected paths"]').isDisabled();
+    await click('[aria-label="Select"]');
+    await drag(path(1), [150, 300]);
+    assert.dom('[aria-label="Delete selected paths"]').isEnabled();
+
+    const kept = path(0);
+    await click('[aria-label="Delete selected paths"]');
+
+    assert.deepEqual(paths(), [kept]);
+    assert.dom(`${OVERLAY} g`).doesNotExist();
+    assert.dom('[aria-label="Delete selected paths"]').isDisabled();
+    assert.deepEqual(edits, [['delete', 'p1']]);
+  });
+
+  test('choosing another tool drops the selection', async function (assert) {
+    await setup(TWO_PATHS, 'Select');
+    await drag(path(0), [150, 100]);
+    await click('[aria-label="Select"]');
+    assert.dom(OUTLINE).exists('choosing the select tool again keeps it');
+
+    await click('[aria-label="Marker"]');
+    assert.dom(`${OVERLAY} g`).doesNotExist();
+    assert.dom('[aria-label="Delete selected paths"]').isDisabled();
+    assert.deepEqual(edits, []);
+  });
+
+  test('a move that ends where it started is not an edit', async function (assert) {
+    await setup(TWO_PATHS, 'Select');
+    await drag(path(0), [150, 100], [150, 100]);
+    assert.deepEqual(edits, [], 'a move that goes nowhere');
+
+    await drag(path(0), [150, 100], [200, 150], [150, 100]);
+    assert.dom(path(0)).hasAttribute('d', 'M100 100L200 100');
+    assert.deepEqual(edits, [], 'a move back to the start');
+  });
+
+  test('dragging empty canvas with the select tool draws a marquee', async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+
+    const p = await press([300, 50]);
+    assert.dom(MARQUEE).doesNotExist('a press alone draws no marquee');
+
+    await p.move(500, 150);
+    const rect = present(find(MARQUEE_RECT), 'the marquee outline');
+    assert.deepEqual(
+      ['x', 'y', 'width', 'height'].map((name) => rounded(rect, name)),
+      [300, 50, 200, 100],
+    );
+    assert.dom(rect).hasAttribute('fill', 'none');
+    assert.dom(MARQUEE).hasClass('stroke-primary-500');
+    assert.dom(rect).hasAttribute('stroke-dasharray');
+    assert.dom(rect).hasAttribute('stroke-width', '1');
+    assert.dom(rect).hasAttribute('vector-effect', 'non-scaling-stroke');
+    assert.deepEqual(
+      findAll(MARQUEE_CORNER).map((corner) => corner.getAttribute('d')),
+      ['M300 50h0', 'M500 50h0', 'M500 150h0', 'M300 150h0'],
+    );
+    assert.dom(MARQUEE_CORNER).hasAttribute('stroke-linecap', 'square');
+    assert.dom(OUTLINE).doesNotExist('it touches no path');
+
+    await p.up();
+    assert.dom(MARQUEE).doesNotExist();
+    await settledWithNoEdits(assert, 'a marquee reports no edit');
+  });
+
+  test('a marquee selects the paths it touches as it grows', async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+
+    const p = await press([50, 50]);
+    await p.move(250, 90);
+    assert.deepEqual(outlined(), [], 'short of the first path');
+
+    await p.move(250, 150);
+    assert.deepEqual(outlined(), ['M100 100L200 100']);
+
+    await p.move(150, 250);
+    assert.deepEqual(outlined(), ['M100 100L200 100', 'M100 200L200 200']);
+    assert.strictEqual(findAll(JOINT).length, 4, 'two joints each');
+
+    await p.move(150, 150);
+    assert.deepEqual(outlined(), ['M100 100L200 100'], 'and as it shrinks');
+
+    await p.move(150, 250);
+    await p.up();
+    assert.deepEqual(
+      outlined(),
+      ['M100 100L200 100', 'M100 200L200 200'],
+      'the selection stays once it ends',
+    );
+    assert.dom('[aria-label="Delete selected paths"]').isEnabled();
+    await settledWithNoEdits(assert);
+  });
+
+  test('a marquee works dragged up and to the left', async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+    await drag([250, 250], [180, 150]);
+
+    assert.deepEqual(outlined(), ['M100 200L200 200']);
+    assert.deepEqual(edits, []);
+  });
+
+  test('a marquee selects a curve by its stroke, not its bounds', async function (assert) {
+    // A semicircle over (250, 300), radius 150, bulging up to y = 150.
+    await setup(
+      drawingOf(
+        'M100 300C100 217.16 167.16 150 250 150C332.84 150 400 217.16 400 300',
+      ),
+      'Select',
+    );
+    await drag([200, 250], [300, 290]);
+    assert.deepEqual(outlined(), [], 'inside its curve, within its bounds');
+
+    await drag([240, 140], [260, 160]);
+    assert.strictEqual(outlined().length, 1, 'across its stroke');
+  });
+
+  test('a marquee selects a dot', async function (assert) {
+    await setup(drawingOf('M150 150L150 150'), 'Select');
+    await drag([140, 140], [160, 160]);
+
+    assert.deepEqual(outlined(), ['M150 150L150 150']);
+  });
+
+  test('clicking empty canvas drops a selection of several paths', async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+    await drag([50, 50], [250, 250]);
+    assert.strictEqual(outlined().length, 2);
+
+    await drag([600, 380]);
+    assert.dom(`${OVERLAY} g`).doesNotExist();
+    assert.dom('[aria-label="Delete selected paths"]').isDisabled();
+  });
+
+  test('clicking an unselected path selects only it', async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+    await drag([50, 50], [250, 250]);
+    await drag(path(2), [150, 300]);
+
+    assert.deepEqual(outlined(), ['M100 300L200 300']);
+    assert.dom('[aria-label="Color"]').hasValue('text-success-500');
+  });
+
+  test('dragging one of several selected paths moves them all', async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+    await drag([50, 50], [250, 250]);
+    await drag(path(1), [150, 200]);
+    assert.strictEqual(outlined().length, 2, 'clicking one keeps them all');
+    assert.deepEqual(edits, []);
+
+    await drag(path(1), [150, 200], [160, 210], [170, 230]);
+
+    assert.dom(path(0)).hasAttribute('d', 'M120 130L220 130');
+    assert.dom(path(1)).hasAttribute('d', 'M120 230L220 230');
+    assert.dom(path(2)).hasAttribute('d', 'M100 300L200 300');
+    assert.deepEqual(outlined(), ['M120 130L220 130', 'M120 230L220 230']);
+    assert.deepEqual(edits, [
+      ['update', 'p0', { d: 'M120 130L220 130' }],
+      ['update', 'p1', { d: 'M120 230L220 230' }],
+    ]);
+  });
+
+  test('the color and size selects restyle every selected path', async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+    await drag([50, 150], [250, 350]);
+    await select('[aria-label="Color"]', 'text-primary-500');
+
+    assert.dom(path(0)).hasClass('text-danger-500');
+    assert.dom(path(1)).hasClass('text-primary-500');
+    assert.dom(path(1)).doesNotHaveClass('text-danger-500');
+    assert.dom(path(2)).hasClass('text-primary-500');
+    assert.dom(path(2)).doesNotHaveClass('text-success-500');
+    assert.dom(path(2)).hasAttribute('stroke', 'currentColor');
+    assert.deepEqual(edits, [
+      ['update', 'p1', { strokeColor: 'text-primary-500' }],
+      ['update', 'p2', { strokeColor: 'text-primary-500' }],
+    ]);
+
+    await select('[aria-label="Size"]', '16');
+
+    assert.dom(path(0)).hasAttribute('stroke-width', '8');
+    assert.dom(path(1)).hasAttribute('stroke-width', '16');
+    assert.dom(path(2)).hasAttribute('stroke-width', '16');
+    assert.deepEqual(edits.slice(2), [
+      ['update', 'p1', { strokeWidth: 16 }],
+      ['update', 'p2', { strokeWidth: 16 }],
+    ]);
+  });
+
+  test('after a marquee, the selects show a style the paths share', async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+    // The bottom two: mixed colors, both fine.
+    await drag([50, 150], [250, 350]);
+    assert.dom('[aria-label="Color"]').hasValue('text-foreground');
+    assert.dom('[aria-label="Size"]').hasValue('2');
+
+    // The top two: both red, mixed sizes.
+    await drag([50, 50], [250, 250]);
+    assert.dom('[aria-label="Color"]').hasValue('text-danger-500');
+    assert.dom('[aria-label="Size"]').hasValue('2');
+
+    // Nothing.
+    await drag([500, 50], [600, 350]);
+    assert.dom('[aria-label="Color"]').hasValue('text-danger-500');
+    assert.dom('[aria-label="Size"]').hasValue('2');
+    assert.deepEqual(edits, []);
+  });
+
+  test('the delete button deletes every selected path', async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+    await drag([50, 150], [250, 350]);
+    const kept = path(0);
+    await click('[aria-label="Delete selected paths"]');
+
+    assert.deepEqual(paths(), [kept]);
+    assert.dom(`${OVERLAY} g`).doesNotExist();
+    assert.dom('[aria-label="Delete selected paths"]').isDisabled();
+    assert.deepEqual(edits, [
+      ['delete', 'p1'],
+      ['delete', 'p2'],
+    ]);
+  });
+
+  test('the canvas is a focusable, labelled application', async function (assert) {
+    await setup();
+
+    assert.dom(canvas()).hasAttribute('tabindex', '0');
+    assert.dom(canvas()).hasAttribute('role', 'application');
+    assert.dom(canvas()).hasAttribute('aria-label', 'Drawing canvas');
+  });
+
+  test('pressing on a path with the select tool focuses the canvas', async function (assert) {
+    await setup(TWO_PATHS, 'Select');
+    assert.dom(canvas()).isNotFocused();
+    await drag(path(1), [150, 300]);
+
+    assert.dom(canvas()).isFocused();
+  });
+
+  for (const key of ['Delete', 'Backspace']) {
+    test(`${key} deletes every selected path`, async function (assert) {
+      await setup(THREE_PATHS, 'Select');
+      await drag([50, 150], [250, 350]);
+      assert.strictEqual(outlined().length, 2);
+      assert.dom(canvas()).isFocused();
+      const kept = path(0);
+
+      const prevented = await pressKey(canvas(), key);
+
+      assert.true(prevented, 'the key is default-prevented');
+      assert.deepEqual(paths(), [kept]);
+      assert.dom(`${OVERLAY} g`).doesNotExist();
+      assert.dom('[aria-label="Delete selected paths"]').isDisabled();
+      assert.deepEqual(edits, [
+        ['delete', 'p1'],
+        ['delete', 'p2'],
+      ]);
+    });
+  }
+
+  test('Delete with nothing selected does nothing', async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+    const prevented = await pressKey(canvas(), 'Delete');
+    await settled();
+
+    assert.false(prevented, 'the key is not default-prevented');
+    assert.strictEqual(paths().length, 3);
+    assert.deepEqual(edits, []);
+  });
+
+  test("Delete and Backspace in the toolbar's controls do not delete paths", async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+    await drag(path(0), [150, 100]);
+    await triggerKeyEvent('[aria-label="Size"]', 'keydown', 'Delete');
+    await triggerKeyEvent('[aria-label="Color"]', 'keydown', 'Backspace');
+    await triggerKeyEvent('[aria-label="Select"]', 'keydown', 'Delete');
+
+    assert.strictEqual(paths().length, 3);
+    assert.strictEqual(outlined().length, 1);
+    assert.deepEqual(edits, []);
+  });
+
+  test('other keys on the canvas do nothing', async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+    await drag(path(0), [150, 100]);
+    assert.false(await pressKey(canvas(), 'Enter'));
+    assert.false(await pressKey(canvas(), 'X'));
+    await settled();
+
+    assert.strictEqual(paths().length, 3);
+    assert.strictEqual(outlined().length, 1);
+    assert.deepEqual(edits, []);
+  });
+
+  test('choosing another tool drops a selection of several paths', async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+    await drag([50, 50], [250, 350]);
+    assert.strictEqual(outlined().length, 3);
+
+    await click('[aria-label="Marker"]');
+    assert.dom(`${OVERLAY} g`).doesNotExist();
+    assert.dom('[aria-label="Delete selected paths"]').isDisabled();
+  });
+
+  test('other paths passed mid-marquee drop it', async function (assert) {
+    const state = await setupState(THREE_PATHS, 'Select');
+    const svg = drawing();
+
+    const p = await press([50, 50]);
+    await p.move(250, 150);
+    assert.dom(MARQUEE).exists();
+
+    state.paths = drawingOf('M0 0L5 5');
+    await settled();
+    assert.dom(`${OVERLAY} g`).doesNotExist();
+
+    await triggerEvent(drawing(), 'pointerup', pointer(client(svg, 250, 150)));
+    assert.dom(`${OVERLAY} g`).doesNotExist();
+  });
+
+  test('Shift-clicking another path adds it to the selection', async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+    await drag(path(0), [150, 100]);
+    await drag(path(2), SHIFT, [150, 300]);
+
+    assert.deepEqual(outlined(), ['M100 100L200 100', 'M100 300L200 300']);
+    assert.dom('[aria-label="Delete selected paths"]').isEnabled();
+    assert.deepEqual(edits, []);
+  });
+
+  test('a Shift-press is default-prevented, so it never extends a text selection', async function (assert) {
+    await setup(THREE_PATHS);
+    const presses: PointerEvent[] = [];
+    drawing().addEventListener('pointerdown', (event) => presses.push(event));
+
+    await click('[aria-label="Select"]');
+    await drag(path(0), SHIFT, [150, 100]);
+    await drag(SHIFT, [600, 380]);
+
+    assert.deepEqual(
+      presses.map((event) => [event.shiftKey, event.defaultPrevented]),
+      [
+        [true, true],
+        [true, true],
+      ],
+      'on a path and on empty canvas',
+    );
+  });
+
+  test('Shift-clicking a selected path takes it out, and its drag moves nothing', async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+    await drag([50, 50], [250, 250]);
+    assert.strictEqual(outlined().length, 2);
+
+    await drag(path(0), SHIFT, [150, 100], [160, 120], [170, 130]);
+
+    assert.deepEqual(outlined(), ['M100 200L200 200']);
+    assert.dom(path(0)).hasAttribute('d', 'M100 100L200 100');
+    assert.dom(path(1)).hasAttribute('d', 'M100 200L200 200');
+    assert.deepEqual(edits, []);
+  });
+
+  test('Shift-clicking the only selected path empties the selection', async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+    await drag(path(0), [150, 100]);
+    await drag(path(0), SHIFT, [150, 100]);
+
+    assert.dom(`${OVERLAY} g`).doesNotExist();
+    assert.dom('[aria-label="Delete selected paths"]').isDisabled();
+    assert.deepEqual(edits, []);
+  });
+
+  test('Shift-dragging an unselected path moves it with the selection', async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+    await drag(path(0), [150, 100]);
+    await drag(path(2), SHIFT, [150, 300], [160, 310], [170, 330]);
+
+    assert.dom(path(0)).hasAttribute('d', 'M120 130L220 130');
+    assert.dom(path(1)).hasAttribute('d', 'M100 200L200 200');
+    assert.dom(path(2)).hasAttribute('d', 'M120 330L220 330');
+    assert.deepEqual(outlined(), ['M120 130L220 130', 'M120 330L220 330']);
+    assert.deepEqual(edits, [
+      ['update', 'p0', { d: 'M120 130L220 130' }],
+      ['update', 'p2', { d: 'M120 330L220 330' }],
+    ]);
+  });
+
+  test('⌘ or Ctrl without Shift does not toggle', async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+    await drag(path(0), [150, 100]);
+    await drag(path(2), MOD_NOT_SHIFT, [150, 300]);
+    assert.deepEqual(outlined(), ['M100 300L200 300'], 'it selects only it');
+
+    await drag(path(2), MOD_NOT_SHIFT, [150, 300]);
+    assert.deepEqual(outlined(), ['M100 300L200 300'], 'it stays selected');
+  });
+
+  test('Shift-clicking empty canvas keeps the selection, unlike a plain click', async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+    await drag(path(0), [150, 100]);
+    canvas().blur();
+    await drag(SHIFT, [600, 380]);
+    assert.deepEqual(outlined(), ['M100 100L200 100']);
+    assert.dom('[aria-label="Delete selected paths"]').isEnabled();
+    assert.dom(canvas()).isFocused();
+
+    await drag([600, 380]);
+    assert.dom(`${OVERLAY} g`).doesNotExist();
+    assert.dom('[aria-label="Delete selected paths"]').isDisabled();
+    assert.deepEqual(edits, []);
+  });
+
+  test('a Shift-marquee adds the paths it touches to the selection', async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+    await drag(path(0), [150, 100]);
+    await drag(SHIFT, [50, 250], [250, 350]);
+
+    assert.deepEqual(outlined(), ['M100 100L200 100', 'M100 300L200 300']);
+    assert.strictEqual(findAll(JOINT).length, 4, 'two joints each');
+    assert.dom('[aria-label="Delete selected paths"]').isEnabled();
+    assert.deepEqual(edits, [], 'a Shift-marquee reports no edit');
+  });
+
+  test('a Shift-marquee over a selected path selects it once', async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+    await drag(path(0), [150, 100]);
+    // Far enough from the selected path's box not to turn it.
+    await drag(SHIFT, [40, 40], [250, 250]);
+
+    assert.deepEqual(outlined(), ['M100 100L200 100', 'M100 200L200 200']);
+    assert.strictEqual(findAll(JOINT).length, 4, 'two joints each');
+  });
+
+  test('a Shift-marquee that touches nothing keeps the selection', async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+    await drag(path(0), [150, 100]);
+    await drag(path(2), SHIFT, [150, 300]);
+    await drag(SHIFT, [500, 50], [600, 350]);
+
+    assert.deepEqual(outlined(), ['M100 100L200 100', 'M100 300L200 300']);
+    assert.deepEqual(edits, []);
+  });
+
+  test('a Shift-marquee adds what it touches as it goes, and keeps what was selected', async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+
+    await drag(path(0), [150, 100]);
+    const p = await press(SHIFT, [50, 250]);
+    assert.deepEqual(outlined(), ['M100 100L200 100'], 'a press keeps it');
+
+    await p.move(250, 350);
+    assert.deepEqual(outlined(), ['M100 100L200 100', 'M100 300L200 300']);
+    const rect = present(find(MARQUEE_RECT), 'the marquee outline');
+    assert.deepEqual(
+      ['x', 'y', 'width', 'height'].map((name) => rounded(rect, name)),
+      [50, 250, 200, 100],
+    );
+    assert.dom(rect).hasAttribute('stroke-dasharray');
+    assert.strictEqual(findAll(MARQUEE_CORNER).length, 4);
+
+    await p.move(250, 260);
+    assert.deepEqual(
+      outlined(),
+      ['M100 100L200 100'],
+      'it drops what it no longer touches, but not what was selected',
+    );
+
+    await p.move(250, 350);
+    await p.up();
+    assert.dom(MARQUEE).doesNotExist();
+    assert.deepEqual(outlined(), ['M100 100L200 100', 'M100 300L200 300']);
+    await settledWithNoEdits(assert);
+  });
+
+  test('a plain marquee replaces a selection', async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+    await drag(path(0), [150, 100]);
+    await drag(path(2), SHIFT, [150, 300]);
+    // Far enough from the selected paths' box not to turn it.
+    await drag([40, 150], [250, 250]);
+
+    assert.deepEqual(outlined(), ['M100 200L200 200']);
+  });
+
+  test('a marquee with ⌘ or Ctrl but not Shift replaces a selection', async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+    await drag(path(0), [150, 100]);
+    await drag(MOD_NOT_SHIFT, [50, 250], [250, 350]);
+    assert.deepEqual(outlined(), ['M100 300L200 300'], 'it selects only it');
+
+    await drag(MOD_NOT_SHIFT, [600, 380]);
+    assert.dom(`${OVERLAY} g`).doesNotExist('a click deselects');
+  });
+
+  test('Delete deletes every path selected with a Shift-marquee', async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+    const kept = path(1);
+    await drag(path(0), [150, 100]);
+    await drag(SHIFT, [50, 250], [250, 350]);
+    const prevented = await pressKey(canvas(), 'Delete');
+
+    assert.true(prevented);
+    assert.deepEqual(paths(), [kept]);
+    assert.dom('[aria-label="Delete selected paths"]').isDisabled();
+    assert.deepEqual(edits, [
+      ['delete', 'p0'],
+      ['delete', 'p2'],
+    ]);
+  });
+
+  test('a Shift-marquee shows the style the whole selection shares', async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+    // The top one: red, bold.
+    await drag(path(0), [150, 100]);
+    assert.dom('[aria-label="Color"]').hasValue('text-danger-500');
+    assert.dom('[aria-label="Size"]').hasValue('8');
+
+    // The middle one too: both red, mixed sizes, so the size stays, though
+    // the middle one alone is fine.
+    // Far enough from the selected path's box not to turn it.
+    await drag(SHIFT, [40, 150], [250, 250]);
+    assert.dom('[aria-label="Color"]').hasValue('text-danger-500');
+    assert.dom('[aria-label="Size"]').hasValue('8');
+
+    // Taking the top one out leaves the middle one: red, fine.
+    await drag(path(0), SHIFT, [150, 100]);
+    assert.dom('[aria-label="Size"]').hasValue('2');
+
+    // The bottom one too: mixed colors, both fine, though the bottom one
+    // alone is green.
+    await drag(SHIFT, [40, 250], [250, 350]);
+    assert.dom('[aria-label="Color"]').hasValue('text-danger-500');
+    assert.dom('[aria-label="Size"]').hasValue('2');
+
+    // Resizing restyles both.
+    await select('[aria-label="Size"]', '16');
+    assert.dom(path(0)).hasAttribute('stroke-width', '8');
+    assert.dom(path(1)).hasAttribute('stroke-width', '16');
+    assert.dom(path(2)).hasAttribute('stroke-width', '16');
+    assert.deepEqual(edits, [
+      ['update', 'p1', { strokeWidth: 16 }],
+      ['update', 'p2', { strokeWidth: 16 }],
+    ]);
+  });
+
+  test('Shift-clicking a path focuses the canvas, even to deselect it', async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+    await drag(path(0), SHIFT, [150, 100]);
+    assert.dom(canvas()).isFocused();
+    assert.deepEqual(outlined(), ['M100 100L200 100']);
+
+    canvas().blur();
+    await drag(path(0), SHIFT, [150, 100]);
+    assert.dom(canvas()).isFocused();
+    assert.dom(`${OVERLAY} g`).doesNotExist();
+  });
+
+  test('Delete deletes every path selected with Shift-clicks', async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+    const kept = path(1);
+    await drag(path(0), [150, 100]);
+    await drag(path(2), SHIFT, [150, 300]);
+    const prevented = await pressKey(canvas(), 'Delete');
+
+    assert.true(prevented);
+    assert.deepEqual(paths(), [kept]);
+    assert.dom('[aria-label="Delete selected paths"]').isDisabled();
+    assert.deepEqual(edits, [
+      ['delete', 'p0'],
+      ['delete', 'p2'],
+    ]);
+  });
+
+  test('Shift-clicks show the style the whole selection shares', async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+    // The middle one: red, fine.
+    await drag(path(1), [150, 200]);
+    assert.dom('[aria-label="Color"]').hasValue('text-danger-500');
+    assert.dom('[aria-label="Size"]').hasValue('2');
+
+    // The top one too: both red, mixed sizes, so the size stays.
+    await drag(path(0), SHIFT, [150, 100]);
+    assert.dom('[aria-label="Color"]').hasValue('text-danger-500');
+    assert.dom('[aria-label="Size"]').hasValue('2');
+
+    // Taking the middle one out leaves the top one: red, bold.
+    await drag(path(1), SHIFT, [150, 200]);
+    assert.dom('[aria-label="Color"]').hasValue('text-danger-500');
+    assert.dom('[aria-label="Size"]').hasValue('8');
+
+    // The bottom one too: mixed colors and sizes, so both stay.
+    await drag(path(2), SHIFT, [150, 300]);
+    assert.dom('[aria-label="Color"]').hasValue('text-danger-500');
+    assert.dom('[aria-label="Size"]').hasValue('8');
+
+    // Taking the top one out leaves the bottom one: green, fine.
+    await drag(path(0), SHIFT, [150, 100]);
+    assert.dom('[aria-label="Color"]').hasValue('text-success-500');
+    assert.dom('[aria-label="Size"]').hasValue('2');
+
+    // Recoloring restyles just what's still selected.
+    await select('[aria-label="Color"]', 'text-primary-500');
+    assert.dom(path(0)).hasClass('text-danger-500');
+    assert.dom(path(1)).hasClass('text-danger-500');
+    assert.dom(path(2)).hasClass('text-primary-500');
+    assert.strictEqual(edits.length, 1);
+  });
+
+  test('a jittery click on a path with the select tool only selects it', async function (assert) {
+    await setup(TWO_PATHS, 'Select');
+    const before = drawing().outerHTML;
+
+    await pressAndMove(path(0), [150, 100]);
+
+    assert.deepEqual(outlined(), ['M100 100L200 100']);
+    assert.dom(path(0)).hasAttribute('d', 'M100 100L200 100');
+    assert.strictEqual(drawing().outerHTML, before, 'the drawing is as it was');
+    await settledWithNoEdits(assert, 'selecting reports no edit');
+  });
+
+  test('a select tool drag past the threshold moves by the whole drag', async function (assert) {
+    await setup(TWO_PATHS, 'Select');
+
+    await pressAndMove(path(0), [150, 100], ...PAST_THRESHOLD);
+
+    assert.strictEqual(movedPx(100), DRAG_THRESHOLD_PX + 1);
+    assert.dom(path(0)).hasAttribute('d', /^M\S+ 100L\S+ 100$/);
+    await settled();
+    assert.strictEqual(edits.length, 1);
+  });
+
+  test('a jittery click on empty canvas draws no marquee, and deselects', async function (assert) {
+    await setup(TWO_PATHS, 'Select');
+    await drag(path(0), [100, 100]);
+    assert.strictEqual(outlined().length, 1);
+
+    const p = await press([600, 200]);
+    assert.dom(MARQUEE).doesNotExist('a press draws no marquee');
+    for (const [dx, dy] of JITTER) {
+      await p.nudge(dx, dy);
+      assert.dom(MARQUEE).doesNotExist(`nor a move of ${dx}, ${dy}`);
+    }
+    await p.up(p.start);
+
+    assert.dom(MARQUEE).doesNotExist();
+    assert.dom(SELECTED).doesNotExist('it deselects');
+    await settledWithNoEdits(assert);
+  });
+
+  test('a jittery Shift-click on empty canvas keeps the selection', async function (assert) {
+    await setup(TWO_PATHS, 'Select');
+    await drag(path(0), [100, 100]);
+    const selected = outlined();
+
+    await pressAndMove(SHIFT, [600, 200]);
+
+    assert.dom(MARQUEE).doesNotExist();
+    assert.deepEqual(outlined(), selected);
+    await settledWithNoEdits(assert);
+  });
+
+  test('a marquee starts past the threshold, from the press', async function (assert) {
+    await setup(THREE_PATHS, 'Select');
+
+    const p = await press([50, 50]);
+    await p.nudge(2, 0);
+    assert.dom(MARQUEE).doesNotExist('short of the threshold');
+
+    await p.move(250, 150);
+    const rect = present(find(MARQUEE_RECT), 'the marquee outline');
+    assert.deepEqual(
+      ['x', 'y', 'width', 'height'].map((name) => rounded(rect, name)),
+      [50, 50, 200, 100],
+    );
+    assert.deepEqual(outlined(), ['M100 100L200 100']);
+    await p.up();
+
+    assert.deepEqual(outlined(), ['M100 100L200 100']);
+    await settledWithNoEdits(assert);
+  });
+
+  module('undo and redo', function () {
+    test('undo and redo are disabled until there is something to undo or redo', async function (assert) {
+      await setup();
+      assert.dom('[aria-label="Undo"]').isDisabled();
+      assert.dom('[aria-label="Redo"]').isDisabled();
+      assert
+        .dom('[aria-label="Undo"]')
+        .hasAria('keyshortcuts', IS_APPLE ? 'Meta+Z' : 'Control+Z');
+      assert
+        .dom('[aria-label="Redo"]')
+        .hasAria(
+          'keyshortcuts',
+          IS_APPLE ? 'Meta+Shift+Z Meta+Y' : 'Control+Shift+Z Control+Y',
+        );
+
+      await drag(...lShape());
+      assert.dom('[aria-label="Undo"]').isEnabled();
+      assert.dom('[aria-label="Redo"]').isDisabled();
+
+      await click('[aria-label="Undo"]');
+      assert.dom('[aria-label="Undo"]').isDisabled();
+      assert.dom('[aria-label="Redo"]').isEnabled();
+    });
+
+    test('undo takes back a stroke, and redo draws it again, on top', async function (assert) {
+      await setup(TWO_PATHS);
+      await drag(...lShape());
+      const [, created] = present(edits[0], 'the create') as ['create', Path];
+      edits = [];
+
+      await click('[aria-label="Undo"]');
+      assert.deepEqual(
+        paths().map((element) => element.dataset['id']),
+        ['p0', 'p1'],
+      );
+      assert.deepEqual(edits, [['delete', created.id]]);
+
+      await select('[aria-label="Color"]', 'text-danger-500');
+      edits = [];
+      await click('[aria-label="Redo"]');
+      assert.deepEqual(
+        paths().map((element) => element.dataset['id']),
+        ['p0', 'p1', created.id],
+      );
+      assert.dom(path(2)).hasAttribute('d', created.d);
+      assert.dom(path(2)).hasClass('text-foreground', 'its own color');
+      assert.deepEqual(edits, [['create', created]]);
+    });
+
+    test('a restyle of several paths is one step, and only changes what it changed', async function (assert) {
+      await setup(THREE_PATHS, 'Select');
+      await drag([50, 50], [250, 350]);
+      await select('[aria-label="Color"]', 'text-success-500');
+      edits = [];
+
+      await click('[aria-label="Undo"]');
+      assert.deepEqual(
+        paths().map((element) => element.getAttribute('class')),
+        ['text-danger-500', 'text-danger-500', 'text-success-500'],
+      );
+      assert.deepEqual(edits, [
+        ['update', 'p0', { strokeColor: 'text-danger-500' }],
+        ['update', 'p1', { strokeColor: 'text-danger-500' }],
+      ]);
+      assert.dom('[aria-label="Undo"]').isDisabled('one step');
+
+      edits = [];
+      await click('[aria-label="Redo"]');
+      assert.deepEqual(
+        paths().map((element) => element.getAttribute('class')),
+        ['text-success-500', 'text-success-500', 'text-success-500'],
+      );
+      assert.deepEqual(edits, [
+        ['update', 'p0', { strokeColor: 'text-success-500' }],
+        ['update', 'p1', { strokeColor: 'text-success-500' }],
+      ]);
+    });
+
+    test('undo of a resize puts each width back, and the selects show it', async function (assert) {
+      await setup(THREE_PATHS, 'Select');
+      await drag([50, 150], [250, 350]);
+      await select('[aria-label="Size"]', '16');
+      edits = [];
+
+      await click('[aria-label="Undo"]');
+      assert.deepEqual(
+        paths().map((element) => element.getAttribute('stroke-width')),
+        ['8', '2', '2'],
+      );
+      assert.deepEqual(edits, [
+        ['update', 'p1', { strokeWidth: 2 }],
+        ['update', 'p2', { strokeWidth: 2 }],
+      ]);
+      assert.dom('[aria-label="Size"]').hasValue('2');
+      assert.deepEqual(outlined().length, 2, 'the selection survives');
+    });
+
+    test('undo puts deleted paths back on top, bottom to top, and redo deletes them again', async function (assert) {
+      await setup(THREE_PATHS, 'Select');
+      await drag(path(2), [150, 300]);
+      await drag(path(0), SHIFT, [150, 100]);
+      await click('[aria-label="Delete selected paths"]');
+      edits = [];
+
+      await click('[aria-label="Undo"]');
+      assert.deepEqual(
+        paths().map((element) => element.dataset['id']),
+        ['p1', 'p0', 'p2'],
+      );
+      assert.deepEqual(edits, [
+        ['create', present(THREE_PATHS[0], 'p0')],
+        ['create', present(THREE_PATHS[2], 'p2')],
+      ]);
+      assert.dom(`${OVERLAY} g`).doesNotExist('nothing is selected');
+
+      edits = [];
+      await click('[aria-label="Redo"]');
+      assert.deepEqual(
+        paths().map((element) => element.dataset['id']),
+        ['p1'],
+      );
+      assert.deepEqual(edits, [
+        ['delete', 'p0'],
+        ['delete', 'p2'],
+      ]);
+    });
+
+    test('undo of a move puts stored data back byte for byte, keeping the selection', async function (assert) {
+      const d = 'M100.50 100L200 100L200 200L100.50 100Z';
+      await setup(drawingOf(d, 'M100 300L200 300'), 'Select');
+      await drag([50, 50], [250, 350]);
+      await drag(path(0), [150, 100], [160, 110]);
+      edits = [];
+
+      await click('[aria-label="Undo"]');
+      assert.dom(path(0)).hasAttribute('d', d);
+      assert.dom(path(1)).hasAttribute('d', 'M100 300L200 300');
+      assert.deepEqual(edits, [
+        ['update', 'p0', { d }],
+        ['update', 'p1', { d: 'M100 300L200 300' }],
+      ]);
+      assert.deepEqual(outlined(), [d, 'M100 300L200 300']);
+
+      edits = [];
+      await click('[aria-label="Redo"]');
+      assert.deepEqual(outlined(), [
+        'M110.5 110L210 110L210 210Z',
+        'M110 310L210 310',
+      ]);
+      assert.deepEqual(edits, [
+        ['update', 'p0', { d: 'M110.5 110L210 110L210 210Z' }],
+        ['update', 'p1', { d: 'M110 310L210 310' }],
+      ]);
+    });
+
+    test('the selection keeps only the paths still drawn', async function (assert) {
+      await setup(TWO_PATHS);
+      await drag(...lShape());
+      await click('[aria-label="Select"]');
+      await drag([50, 50], [700, 400]);
+      assert.strictEqual(outlined().length, 3);
+
+      await click('[aria-label="Undo"]');
+      assert.deepEqual(outlined(), ['M100 100L200 100', 'M100 300L200 300']);
+    });
+
+    test('a new edit ends what redo could do', async function (assert) {
+      await setup();
+      await drag(...lShape());
+      await click('[aria-label="Undo"]');
+      await drag([100, 300], [300, 300]);
+
+      assert.dom('[aria-label="Redo"]').isDisabled();
+      assert.false(await redoKey(), 'the shortcut is left alone');
+      assert.strictEqual(paths().length, 1);
+    });
+
+    test('several undos go back step by step, and redos forward', async function (assert) {
+      await setup(drawingOf('M100 100L200 100'), 'Select');
+      await drag(path(0), [150, 100]);
+      await select('[aria-label="Color"]', 'text-danger-500');
+      await select('[aria-label="Size"]', '16');
+      await drag(path(0), [150, 100], [170, 100]);
+
+      await click('[aria-label="Undo"]');
+      assert.dom(path(0)).hasAttribute('d', 'M100 100L200 100');
+      assert.dom(path(0)).hasAttribute('stroke-width', '16');
+      await click('[aria-label="Undo"]');
+      assert.dom(path(0)).hasAttribute('stroke-width', '4');
+      assert.dom(path(0)).hasClass('text-danger-500');
+      await click('[aria-label="Undo"]');
+      assert.dom(path(0)).hasClass('text-foreground');
+      assert.dom('[aria-label="Undo"]').isDisabled();
+
+      await click('[aria-label="Redo"]');
+      await click('[aria-label="Redo"]');
+      assert.dom(path(0)).hasClass('text-danger-500');
+      assert.dom(path(0)).hasAttribute('stroke-width', '16');
+      assert.dom(path(0)).hasAttribute('d', 'M100 100L200 100');
+    });
+
+    test('the shortcuts undo and redo wherever focus is, default-prevented', async function (assert) {
+      await setup();
+      await drag(...lShape());
+
+      assert.true(await undoKey(), 'Mod-z');
+      assert.strictEqual(paths().length, 0);
+      assert.true(await redoKey(), 'Shift-Mod-z');
+      assert.strictEqual(paths().length, 1);
+      await undoKey();
+      assert.true(await pressShortcut('y', MOD), 'Mod-y');
+      assert.strictEqual(paths().length, 1);
+
+      await click('[aria-label="Select"]');
+      assert.true(
+        await pressShortcut('z', MOD, canvas()),
+        'with focus on the canvas',
+      );
+      assert.strictEqual(paths().length, 0);
+    });
+
+    test('other modifiers make them other shortcuts, and nothing to undo leaves them alone', async function (assert) {
+      await setup();
+      assert.false(await undoKey(), 'nothing to undo');
+      await drag(...lShape());
+
+      for (const modifiers of [
+        {},
+        NOT_MOD,
+        { ...MOD, ...NOT_MOD },
+        { ...MOD, altKey: true },
+      ]) {
+        assert.false(
+          await pressShortcut('z', modifiers),
+          JSON.stringify(modifiers),
+        );
+      }
+      assert.false(
+        await pressShortcut('Y', { ...MOD, shiftKey: true }),
+        'Shift-Mod-y',
+      );
+      assert.strictEqual(paths().length, 1);
+    });
+
+    test('the shortcuts leave text fields their own undo', async function (assert) {
+      await setup();
+      await drag(...lShape());
+      const input = document.createElement('input');
+      canvas().after(input);
+
+      assert.false(await pressShortcut('z', MOD, input));
+      assert.strictEqual(paths().length, 1);
+      input.remove();
+    });
+
+    test('mid-drag, undo and redo do nothing', async function (assert) {
+      await setup();
+      await drag(...lShape());
+      await click('[aria-label="Undo"]');
+      const p = await press([100, 300]);
+      await p.move(300, 300);
+      edits = [];
+
+      await undoKey();
+      await redoKey();
+      assert.deepEqual(edits, []);
+      await p.up();
+      assert.strictEqual(paths().length, 1, 'only the new stroke');
+      assert.dom('[aria-label="Redo"]').isDisabled();
+    });
+
+    test('other paths passed clear the history', async function (assert) {
+      const state = await setupState(TWO_PATHS);
+      await drag(...lShape());
+      await click('[aria-label="Undo"]');
+
+      state.paths = drawingOf('M0 0L5 5');
+      await settled();
+      assert.dom('[aria-label="Undo"]').isDisabled();
+      assert.dom('[aria-label="Redo"]').isDisabled();
+    });
+
+    test(`the history keeps the last ${HISTORY_DEPTH} edits`, async function (assert) {
+      await setup(drawingOf('M100 100L200 100'), 'Select');
+      await drag(path(0), [150, 100]);
+      for (let i = 0; i <= HISTORY_DEPTH; i++) {
+        await select('[aria-label="Size"]', i % 2 ? '4' : '8');
+      }
+
+      for (let i = 0; i < HISTORY_DEPTH; i++) {
+        await click('[aria-label="Undo"]');
+      }
+      assert.dom('[aria-label="Undo"]').isDisabled();
+      assert
+        .dom(path(0))
+        .hasAttribute('stroke-width', '8', 'the first edit is kept');
+    });
+  });
+
+  module('scaling and rotating', function () {
+    // An L, right from (100, 100) to (300, 100), then down to (300, 200):
+    // its box is 200 wide and 100 tall, centred on (200, 150).
+    const ELL = 'M100 100L300 100L300 200';
+    const ELL_BOX = 'M100 100L300 100L300 200L100 200Z';
+
+    /**
+     * Clicks a path with the select tool, selecting it.
+     *
+     * @param index - which path, from the bottom
+     * @param x - where, in drawing units
+     * @param y - where, in drawing units
+     */
+    async function clickPath(index: number, x: number, y: number) {
+      await drag(path(index), [x, y]);
+    }
+
+    /**
+     * @param px - screen pixels
+     * @returns how many drawing units span them
+     */
+    const units = (px: number) => px / pxPerUnit();
+
+    /**
+     * @returns where to press to turn the box from just outside its top right
+     *          corner, 30 units out along its diagonal, and its center,
+     *          from its handles
+     */
+    function rotateGrip(): { from: [number, number]; center: Point } {
+      const [tl, tr, br] = boxHandles();
+      if (!tl || !tr || !br) throw new Error('the box has no handles');
+      const center = { x: (tl.x + br.x) / 2, y: (tl.y + br.y) / 2 };
+      const dx = tr.x - center.x;
+      const dy = tr.y - center.y;
+      const out = 30 / Math.hypot(dx, dy);
+      return { from: [tr.x + dx * out, tr.y + dy * out], center };
+    }
+
+    /**
+     * @param point - the point
+     * @param center - the fixed point
+     * @param degrees - the turn, clockwise
+     * @returns where the point ends up
+     */
+    function turned(
+      point: [number, number],
+      center: Point,
+      degrees: number,
+    ): [number, number] {
+      const [x, y] = point;
+      const radians = (degrees * Math.PI) / 180;
+      const dx = x - center.x;
+      const dy = y - center.y;
+      return [
+        center.x + dx * Math.cos(radians) - dy * Math.sin(radians),
+        center.y + dx * Math.sin(radians) + dy * Math.cos(radians),
+      ];
+    }
+
+    /**
+     * Turns the selection by dragging from just outside its box's top right
+     * corner (see `rotateGrip`), about the box's center.
+     *
+     * @param degrees - the turn, clockwise
+     */
+    async function rotateBy(degrees: number): Promise<void> {
+      const { from, center } = rotateGrip();
+      await drag(from, turned(from, center, degrees));
+    }
+
+    module('the bounding box', function () {
+      test('a selected path is framed by its tight bounds, with a handle at each corner', async function (assert) {
+        await setup(drawingOf(ELL), 'Select');
+        assert.dom(BOX).doesNotExist('with nothing selected');
+
+        await clickPath(0, 200, 100);
+
+        assert.dom(BOX).exists({ count: 1 });
+        assert.dom(BOX).hasClass('stroke-primary-500');
+        assert.strictEqual(boxOutline(), ELL_BOX);
+        assert.dom(BOX_OUTLINE).hasAttribute('stroke-dasharray', '4 3');
+        assert.dom(BOX_OUTLINE).hasAttribute('fill', 'none');
+        assert.deepEqual(handleData(), [
+          'M100 100h0',
+          'M300 100h0',
+          'M300 200h0',
+          'M100 200h0',
+        ]);
+        assert.dom(BOX_HANDLE).hasAttribute('stroke-width', '7');
+        assert.dom(BOX_HANDLE).hasAttribute('stroke-linecap', 'square');
+        assert.deepEqual(outlined(), [ELL], 'the path is outlined as before');
+      });
+
+      test('a curve is framed where it turns', async function (assert) {
+        await setup(drawingOf(CURVE), 'Select');
+        await clickPath(0, 200, 262.5);
+        assert.strictEqual(
+          boxOutline(),
+          'M100 262.5L300 262.5L300 300L100 300Z',
+          'not out to its handles',
+        );
+      });
+
+      test('a straight line is framed by a box with no height', async function (assert) {
+        await setup(drawingOf('M100 100L200 100'), 'Select');
+        await clickPath(0, 150, 100);
+        assert.strictEqual(boxOutline(), 'M100 100L200 100L200 100L100 100Z');
+        assert.dom(`${BOX} rect`).doesNotExist();
+      });
+
+      test('several selected paths are framed together', async function (assert) {
+        await setup(
+          drawingOf('M100 100L200 100', 'M100 300L200 300'),
+          'Select',
+        );
+        await clickPath(0, 150, 100);
+        await drag(path(1), SHIFT, [150, 300]);
+
+        assert.dom(BOX).exists({ count: 1 });
+        assert.strictEqual(boxOutline(), 'M100 100L200 100L200 300L100 300Z');
+      });
+
+      test('there is no box during a marquee', async function (assert) {
+        await setup(drawingOf(ELL), 'Select');
+        await clickPath(0, 200, 100);
+
+        const p = await press([20, 20]);
+        await p.move(400, 300);
+        assert.dom(MARQUEE).exists();
+        assert.dom(BOX).doesNotExist('during a marquee');
+        await p.up();
+        assert.strictEqual(boxOutline(), ELL_BOX, 'around what it selected');
+
+        await drag([600, 350]);
+        assert.dom(BOX).doesNotExist('once deselected');
+      });
+
+      test('there is no box around a dot', async function (assert) {
+        await setup(drawingOf('M150 150L150 150'), 'Select');
+        await clickPath(0, 150, 150);
+
+        assert.deepEqual(outlined(), ['M150 150L150 150']);
+        assert.dom(BOX).doesNotExist();
+      });
+
+      test('the box follows a move', async function (assert) {
+        await setup(drawingOf(ELL), 'Select');
+        await drag(path(0), [200, 100], [250, 150]);
+
+        assert.strictEqual(boxOutline(), 'M150 150L350 150L350 250L150 250Z');
+      });
+    });
+
+    module('the cursor', function () {
+      test('hovering a handle shows a scale cursor along its diagonal', async function (assert) {
+        await setup(drawingOf('M100 100L200 200'), 'Select');
+        await clickPath(0, 150, 150);
+
+        await hover([200, 200]);
+        assert.true(decodedCursor().startsWith('url("data:image/svg+xml,'));
+        assert.true(decodedCursor().includes('rotate(45 16 16)'), 'turned');
+        assert.true(cursorOver().endsWith(' 10 10, nwse-resize'));
+
+        await hover([100, 200]);
+        assert.true(decodedCursor().includes('rotate(135 16 16)'));
+        assert.true(cursorOver().endsWith('nesw-resize'));
+
+        await hover([150, 300]);
+        assert.strictEqual(cursorOver(), 'default', 'off the handles');
+      });
+
+      test("on a straight box, a handle's cursor is at 45°, however wide the box", async function (assert) {
+        await setup(drawingOf(ELL), 'Select');
+        await clickPath(0, 200, 100);
+
+        // Not along its diagonal, atan(50 / 100), about 27°.
+        await hover([300, 200]);
+        assert.true(decodedCursor().includes('rotate(45 16 16)'));
+        await hover([300, 100]);
+        assert.true(decodedCursor().includes('rotate(315 16 16)'));
+        await hover([100, 100]);
+        assert.true(decodedCursor().includes('rotate(225 16 16)'));
+        await hover([100, 200]);
+        assert.true(decodedCursor().includes('rotate(135 16 16)'));
+      });
+
+      test("on a turned box, a handle's cursor runs along its diagonal", async function (assert) {
+        await setup(drawingOf(ELL), 'Select');
+        await clickPath(0, 200, 100);
+        await rotateBy(30);
+        const [, tr] = boxHandles();
+        if (!tr) throw new Error('the box has no handles');
+
+        await hover([tr.x, tr.y]);
+
+        // 30° on from the top right corner's diagonal, about -27°.
+        assert.true(decodedCursor().includes('rotate(3 16 16)'));
+      });
+
+      test("a handle's cursor shows over a path under it", async function (assert) {
+        await setup(drawingOf('M100 100L200 200'), 'Select');
+        await clickPath(0, 150, 150);
+
+        await hover(path(0), [200, 200]);
+        assert.true(cursorOver(path(0)).startsWith('url('));
+        assert.strictEqual(cursorOver(path(0)), cursorOver());
+
+        await hover(path(0), [150, 150]);
+        assert.strictEqual(cursorOver(path(0)), 'pointer', 'off the handle');
+      });
+
+      test('a handle is hovered within a few pixels of it on screen', async function (assert) {
+        await setup(drawingOf(ELL), 'Select');
+        await clickPath(0, 200, 100);
+
+        await hover([300 - units(5), 200 - units(5)]);
+        assert.true(cursorOver().startsWith('url('), '5px in');
+        await hover([300 - units(7), 200]);
+        assert.strictEqual(cursorOver(), 'default', '7px in');
+        await hover([300 + units(5), 200 + units(5)]);
+        assert.true(cursorOver().startsWith('url('), '5px out');
+      });
+
+      test('with no box, hovering changes nothing', async function (assert) {
+        await setup(drawingOf(ELL), 'Select');
+        await hover([300, 200]);
+        assert.strictEqual(cursorOver(), 'default', 'nothing selected');
+
+        await clickPath(0, 200, 100);
+        await hover([300, 200]);
+        assert.true(cursorOver().startsWith('url('));
+        // Deselecting lifts the pointer, which then hovers with no box.
+        await drag([600, 350]);
+        await hover([300, 200]);
+        assert.strictEqual(cursorOver(), 'default', 'deselected');
+      });
+
+      test('a scale keeps its cursor wherever the pointer goes, and a lifted mouse hovers', async function (assert) {
+        await setup(drawingOf(ELL), 'Select');
+        await clickPath(0, 200, 100);
+
+        let p = await press([300, 200]);
+        assert.true(decodedCursor().includes('rotate(45 16 16)'), 'pressed');
+        await p.move(200, 150);
+        assert.true(
+          decodedCursor().includes('rotate(45 16 16)'),
+          'off the handles',
+        );
+        await p.up();
+        assert.strictEqual(
+          boxOutline(),
+          'M100 100L200 100L200 150L100 150Z',
+          'it was halved',
+        );
+        assert.true(
+          decodedCursor().includes('rotate(45 16 16)'),
+          'lifted on its handle, it hovers there',
+        );
+
+        p = await press([200, 150]);
+        await p.cancel();
+        assert.strictEqual(
+          cursorOver(),
+          'default',
+          'a cancelled pointer is gone',
+        );
+
+        await hover([200, 150]);
+        p = await press([200, 150]);
+        await p.up({ pointerType: 'touch' });
+        assert.strictEqual(cursorOver(), 'default', 'and so is a finger');
+      });
+
+      test('other paths passed mid-scale drop it, and its cursor goes when the pointer lifts', async function (assert) {
+        const state = await setupState(drawingOf(ELL), 'Select');
+        await clickPath(0, 200, 100);
+        const p = await press([300, 200]);
+        await p.move(400, 200);
+
+        state.paths = drawingOf('M0 0L10 10');
+        await settled();
+        const next = drawing();
+        assert.true(cursorOver().startsWith('url('), 'until the pointer lifts');
+        await triggerEvent(
+          next,
+          'pointermove',
+          pointer(client(next, 450, 200)),
+        );
+        assert.dom(path(0)).hasAttribute('d', 'M0 0L10 10', 'nothing scales');
+        await triggerEvent(next, 'pointerup', pointer(client(next, 450, 200)));
+
+        assert.strictEqual(cursorOver(), 'default');
+        assert.dom(BOX).doesNotExist();
+        assert.deepEqual(edits, []);
+      });
+
+      test('a scale cursor follows the corner, mirrored or not', async function (assert) {
+        await setup(drawingOf('M100 100L200 200'), 'Select');
+        await clickPath(0, 150, 150);
+
+        const p = await press([200, 200]);
+        await p.move(300, 200, SHIFT);
+        assert.true(
+          decodedCursor().includes('rotate(45 16 16)'),
+          'twice as wide, still at 45°',
+        );
+        await p.move(0, 200, SHIFT);
+        assert.true(
+          decodedCursor().includes('rotate(135 16 16)'),
+          'mirrored across',
+        );
+        await p.move(0, 50);
+        assert.true(
+          decodedCursor().includes('rotate(225 16 16)'),
+          'mirrored through the opposite corner',
+        );
+        await p.up();
+      });
+    });
+
+    module('scaling', function () {
+      test('dragging a corner scales the selection proportionally from the opposite corner', async function (assert) {
+        await setup(drawingOf({ d: ELL, strokeWidth: 8 }), 'Select');
+        await clickPath(0, 200, 100);
+
+        await drag([300, 200], [400, 200]);
+
+        // Dragged 100 right, the corner goes 7/5 as far along the diagonal.
+        assert.dom(path(0)).hasAttribute('d', 'M100 100L380 100L380 240');
+        assert.dom(path(0)).hasAttribute('stroke-width', '8');
+        assert.strictEqual(edits.length, 1, 'as one edit');
+        assert.deepEqual(outlined(), ['M100 100L380 100L380 240']);
+        assert.strictEqual(boxOutline(), 'M100 100L380 100L380 240L100 240Z');
+      });
+
+      test('a top left corner scales from the bottom right', async function (assert) {
+        await setup(drawingOf(ELL), 'Select');
+        await clickPath(0, 200, 100);
+
+        await drag([100, 100], [0, 100]);
+
+        assert.dom(path(0)).hasAttribute('d', 'M20 60L300 60L300 200');
+      });
+
+      test('with Shift, each side scales alone, even pressed or let go mid-drag', async function (assert) {
+        await setup(drawingOf(ELL), 'Select');
+        await clickPath(0, 200, 100);
+        const FREE = 'M100 100L400 100L400 200';
+        const PROPORTIONAL = 'M100 100L380 100L380 240';
+
+        const p = await press([300, 200]);
+        await p.move(400, 200, SHIFT);
+        assert.dom(path(0)).hasAttribute('d', FREE, 'with Shift held');
+        await p.move(400, 200);
+        assert.dom(path(0)).hasAttribute('d', PROPORTIONAL, 'let go');
+
+        await triggerKeyEvent(canvas(), 'keydown', 'Shift', { shiftKey: true });
+        assert.dom(path(0)).hasAttribute('d', FREE, 'pressed, without moving');
+        await triggerKeyEvent(canvas(), 'keyup', 'Shift');
+        assert.dom(path(0)).hasAttribute('d', PROPORTIONAL, 'let go again');
+
+        await p.up();
+        assert.strictEqual(edits.length, 1, 'as one edit');
+      });
+
+      test('Shift does nothing without a scale past its threshold', async function (assert) {
+        await setup(drawingOf(ELL), 'Select');
+        await clickPath(0, 200, 100);
+
+        await triggerKeyEvent(canvas(), 'keydown', 'Shift', { shiftKey: true });
+        await triggerKeyEvent(canvas(), 'keyup', 'Shift');
+
+        let p = await press([300, 200]);
+        await triggerKeyEvent(canvas(), 'keydown', 'Shift', { shiftKey: true });
+        await triggerKeyEvent(canvas(), 'keyup', 'Shift');
+        await p.up();
+
+        p = await press(path(0), [200, 100]);
+        await p.move(210, 110);
+        await triggerKeyEvent(canvas(), 'keydown', 'Shift', { shiftKey: true });
+        await triggerKeyEvent(canvas(), 'keyup', 'Shift');
+        await p.up();
+
+        assert.dom(path(0)).hasAttribute('d', 'M110 110L310 110L310 210');
+        assert.strictEqual(edits.length, 1, 'only the move');
+      });
+
+      test('a corner dragged past the opposite one mirrors the selection', async function (assert) {
+        await setup(drawingOf(ELL), 'Select');
+        await clickPath(0, 200, 100);
+
+        await drag([300, 200], [-100, 0]);
+
+        assert.dom(path(0)).hasAttribute('d', 'M100 100L-100 100L-100 0');
+      });
+
+      test('a scale never collapses the selection', async function (assert) {
+        await setup(drawingOf(ELL), 'Select');
+        await clickPath(0, 200, 100);
+
+        await drag([300, 200], [100, 100]);
+
+        const [width] = boxSides();
+        assert.true(
+          Math.abs(width * pxPerUnit() - 1) < 0.1,
+          `it stays a pixel wide (${width * pxPerUnit()})`,
+        );
+      });
+
+      test('a click on a handle, or a drag back where it started, is no edit', async function (assert) {
+        await setup(drawingOf(ELL), 'Select');
+        await clickPath(0, 200, 100);
+
+        await pressAndMove([300, 200]);
+        assert.dom(path(0)).hasAttribute('d', ELL);
+        assert.deepEqual(outlined(), [ELL], 'still selected');
+
+        await drag([300, 200], [400, 300], [300, 200]);
+        assert.dom(path(0)).hasAttribute('d', ELL, 'as written');
+        assert.deepEqual(edits, []);
+      });
+
+      test('a straight line scales along its length', async function (assert) {
+        await setup(drawingOf('M100 100L200 100'), 'Select');
+        await clickPath(0, 150, 100);
+        await drag([200, 100], [300, 100]);
+        assert.dom(path(0)).hasAttribute('d', 'M100 100L300 100');
+      });
+
+      test('a small box gives way to its path, which a press moves', async function (assert) {
+        await setup(drawingOf('M100 100L120 110'), 'Select');
+        await clickPath(0, 110, 105);
+
+        await drag(path(0), [100, 100], [150, 150]);
+
+        assert.dom(path(0)).hasAttribute('d', 'M150 150L170 160');
+      });
+    });
+
+    module('rotating', function () {
+      test('just outside a corner, the cursor turns the box, even over another path', async function (assert) {
+        // The other path runs 20 units, 8 to 10 pixels, above the corner.
+        await setup(drawingOf(ELL, 'M280 80L400 80'), 'Select');
+        await clickPath(0, 200, 100);
+
+        await hover(path(1), [300, 80]);
+        assert.true(cursorOver(path(1)).endsWith(' 10 10, grab'));
+        assert.true(decodedCursor().includes('rotate(315 16 16)'));
+
+        await pressAndMove(path(1), [300, 80]);
+        assert.deepEqual(outlined(), [ELL], 'a click selects nothing');
+        assert.deepEqual(edits, []);
+
+        await drag([300, 80], [270, 250]);
+        assert.dom(path(0)).hasAttribute('d', 'M250 50L250 250L150 250');
+        assert.dom(path(1)).hasAttribute('d', 'M280 80L400 80');
+        assert.strictEqual(edits.length, 1, 'as one edit');
+      });
+
+      test('dragging outside a corner turns the selection about its center, and the box with it', async function (assert) {
+        await setup(drawingOf({ d: ELL, strokeWidth: 8 }), 'Select');
+        await clickPath(0, 200, 100);
+
+        await rotateBy(90);
+
+        assert.dom(path(0)).hasAttribute('d', 'M250 50L250 250L150 250');
+        assert.dom(path(0)).hasAttribute('stroke-width', '8');
+        assert.deepEqual(outlined(), ['M250 50L250 250L150 250']);
+        assert.deepEqual(
+          handleData(),
+          ['M250 50h0', 'M250 250h0', 'M150 250h0', 'M150 50h0'],
+          'its top left corner is turned to the top right',
+        );
+        assert.strictEqual(boxDirection(), 90);
+      });
+
+      test('undo and redo turn the box back and forth with a rotate', async function (assert) {
+        await setup(drawingOf(ELL), 'Select');
+        await clickPath(0, 200, 100);
+        await rotateBy(90);
+        await drag(path(0), [250, 150], [260, 150]);
+
+        await click('[aria-label="Undo"]');
+        assert.strictEqual(boxDirection(), 90, 'a move keeps it turned');
+        await click('[aria-label="Undo"]');
+        assert.dom(path(0)).hasAttribute('d', ELL);
+        assert.strictEqual(boxDirection(), 0);
+        assert.deepEqual(handleData()[0], 'M100 100h0');
+
+        await click('[aria-label="Redo"]');
+        assert.dom(path(0)).hasAttribute('d', 'M250 50L250 250L150 250');
+        assert.strictEqual(boxDirection(), 90);
+      });
+
+      test('a line turns about its middle', async function (assert) {
+        await setup(drawingOf('M100 100L200 100'), 'Select');
+        await clickPath(0, 150, 100);
+
+        await drag([220, 100], [150, 170]);
+
+        assert.dom(path(0)).hasAttribute('d', 'M150 50L150 150');
+      });
+
+      test('turning keeps its cursor, and on the center, the box stays as it was', async function (assert) {
+        await setup(drawingOf(ELL), 'Select');
+        await clickPath(0, 200, 100);
+        const TURNED = 'M250 50L250 250L150 250';
+
+        const p = await press([300, 80]);
+        await p.move(270, 250);
+        assert.dom(path(0)).hasAttribute('d', TURNED);
+        assert.true(cursorOver().endsWith('grab'));
+        // A quarter turn leaves the box straight, its top right corner at
+        // the bottom right, so the cursor is at 45°.
+        assert.true(decodedCursor().includes('rotate(45 16 16)'));
+
+        await p.move(200, 150);
+        assert.dom(path(0)).hasAttribute('d', TURNED, 'on the center');
+        await p.up();
+
+        assert.dom(path(0)).hasAttribute('d', TURNED);
+        assert.strictEqual(boxDirection(), 90);
+        assert.strictEqual(edits.length, 1);
+      });
+
+      test('with Shift, a turn snaps to the nearest 45°', async function (assert) {
+        await setup(drawingOf(ELL), 'Select');
+        await clickPath(0, 200, 100);
+        const SHIFT = { shiftKey: true };
+
+        let { from, center } = rotateGrip();
+        await drag(from, [...turned(from, center, 30), SHIFT]);
+        assert.strictEqual(boxDirection(), 45, '30° snaps to 45°');
+        assert.deepEqual(boxSides(), [200, 100]);
+        assert.strictEqual(edits.length, 1);
+
+        // From where the last turn left it, so 70° more ends at 135°.
+        ({ from, center } = rotateGrip());
+        await drag(from, [...turned(from, center, 70), SHIFT]);
+        assert.strictEqual(boxDirection(), 135, '70° snaps to 90°');
+        assert.strictEqual(edits.length, 2);
+      });
+
+      test('a quarter turn snapped with Shift turns exactly, its cursor at 45°', async function (assert) {
+        await setup(drawingOf(ELL), 'Select');
+        await clickPath(0, 200, 100);
+        const { from, center } = rotateGrip();
+        const to = turned(from, center, 80);
+
+        const p = await press(from);
+        await p.move(...to);
+        assert.true(
+          decodedCursor().includes('rotate(53 16 16)'),
+          'unsnapped, 80° on from about -27°',
+        );
+        await p.move(...to, SHIFT);
+        assert.true(decodedCursor().includes('rotate(45 16 16)'), 'snapped');
+        await p.up();
+
+        assert.dom(path(0)).hasAttribute('d', 'M250 50L250 250L150 250');
+      });
+
+      test('a small turn with Shift snaps to none, and is no edit', async function (assert) {
+        await setup(drawingOf(ELL), 'Select');
+        await clickPath(0, 200, 100);
+        const { from, center } = rotateGrip();
+
+        await drag(from, [...turned(from, center, 10), SHIFT]);
+
+        assert.dom(path(0)).hasAttribute('d', ELL, 'as written');
+        assert.strictEqual(boxDirection(), 0);
+        assert.deepEqual(edits, []);
+      });
+
+      test('Shift snaps a turn, pressed or let go mid-drag', async function (assert) {
+        await setup(drawingOf(ELL), 'Select');
+        await clickPath(0, 200, 100);
+        const { from, center } = rotateGrip();
+        const to = turned(from, center, 30);
+
+        const p = await press(from);
+        await p.move(...to, SHIFT);
+        assert.strictEqual(boxDirection(), 45, 'with Shift held');
+        await p.move(...to);
+        assert.strictEqual(boxDirection(), 30, 'let go');
+
+        await triggerKeyEvent(canvas(), 'keydown', 'Shift', { shiftKey: true });
+        assert.strictEqual(boxDirection(), 45, 'pressed, without moving');
+        assert.true(decodedCursor().includes('rotate(18 16 16)'), 'its cursor');
+        await triggerKeyEvent(canvas(), 'keyup', 'Shift');
+        assert.strictEqual(boxDirection(), 30, 'let go again');
+
+        await p.up();
+        assert.strictEqual(edits.length, 1, 'as one edit');
+        assert.strictEqual(boxDirection(), 30);
+      });
+
+      test('a click outside a corner, or a turn back where it started, is no edit', async function (assert) {
+        await setup(drawingOf(ELL), 'Select');
+        await clickPath(0, 200, 100);
+
+        await pressAndMove([320, 80]);
+        assert.dom(path(0)).hasAttribute('d', ELL);
+
+        await drag([320, 80], [270, 250], [320, 80]);
+        assert.dom(path(0)).hasAttribute('d', ELL, 'as written');
+        assert.strictEqual(boxDirection(), 0, 'the box is straight again');
+        assert.deepEqual(edits, []);
+      });
+
+      test('the box stays turned through a move, and scales along its turned sides', async function (assert) {
+        await setup(drawingOf(ELL), 'Select');
+        await clickPath(0, 200, 100);
+        await rotateBy(45);
+        assert.strictEqual(boxDirection(), 45);
+        assert.deepEqual(boxSides(), [200, 100]);
+
+        // The middle of its top side, which the first segment runs along.
+        const [tl, tr] = boxHandles();
+        if (!tl || !tr) throw new Error('the box has no handles');
+        const middle: [number, number] = [(tl.x + tr.x) / 2, (tl.y + tr.y) / 2];
+        await drag(path(0), middle, [middle[0] + 10, middle[1] + 20]);
+        assert.strictEqual(boxDirection(), 45, 'moved');
+        assert.deepEqual(boxSides(), [200, 100]);
+
+        // Its top right handle, dragged freely 100 along its top side.
+        const [, handle] = boxHandles();
+        if (!handle) throw new Error('the box has no handles');
+        const along = 100 / Math.SQRT2;
+        await drag(
+          [handle.x, handle.y],
+          [handle.x + along, handle.y + along, SHIFT],
+        );
+        assert.strictEqual(boxDirection(), 45, 'scaled');
+        assert.deepEqual(boxSides(), [300, 100], 'along its top side only');
+        assert.strictEqual(
+          allNodes(parseShape(path(0).getAttribute('d') ?? '')).length,
+          3,
+          'with every anchor',
+        );
+      });
+
+      /**
+       * @param index - which path, from the bottom
+       * @returns where to click it to select it:  the middle of its first
+       *          segment, wherever it's been moved, which is never
+       *          a box's corner
+       */
+      function onPath(index: number): [number, number] {
+        const [a, b] = allNodes(
+          parseShape(path(index).getAttribute('d') ?? ''),
+        ).map(({ point }) => point);
+        if (!a || !b) throw new Error(`path ${index} has no segment`);
+        return [(a.x + b.x) / 2, (a.y + b.y) / 2];
+      }
+
+      test('deselecting straightens the box, as does choosing another tool', async function (assert) {
+        await setup(drawingOf(ELL), 'Select');
+        await clickPath(0, 200, 100);
+        await rotateBy(30);
+        assert.strictEqual(boxDirection(), 30);
+
+        await drag([600, 350]);
+        await drag(path(0), onPath(0));
+        assert.strictEqual(boxDirection(), 0, 'deselected and reselected');
+
+        await rotateBy(30);
+        await click('[aria-label="Marker"]');
+        await click('[aria-label="Select"]');
+        assert.dom(BOX).doesNotExist('the marker drops the selection');
+        await drag(path(0), onPath(0));
+        assert.strictEqual(boxDirection(), 0);
+      });
+
+      test('Shift-adding or Shift-removing a path straightens the box', async function (assert) {
+        await setup(drawingOf(ELL, 'M100 300L200 300'), 'Select');
+        await clickPath(0, 200, 100);
+        await rotateBy(30);
+
+        await drag(path(1), SHIFT, onPath(1));
+        assert.strictEqual(outlined().length, 2);
+        assert.strictEqual(boxDirection(), 0, 'Shift-adding');
+
+        await rotateBy(30);
+        assert.strictEqual(boxDirection(), 30);
+        await drag(path(1), SHIFT, onPath(1));
+        assert.strictEqual(outlined().length, 1);
+        assert.strictEqual(boxDirection(), 0, 'Shift-removing');
+      });
+
+      test('a marquee straightens the box, unless it adds nothing', async function (assert) {
+        await setup(drawingOf(ELL), 'Select');
+        await clickPath(0, 200, 100);
+        await rotateBy(30);
+
+        await drag(SHIFT, [600, 350]);
+        assert.strictEqual(boxDirection(), 30, 'a Shift-click adding nothing');
+
+        await drag([20, 20], [700, 390]);
+        assert.strictEqual(outlined().length, 1);
+        assert.strictEqual(boxDirection(), 0, 'a marquee');
+      });
+    });
+  });
+});

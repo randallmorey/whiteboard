@@ -1,0 +1,270 @@
+import { module, test } from 'qunit';
+import {
+  applyMatrix,
+  boundsOfPoints,
+  distanceToSegment,
+  multiplyMatrices,
+  polylineIntersectsRect,
+  rectFromPoints,
+  rotationAbout,
+  scalingAbout,
+  segmentIntersectsRect,
+  translation,
+  unionRects,
+  type AffineMatrix,
+} from 'whiteboard-frontend/utils/geometry';
+
+// A 10×10 square from (10, 10) to (20, 20).
+const RECT = { x: 10, y: 10, width: 10, height: 10 };
+
+/**
+ * @param ax - the start's x
+ * @param ay - the start's y
+ * @param bx - the end's x
+ * @param by - the end's y
+ * @returns whether the segment intersects `RECT`
+ */
+function hits(ax: number, ay: number, bx: number, by: number): boolean {
+  return segmentIntersectsRect({ x: ax, y: ay }, { x: bx, y: by }, RECT);
+}
+
+module('Unit | Utility | geometry', function () {
+  module('rectFromPoints', function () {
+    test('it gives the same rectangle whichever way it is dragged', function (assert) {
+      const expected = { x: 10, y: 20, width: 30, height: 40 };
+      const [topLeft, topRight, bottomLeft, bottomRight] = [
+        { x: 10, y: 20 },
+        { x: 40, y: 20 },
+        { x: 10, y: 60 },
+        { x: 40, y: 60 },
+      ] as const;
+
+      assert.deepEqual(rectFromPoints(topLeft, bottomRight), expected);
+      assert.deepEqual(rectFromPoints(bottomRight, topLeft), expected);
+      assert.deepEqual(rectFromPoints(topRight, bottomLeft), expected);
+      assert.deepEqual(rectFromPoints(bottomLeft, topRight), expected);
+    });
+
+    test('it gives an empty rectangle for one point', function (assert) {
+      assert.deepEqual(rectFromPoints({ x: 5, y: 6 }, { x: 5, y: 6 }), {
+        x: 5,
+        y: 6,
+        width: 0,
+        height: 0,
+      });
+    });
+  });
+
+  module('segmentIntersectsRect', function () {
+    test('a segment inside, or with one end inside, intersects', function (assert) {
+      assert.true(hits(12, 12, 18, 18), 'both ends inside');
+      assert.true(hits(15, 15, 30, 30), 'one end inside');
+      assert.true(hits(30, 15, 15, 15), 'the other end inside');
+    });
+
+    test('a segment crossing through with both ends outside intersects', function (assert) {
+      assert.true(hits(0, 15, 30, 15), 'horizontally');
+      assert.true(hits(15, 30, 15, 0), 'vertically');
+      assert.true(hits(5, 25, 25, 5), 'diagonally');
+      assert.true(hits(25, 25, 5, 5), 'through opposite corners');
+    });
+
+    test('a segment touching an edge or corner intersects', function (assert) {
+      assert.true(hits(0, 15, 10, 15), 'ending on the left edge');
+      assert.true(hits(10, 0, 10, 30), 'lying along the left edge');
+      assert.true(
+        hits(15, 25, 25, 15),
+        'crossing just the bottom-right corner',
+      );
+      assert.true(hits(20, 20, 30, 30), 'starting on a corner');
+    });
+
+    test('a segment wholly outside does not intersect', function (assert) {
+      assert.false(hits(0, 0, 5, 30), 'to the left');
+      assert.false(hits(25, 0, 30, 30), 'to the right');
+      assert.false(hits(0, 0, 30, 5), 'above');
+      assert.false(hits(0, 25, 30, 30), 'below');
+      assert.false(hits(0, 15, 5, 15), 'in line, short of it');
+      assert.false(hits(0, 5, 30, 5), 'parallel, above');
+      assert.false(hits(25, 0, 25, 30), 'parallel, to the right');
+      assert.false(hits(0, 15, 15, 30), 'diagonally past the bottom-left');
+      assert.false(hits(5, 0, 30, 9), 'diagonally past the top');
+      assert.false(hits(20, 25, 25, 20), 'diagonally past the bottom-right');
+    });
+
+    test('a segment that is a single point intersects only inside', function (assert) {
+      assert.true(hits(15, 15, 15, 15), 'inside');
+      assert.true(hits(10, 20, 10, 20), 'on a corner');
+      assert.false(hits(5, 15, 5, 15), 'to the left');
+      assert.false(hits(25, 15, 25, 15), 'to the right');
+      assert.false(hits(15, 5, 15, 5), 'above');
+      assert.false(hits(15, 25, 15, 25), 'below');
+    });
+  });
+
+  module('polylineIntersectsRect', function () {
+    test('an empty polyline does not intersect', function (assert) {
+      assert.false(polylineIntersectsRect([], RECT));
+    });
+
+    test('a single point intersects only inside', function (assert) {
+      assert.true(polylineIntersectsRect([{ x: 15, y: 15 }], RECT));
+      assert.false(polylineIntersectsRect([{ x: 5, y: 15 }], RECT));
+    });
+
+    test('a polyline intersects if any segment does', function (assert) {
+      // A U around the square's left, bottom, and right.
+      const around = [
+        { x: 5, y: 5 },
+        { x: 5, y: 25 },
+        { x: 25, y: 25 },
+        { x: 25, y: 5 },
+      ];
+
+      assert.false(polylineIntersectsRect(around, RECT), 'around it');
+      assert.true(
+        polylineIntersectsRect([...around, { x: 15, y: 15 }], RECT),
+        'with a last segment crossing it',
+      );
+      assert.true(
+        polylineIntersectsRect(
+          [{ x: 0, y: 15 }, { x: 30, y: 15 }, ...around],
+          RECT,
+        ),
+        'with a first segment crossing it',
+      );
+    });
+  });
+
+  module('distanceToSegment', function () {
+    const a = { x: 0, y: 0 };
+    const b = { x: 10, y: 0 };
+
+    test('it measures to the nearest point along the segment', function (assert) {
+      assert.strictEqual(distanceToSegment({ x: 5, y: 3 }, a, b), 3);
+      assert.strictEqual(distanceToSegment({ x: 5, y: 0 }, a, b), 0, 'on it');
+    });
+
+    test('beyond an end, it measures to that end', function (assert) {
+      assert.strictEqual(distanceToSegment({ x: -3, y: 4 }, a, b), 5);
+      assert.strictEqual(distanceToSegment({ x: 13, y: -4 }, a, b), 5);
+    });
+
+    test('a segment that is a single point measures to that point', function (assert) {
+      assert.strictEqual(distanceToSegment({ x: 3, y: 4 }, a, a), 5);
+    });
+  });
+
+  module('affine matrices', function () {
+    /**
+     * A point mapped by a matrix, rounded off float error.
+     *
+     * @param matrix - the matrix
+     * @param x - the x coordinate
+     * @param y - the y coordinate
+     * @returns the mapped point
+     */
+    function mapped(matrix: AffineMatrix, x: number, y: number) {
+      const { x: px, y: py } = applyMatrix(matrix, { x, y });
+      return { x: Math.round(px * 1e9) / 1e9, y: Math.round(py * 1e9) / 1e9 };
+    }
+
+    test('applyMatrix maps a point as DOMMatrix does', function (assert) {
+      const matrix = new DOMMatrix(
+        'translate(7px, 8px) rotate(30deg) scale(3, 0.5)',
+      );
+      const { x, y } = new DOMPoint(2, -5).matrixTransform(matrix);
+
+      assert.deepEqual(applyMatrix(matrix, { x: 2, y: -5 }), { x, y });
+    });
+
+    test('multiplyMatrices applies the second first, as DOMMatrix does', function (assert) {
+      const m = new DOMMatrix('translate(10px, 0) rotate(90deg)');
+      const n = new DOMMatrix('scale(2, 3) translate(1px, 2px)');
+      const product = m.multiply(n);
+      const { a, b, c, d, e, f } = multiplyMatrices(m, n);
+
+      for (const [name, actual, expected] of [
+        ['a', a, product.a],
+        ['b', b, product.b],
+        ['c', c, product.c],
+        ['d', d, product.d],
+        ['e', e, product.e],
+        ['f', f, product.f],
+      ] as const) {
+        assert.true(Math.abs(actual - expected) < 1e-12, name);
+      }
+    });
+
+    test('translation moves every point by its offset', function (assert) {
+      assert.deepEqual(mapped(translation(3, -4), 10, 20), { x: 13, y: 16 });
+    });
+
+    test('rotationAbout turns clockwise about its center, which stays put', function (assert) {
+      const turn = rotationAbout({ x: 10, y: 20 }, Math.PI / 2);
+
+      assert.deepEqual(mapped(turn, 10, 20), { x: 10, y: 20 });
+      assert.deepEqual(
+        mapped(turn, 20, 20),
+        { x: 10, y: 30 },
+        'right to below',
+      );
+      assert.deepEqual(mapped(turn, 10, 30), { x: 0, y: 20 }, 'below to left');
+    });
+
+    test('scalingAbout scales along its turned axes, from its origin', function (assert) {
+      const origin = { x: 10, y: 20 };
+      const straight = scalingAbout(origin, 0, 2, 3);
+
+      assert.deepEqual(
+        mapped(straight, 10, 20),
+        origin,
+        'the origin stays put',
+      );
+      assert.deepEqual(mapped(straight, 11, 21), { x: 12, y: 23 });
+
+      // Turned 90°, its first axis runs along y, its second along -x.
+      const turned = scalingAbout(origin, Math.PI / 2, 2, 3);
+      assert.deepEqual(mapped(turned, 10, 20), origin);
+      assert.deepEqual(mapped(turned, 10, 21), { x: 10, y: 22 });
+      assert.deepEqual(mapped(turned, 11, 20), { x: 13, y: 20 });
+
+      const mirror = scalingAbout(origin, 0, -1, 1);
+      assert.deepEqual(mapped(mirror, 15, 25), { x: 5, y: 25 }, 'mirrored');
+    });
+  });
+
+  module('bounds', function () {
+    test('boundsOfPoints holds every point', function (assert) {
+      assert.deepEqual(
+        boundsOfPoints([
+          { x: 5, y: 1 },
+          { x: -3, y: 4 },
+          { x: 2, y: 9 },
+        ]),
+        { x: -3, y: 1, width: 8, height: 8 },
+      );
+      assert.deepEqual(boundsOfPoints([{ x: 5, y: 1 }]), {
+        x: 5,
+        y: 1,
+        width: 0,
+        height: 0,
+      });
+    });
+
+    test('unionRects holds every rectangle', function (assert) {
+      assert.deepEqual(
+        unionRects([
+          { x: 0, y: 0, width: 10, height: 5 },
+          { x: 20, y: -5, width: 1, height: 1 },
+        ]),
+        { x: 0, y: -5, width: 21, height: 10 },
+      );
+    });
+
+    test('they need something to hold', function (assert) {
+      assert.throws(() => boundsOfPoints([]), /at least one point/);
+      assert.throws(() => unionRects([]), /at least one rectangle/);
+    });
+  });
+});

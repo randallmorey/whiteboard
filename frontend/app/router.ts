@@ -2,7 +2,8 @@ import EmberRouter from '@embroider/router';
 import config from 'whiteboard-frontend/config/environment';
 
 /**
- * Maps URLs to the routes of the application.
+ * Maps URLs to the routes of the application.  `index` (`/`) creates
+ * a whiteboard, and goes to it.
  */
 export default class Router extends EmberRouter {
   /**
@@ -17,5 +18,5 @@ export default class Router extends EmberRouter {
 }
 
 Router.map(function () {
-  // Add route declarations here
+  this.route('whiteboard', { path: '/:slug' });
 });

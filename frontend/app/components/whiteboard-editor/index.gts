@@ -1,0 +1,1753 @@
+import Component from '@glimmer/component';
+import { cached, tracked } from '@glimmer/tracking';
+import { action } from '@ember/object';
+import { on } from '@ember/modifier';
+import { fn } from '@ember/helper';
+import { assert } from '@ember/debug';
+import { modifier } from 'ember-modifier';
+import pointerDrag from 'whiteboard-frontend/modifiers/pointer-drag';
+import chooseValue from 'whiteboard-frontend/modifiers/choose-value';
+import {
+  COLORS,
+  SIZES,
+  SVG_NS,
+  VIEW_BOX,
+  type Path,
+  type PathChanges,
+  type StrokeColor,
+  type StrokeWidth,
+} from 'whiteboard-frontend/utils/drawing';
+import {
+  allNodes,
+  formatPath,
+  formatShape,
+  mapNodes,
+  parseShape,
+  type Point,
+  type Shape,
+} from 'whiteboard-frontend/utils/path-data';
+import { pathBounds } from 'whiteboard-frontend/components/whiteboard-editor/utils/path-geometry';
+import { smoothPath } from 'whiteboard-frontend/components/whiteboard-editor/utils/smooth-path';
+import {
+  polylineIntersectsRect,
+  rectFromPoints,
+  rotationAbout,
+  translation,
+  unionRects,
+  type AffineMatrix,
+  type Rect,
+} from 'whiteboard-frontend/utils/geometry';
+import {
+  MIN_SCALE_PX,
+  ROTATE_CENTER_PX,
+  boxCorners,
+  cursorAngle,
+  hitBox,
+  isSmallBox,
+  normalizeAngle,
+  orientedBounds,
+  rotationBetween,
+  scaleFactors,
+  scaleMatrix,
+  snapAngle,
+  type BoxHit,
+  type Corner,
+  type OrientedBox,
+} from 'whiteboard-frontend/components/whiteboard-editor/utils/bounding-box';
+import {
+  transformCursor,
+  type TransformKind,
+} from 'whiteboard-frontend/components/whiteboard-editor/utils/cursors';
+import { samePaths } from 'whiteboard-frontend/components/whiteboard-editor/utils/selection';
+
+/**
+ * What dragging on the canvas does.
+ */
+type Tool = 'select' | 'marker';
+
+/**
+ * Screen px a smoothed stroke may stray from the drawn one, so smoothing
+ * doesn't depend on zoom.  Jitter passes 2px and slow wobble as far again,
+ * so 6px fits a few long curves across both while shapes stay recognizable.
+ * Corners use their own scale (see `CORNER_WINDOW_SHORT`), so loosening this
+ * doesn't lose them.
+ */
+const SIMPLIFY_TOLERANCE_PX = 6;
+
+/**
+ * Screen px between the samples a path is tested against the marquee by,
+ * so it's selected by its stroke, not its bounds, without curve math.  At 2px
+ * a curve can't visibly stray from them.
+ */
+const MARQUEE_SAMPLE_PX = 2;
+
+/**
+ * Screen px the select tool's press must travel to become a drag.  A click
+ * drifts a pixel or two, and moving things by that would make every selection
+ * an edit (and a save).  3px is past the drift but short of any intended move.
+ */
+export const DRAG_THRESHOLD_PX = 3;
+
+/**
+ * `iconPath` is a stroked 24px icon.
+ */
+interface ToolButton {
+  id: Tool;
+  label: string;
+  iconPath: string;
+}
+
+/**
+ * In toolbar order.
+ */
+const TOOLS: ToolButton[] = [
+  {
+    // Heroicons has no plain pointer, so this is one in its style.
+    id: 'select',
+    label: 'Select',
+    iconPath: 'M6 3v16l4-4 2.75 6 2.25-1-2.75-5.75h5.25L6 3Z',
+  },
+  {
+    // Heroicons has no felt-tip marker, so this is one in its style.
+    id: 'marker',
+    label: 'Marker',
+    iconPath:
+      'M15.54 4.77L19.78 9.01L11.3 17.5L8.11 18.56L5.99 16.44L7.05 13.25ZM5.99 16.44L4.23 18.2L7.41 19.26L8.11 18.56M11.65 8.66L15.89 12.9',
+  },
+];
+
+/**
+ * Heroicons' `x-mark`.
+ */
+const DELETE_ICON_PATH = 'M6 18 18 6M6 6l12 12';
+
+/**
+ * Heroicons' arrow-uturn-left, for undo.
+ */
+const UNDO_ICON_PATH = 'M9 15 3 9m0 0 6-6M3 9h12a6 6 0 0 1 0 12h-3';
+
+/**
+ * Heroicons' arrow-uturn-right, for redo.
+ */
+const REDO_ICON_PATH = 'm15 15 6-6m0 0-6-6m6 6H9a6 6 0 0 0 0 12h3';
+
+/**
+ * How many edits undo reaches back, as in ProseMirror's history.
+ */
+export const HISTORY_DEPTH = 100;
+
+/**
+ * Whether ⌘, not Ctrl, is the shortcut modifier, as on Apple platforms.
+ */
+export const IS_APPLE = /Mac|iPhone|iPad|iPod/.test(navigator.platform);
+
+/**
+ * The undo shortcut, for `aria-keyshortcuts`.
+ */
+const UNDO_KEYS = IS_APPLE ? 'Meta+Z' : 'Control+Z';
+
+/**
+ * The redo shortcuts, for `aria-keyshortcuts`.
+ */
+const REDO_KEYS = IS_APPLE
+  ? 'Meta+Shift+Z Meta+Y'
+  : 'Control+Shift+Z Control+Y';
+
+/**
+ * The keys of a shortcut.
+ */
+type ShortcutKeys = Pick<
+  KeyboardEvent,
+  'key' | 'altKey' | 'ctrlKey' | 'metaKey' | 'shiftKey'
+>;
+
+/**
+ * Reads the history shortcuts as ember-notes binds them:  Mod-z undoes,
+ * and Shift-Mod-z and Mod-y redo, where Mod is ⌘ on Apple platforms and
+ * Ctrl elsewhere.  Any other modifier makes it another shortcut.
+ *
+ * @param event - a `keydown`
+ * @param apple - whether ⌘ is the modifier
+ * @returns what the keys do, if they're a history shortcut
+ */
+export function historyCommand(
+  event: ShortcutKeys,
+  apple = IS_APPLE,
+): 'undo' | 'redo' | undefined {
+  const mod = apple ? event.metaKey : event.ctrlKey;
+  const other = apple ? event.ctrlKey : event.metaKey;
+  if (!mod || other || event.altKey) return undefined;
+  const key = event.key.toLowerCase();
+  if (key === 'z') return event.shiftKey ? 'redo' : 'undo';
+  if (key === 'y' && !event.shiftKey) return 'redo';
+  return undefined;
+}
+
+/**
+ * One path, before and after an edit; `null` where it isn't drawn.
+ */
+interface PathChange {
+  id: string;
+  before: Path | null;
+  after: Path | null;
+}
+
+/**
+ * One edit, as undo and redo take it:  every path it changed, bottom to top,
+ * and for a move, scale or rotate, the bounding box's angle before and after,
+ * so the box turns back and forth with its paths.
+ */
+interface HistoryStep {
+  changes: PathChange[];
+  angles?: { before: number; after: number };
+}
+
+/**
+ * A selected path as the overlay draws it.
+ */
+interface Selection {
+  path: SVGPathElement;
+  d: string;
+}
+
+/**
+ * A pointer's position on screen.
+ */
+interface ScreenPoint {
+  clientX: number;
+  clientY: number;
+}
+
+/**
+ * The select tool's press, which stays a click, ignoring moves, until it
+ * passes `DRAG_THRESHOLD_PX`.
+ */
+interface Press extends ScreenPoint {
+  dragging: boolean;
+}
+
+/**
+ * A selected path being moved, scaled or rotated.  `shape` is as it was at
+ * the start, and `start` its data as this app writes it, which stored data
+ * needn't match, so a drag back to the start is no edit.  `original` is its
+ * data as it was, byte for byte, for undo.
+ */
+interface TransformItem {
+  path: SVGPathElement;
+  shape: Shape;
+  start: string;
+  original: string;
+}
+
+/**
+ * Points sample the stroke, found once, when the marquee starts:
+ * nothing moves them meanwhile, and finding them on every move would be slow.
+ */
+interface MarqueeCandidate {
+  selection: Selection;
+  points: Point[];
+}
+
+/**
+ * A scale or rotate by the bounding box.  `box` is as it started, `corner` is
+ * the one pressed, and `from` is the press in drawing coordinates.
+ */
+interface TransformBase {
+  press: Press;
+  box: OrientedBox;
+  corner: Corner;
+  from: Point;
+  items: TransformItem[];
+  /**
+   * The pointer's last screen position, so pressing or releasing Shift
+   * applies at once, without a move.
+   */
+  last: ScreenPoint;
+}
+
+/**
+ * See `TransformBase`.
+ */
+interface ScaleDrag extends TransformBase {
+  tool: 'scale';
+}
+
+/**
+ * `theta` is the unsnapped turn so far, kept for when the pointer is right on
+ * the center, where it has no direction.
+ */
+interface RotateDrag extends TransformBase {
+  tool: 'rotate';
+  theta: number;
+}
+
+/**
+ * Between drags, for showing what a press would do (see `boxCursor`).
+ */
+interface Hover extends ScreenPoint {
+  target: EventTarget | null;
+}
+
+/**
+ * A marker stroke:  the path it draws, and its points so far in
+ * drawing coordinates.
+ */
+interface StrokeDrag {
+  tool: 'marker';
+  path: SVGPathElement;
+  drawn: Path;
+  points: Point[];
+}
+
+/**
+ * The drag in progress, and what it needs.  A move only counts as an edit if
+ * something ends up elsewhere.  A marquee's `base` is what was selected
+ * before (empty unless Shift was held), kept apart so the selection follows
+ * the marquee live without losing earlier paths.
+ *
+ * The select tool's gestures keep their `press`, as they only start once it's
+ * a drag.  A marker's starts at once, as a click draws a dot.
+ */
+type Gesture =
+  | StrokeDrag
+  | {
+      tool: 'move';
+      press: Press;
+      origin: Point;
+      inverse: DOMMatrix;
+      items: TransformItem[];
+    }
+  | {
+      tool: 'marquee';
+      press: Press;
+      origin: Point;
+      candidates: MarqueeCandidate[];
+      base: readonly Selection[];
+    }
+  | ScaleDrag
+  | RotateDrag;
+
+/**
+ * For cursors CSS can't name in advance (see `transformCursor`).  A modifier,
+ * as template-lint forbids inline styles.
+ */
+const cursor = modifier(
+  (element: HTMLElement, [value]: [string | undefined]) => {
+    element.style.cursor = value ?? '';
+  },
+);
+
+/**
+ * @param tool - the button's tool
+ * @param current - the chosen tool
+ * @returns the button's `aria-pressed`
+ */
+function pressed(tool: Tool, current: Tool): string {
+  return String(tool === current);
+}
+
+/**
+ * Read fresh, as scrolling and resizing change it.
+ *
+ * @param svg - the rendered drawing
+ * @returns the matrix from its coordinates to the screen's
+ */
+function screenMatrix(svg: SVGSVGElement): DOMMatrix {
+  const matrix = svg.getScreenCTM();
+  assert('The drawing must be rendered to map pointer positions', matrix);
+  // Browsers may return a legacy `SVGMatrix`.
+  return DOMMatrix.fromMatrix(matrix);
+}
+
+/**
+ * @param at - a pointer's position
+ * @param inverse - the inverse of the drawing's screen matrix
+ * @returns the position, in drawing coordinates
+ */
+function toDrawing(at: ScreenPoint, inverse: DOMMatrix): Point {
+  const { x, y } = new DOMPoint(at.clientX, at.clientY).matrixTransform(
+    inverse,
+  );
+  return { x, y };
+}
+
+/**
+ * @param event - the `pointerdown`
+ * @returns a press, still a click
+ */
+function pressAt(event: PointerEvent): Press {
+  return { clientX: event.clientX, clientY: event.clientY, dragging: false };
+}
+
+/**
+ * Once a drag, always a drag, so one brought back near its start still
+ * follows the pointer.  Callers move things from the press itself, not where
+ * it crossed the threshold, so the grabbed point ends up under the pointer.
+ *
+ * @param press - the press
+ * @param event - a `pointermove` of it
+ * @returns whether it's a drag
+ */
+function isDragging(press: Press, event: PointerEvent): boolean {
+  press.dragging ||=
+    Math.hypot(event.clientX - press.clientX, event.clientY - press.clientY) >=
+    DRAG_THRESHOLD_PX;
+  return press.dragging;
+}
+
+/**
+ * @param path - the path to draw
+ * @returns its element, not yet in the drawing
+ */
+function createPath(path: Path): SVGPathElement {
+  const element = document.createElementNS(SVG_NS, 'path');
+  element.dataset['id'] = path.id;
+  element.setAttribute('d', path.d);
+  element.setAttribute('class', path.strokeColor);
+  element.setAttribute('stroke', 'currentColor');
+  element.setAttribute('stroke-width', String(path.strokeWidth));
+  element.setAttribute('fill', 'none');
+  element.setAttribute('stroke-linecap', 'round');
+  element.setAttribute('stroke-linejoin', 'round');
+  return element;
+}
+
+/**
+ * Asserts it's there, as every path drawn has one.
+ *
+ * @param path - a drawn path
+ * @returns its ID
+ */
+function idOf(path: SVGPathElement): string {
+  const { id } = path.dataset;
+  assert('A drawn path has an ID', id);
+  return id;
+}
+
+/**
+ * Asserts it's there, as every path drawn has some.
+ *
+ * @param path - a drawn path
+ * @returns its data
+ */
+function dataOf(path: SVGPathElement): string {
+  const d = path.getAttribute('d');
+  assert('A drawn path has data', d);
+  return d;
+}
+
+/**
+ * @param path - a drawn path
+ * @returns what it draws now
+ */
+function pathOf(path: SVGPathElement): Path {
+  return {
+    id: idOf(path),
+    // The editor only ever sets these to a stroke color and width.
+    strokeColor: path.getAttribute('class') as StrokeColor,
+    strokeWidth: Number(path.getAttribute('stroke-width')) as StrokeWidth,
+    d: dataOf(path),
+  };
+}
+
+/**
+ * @param a - a drawn path
+ * @param b - another
+ * @returns which is drawn first:  negative for `a`, positive for `b`
+ */
+function byDrawingOrder(a: SVGPathElement, b: SVGPathElement): number {
+  return a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING
+    ? -1
+    : 1;
+}
+
+/**
+ * @param target - where a key was pressed
+ * @returns whether it edits text, which has its own undo
+ */
+function editsText(target: EventTarget | null): boolean {
+  return (
+    target instanceof HTMLElement &&
+    (target.isContentEditable || target.matches('input, textarea'))
+  );
+}
+
+/**
+ * @param path - a drawn path
+ * @returns it, selected
+ */
+function selectPath(path: SVGPathElement): Selection {
+  return { path, d: dataOf(path) };
+}
+
+/**
+ * @param selections - the selected paths
+ * @returns them, to drag from where they are
+ */
+function transformItems(selections: readonly Selection[]): TransformItem[] {
+  return selections.map(({ path, d }) => {
+    const shape = parseShape(d);
+    return { path, shape, start: formatShape(shape), original: d };
+  });
+}
+
+/**
+ * Maps each path from its shape at the start, and redraws it.
+ *
+ * @param items - the dragged paths
+ * @param matrix - in drawing coordinates
+ * @returns the mapped selection
+ */
+function transform(items: TransformItem[], matrix: AffineMatrix): Selection[] {
+  return items.map(({ path, shape }) => {
+    const d = formatShape(mapNodes(shape, matrix));
+    path.setAttribute('d', d);
+    return { path, d };
+  });
+}
+
+/**
+ * @param items - the dragged paths
+ * @returns those that aren't where they started
+ */
+function movedItems(items: TransformItem[]): TransformItem[] {
+  return items.filter(
+    ({ path, start }) => formatShape(parseShape(dataOf(path))) !== start,
+  );
+}
+
+/**
+ * The end is always included, so a short path or a dot can still be selected.
+ *
+ * @param path - a rendered path
+ * @param pxPerUnit - screen px per drawing unit
+ * @returns a polyline sampled every `MARQUEE_SAMPLE_PX` on screen,
+ *          in drawing coordinates
+ */
+function samplePath(path: SVGPathElement, pxPerUnit: number): Point[] {
+  const step = MARQUEE_SAMPLE_PX / pxPerUnit;
+  const length = path.getTotalLength();
+  const lengths: number[] = [];
+  for (let at = 0; at < length; at += step) lengths.push(at);
+  lengths.push(length);
+  return lengths.map((at) => {
+    const { x, y } = path.getPointAtLength(at);
+    return { x, y };
+  });
+}
+
+/**
+ * A zero-length segment:  with square caps and a non-scaling stroke it draws
+ * as a fixed-size square on screen at any zoom, without measuring anything.
+ *
+ * @param point - the point
+ * @returns the marker's path data
+ */
+function marker(point: Point): string {
+  return `${formatPath([{ type: 'M', values: [point.x, point.y] }])}h0`;
+}
+
+/**
+ * @param points - the points
+ * @returns each one's marker path data (see `marker`)
+ */
+function squares(points: Point[]): string[] {
+  return points.map(marker);
+}
+
+/**
+ * @param selection - the selected path
+ * @param selection.d - its data
+ * @returns each anchor's marker path data
+ */
+function anchorMarkers({ d }: Selection): string[] {
+  return squares(allNodes(parseShape(d)).map(({ point }) => point));
+}
+
+/**
+ * @param rect - the marquee
+ * @returns each corner's marker path data
+ */
+function corners(rect: Rect): string[] {
+  const { x, y, width, height } = rect;
+  return squares([
+    { x, y },
+    { x: x + width, y },
+    { x: x + width, y: y + height },
+    { x, y: y + height },
+  ]);
+}
+
+/**
+ * The component's types.
+ */
+interface Signature {
+  Args: {
+    /**
+     * The paths to draw, bottom to top.  Passing another array draws
+     * the whiteboard afresh; edits needn't be passed back.
+     */
+    paths: readonly Path[];
+    /**
+     * Called with each path drawn, once its stroke ends.
+     */
+    onCreate: (path: Path) => void;
+    /**
+     * Called with what each edit changes, once per path it changes.
+     */
+    onUpdate: (id: string, changes: PathChanges) => void;
+    /**
+     * Called with each path deleted.
+     */
+    onDelete: (id: string) => void;
+    /**
+     * Called as a drag starts, and once it has ended and its edits have been
+     * reported:  passing other `@paths` during one would drop it.
+     */
+    onDragChange?: (isDragging: boolean) => void;
+  };
+  Element: HTMLDivElement;
+}
+
+/**
+ * An SVG whiteboard editor:  marker and select tools, with stroke
+ * color and size.
+ *
+ * Shift extends the selection on every platform, as in most drawing apps:
+ * Shift-click toggles, and a Shift-marquee adds.  Delete and Backspace delete
+ * the selection.
+ *
+ * Every edit (stroke, move, scale, rotate, restyle, delete) is reported at
+ * once, path by path.  Selecting isn't an edit.
+ *
+ * Each edit is one step of the undo history (see `undo` and `redo`), as in
+ * ember-notes:  Mod-z undoes, Shift-Mod-z and Mod-y redo, wherever focus is
+ * (see `historyCommand`), and the toolbar has buttons for both.  Undo and
+ * redo report what they change as edits too, so they're saved like any other.
+ * A path that comes back, whether undeleted or redrawn, goes on top,
+ * as the API stores a re-created path.  The selection survives undo and redo,
+ * keeping the paths still drawn, and the box turns back and forth with
+ * a rotate.  Mid-drag, both are ignored.  Other `@paths` clear the history,
+ * as the paths it changed may be gone.
+ *
+ * The bounding box (see `box`) scales from the opposite corner by its handles,
+ * freely with Shift, mirroring past it, and rotates from just outside
+ * a corner, in 45° steps with Shift.  The box turns with its paths until
+ * the selection changes, and its angle is never saved.  Both rewrite path
+ * data (see `mapNodes`), leaving stroke widths alone.
+ *
+ * The live SVG element is the source of truth, edited in place so strokes
+ * needn't re-render on every move; tracked state is only for the UI around it.
+ */
+export default class WhiteboardEditor extends Component<Signature> {
+  /**
+   * The toolbar's chosen tool.
+   */
+  @tracked tool: Tool = 'marker';
+
+  /**
+   * The next stroke's color class.
+   */
+  @tracked color: StrokeColor = COLORS[0].stroke;
+
+  /**
+   * The next stroke's width, in drawing units.
+   */
+  @tracked size: StrokeWidth = SIZES[1].width;
+
+  /**
+   * Backs `selections`.
+   */
+  @tracked private selected: readonly Selection[] = [];
+
+  /**
+   * Untracked copy of `selected` for the setter to compare against:
+   * reading the tracked one there would consume it, and a modifier that then
+   * replaced it (as `mount` does) would update a value it had used.
+   */
+  private previous: readonly Selection[] = [];
+
+  /**
+   * Radians, clockwise.  Rotating turns the box with its paths, until other
+   * paths are selected.  It frames the selection, not the drawing, so it's
+   * never saved.
+   */
+  @tracked boxAngle = 0;
+
+  /**
+   * Kept only while there's a bounding box, as only its handles
+   * change the cursor.
+   */
+  @tracked hover: Hover | null = null;
+
+  /**
+   * Held for the whole scale or rotate, wherever the pointer goes, turning as
+   * the corner does.
+   */
+  @tracked dragCursor: { kind: TransformKind; angle: number } | null = null;
+
+  /**
+   * In drawing coordinates; `null` when there's none.
+   */
+  @tracked marquee: Rect | null = null;
+
+  /**
+   * The live drawing, once mounted.
+   */
+  private svg?: SVGSVGElement;
+
+  /**
+   * Replaced whole on every change, so the overlay follows a move.
+   *
+   * @returns the selection
+   */
+  get selections(): readonly Selection[] {
+    return this.selected;
+  }
+
+  /**
+   * Selecting other paths, or none, straightens the box; moving, scaling or
+   * rotating the same ones keeps it.
+   *
+   * @param selections - the new selection
+   */
+  set selections(selections: readonly Selection[]) {
+    if (!samePaths(this.previous, selections)) this.boxAngle = 0;
+    this.previous = selections;
+    this.selected = selections;
+  }
+
+  /**
+   * The drag in progress, if any.
+   */
+  private gesture?: Gesture;
+
+  /**
+   * The edits that undo takes back, oldest first.
+   */
+  @tracked private done: readonly HistoryStep[] = [];
+
+  /**
+   * The edits that redo makes again, most recently undone last.
+   */
+  @tracked private undone: readonly HistoryStep[] = [];
+
+  /**
+   * @returns whether there's nothing to undo
+   */
+  get cannotUndo(): boolean {
+    return this.done.length === 0;
+  }
+
+  /**
+   * @returns whether there's nothing to redo
+   */
+  get cannotRedo(): boolean {
+    return this.undone.length === 0;
+  }
+
+  /**
+   * Binds the history shortcuts for as long as the editor is shown.
+   */
+  historyKeys = modifier(() => {
+    document.addEventListener('keydown', this.onHistoryKey);
+    return () => document.removeEventListener('keydown', this.onHistoryKey);
+  });
+
+  /**
+   * Draws the paths afresh whenever the parent passes others,
+   * dropping the selection and any drag in progress, as what
+   * they're of is gone.
+   */
+  mount = modifier((svg: SVGSVGElement, [paths]: [readonly Path[]]) => {
+    this.svg = svg;
+    this.gesture = undefined;
+    this.marquee = null;
+    this.selections = [];
+    this.done = [];
+    this.undone = [];
+    svg.replaceChildren(...paths.map(createPath));
+  });
+
+  /**
+   * Asserts it's mounted.
+   *
+   * @returns the live drawing
+   */
+  private get drawing(): SVGSVGElement {
+    assert('The drawing has not mounted yet', this.svg);
+    return this.svg;
+  }
+
+  /**
+   * Then restyling only sets the next stroke, and deleting is disabled.
+   *
+   * @returns whether nothing is selected
+   */
+  get nothingSelected(): boolean {
+    return this.selections.length === 0;
+  }
+
+  /**
+   * As tight as the paths' shape (see `pathBounds`), along axes turned
+   * by `boxAngle`.  Derived, not stored:  every move, scale and rotate
+   * replaces the selection, and scaling or turning along the box's axes keeps
+   * it tight.  None during a marquee, or for a dot, which has no size.
+   *
+   * @returns the box, or `null`
+   */
+  @cached
+  get box(): OrientedBox | null {
+    const { boxAngle: angle, selections } = this;
+    if (this.marquee || selections.length === 0) return null;
+    const unturn = rotationAbout({ x: 0, y: 0 }, -angle);
+    const rect = unionRects(
+      selections.map(({ d }) => pathBounds(mapNodes(parseShape(d), unturn))),
+    );
+    if (rect.width === 0 && rect.height === 0) return null;
+    return orientedBounds(rect, angle);
+  }
+
+  /**
+   * A path, not a `rect`, as the box may be turned, or have no width or
+   * height (around a straight line), where a `rect` draws nothing.
+   * Handles are square on screen, like anchors.
+   *
+   * @returns the outline and each handle's path data, or `null` with no box
+   */
+  get boxOverlay(): { outline: string; handles: string[] } | null {
+    const box = this.box;
+    if (!box) return null;
+    const corners = boxCorners(box);
+    return {
+      outline: `${formatPath(
+        corners.map((corner, index) => ({
+          type: index === 0 ? 'M' : 'L',
+          values: [corner.x, corner.y],
+        })),
+      )}Z`,
+      handles: squares(corners),
+    };
+  }
+
+  /**
+   * Mid-drag, the drag's own cursor wherever the pointer goes;
+   * otherwise the cursor for what a press at the hover would do.
+   *
+   * @returns a CSS cursor, or `undefined` for the tool's usual one
+   */
+  get boxCursor(): string | undefined {
+    let active = this.dragCursor;
+    const { box, hover } = this;
+    if (!active && box && hover) {
+      const hit = this.boxHitAt(hover);
+      if (hit) active = { kind: hit.kind, angle: cursorAngle(box, hit.corner) };
+    }
+    return active ? transformCursor(active.kind, active.angle) : undefined;
+  }
+
+  /**
+   * @returns a Tailwind cursor class for what dragging does
+   */
+  get cursorClass(): string {
+    if (this.tool === 'marker') return 'cursor-crosshair';
+    // A transform cursor is set on the canvas (see `cursor`), and must win
+    // over paths too.
+    return this.boxCursor
+      ? '[&_*]:cursor-[inherit]'
+      : 'cursor-default [&_path]:cursor-pointer';
+  }
+
+  /**
+   * Only the select tool keeps the selection.
+   *
+   * @param tool - the tool
+   */
+  @action
+  selectTool(tool: Tool): void {
+    this.endGesture();
+    this.tool = tool;
+    if (tool !== 'select') this.selections = [];
+  }
+
+  /**
+   * Also restyles the selection, where it differs.
+   *
+   * @param event - the color select's `change`
+   */
+  @action
+  onColorChange(event: Event): void {
+    // Every option value is a stroke color class.
+    const color = (event.target as HTMLSelectElement).value as StrokeColor;
+    this.color = color;
+    const changes: PathChange[] = [];
+    for (const { path } of this.selections) {
+      if (path.getAttribute('class') === color) continue;
+      const before = pathOf(path);
+      path.setAttribute('class', color);
+      changes.push({ id: before.id, before, after: pathOf(path) });
+      this.args.onUpdate(before.id, { strokeColor: color });
+    }
+    this.record(changes);
+  }
+
+  /**
+   * Also restyles the selection, where it differs.
+   *
+   * @param event - the size select's `change`
+   */
+  @action
+  onSizeChange(event: Event): void {
+    const { value } = event.target as HTMLSelectElement;
+    // Every option value is a stroke width.
+    const size = Number(value) as StrokeWidth;
+    this.size = size;
+    const changes: PathChange[] = [];
+    for (const { path } of this.selections) {
+      if (path.getAttribute('stroke-width') === value) continue;
+      const before = pathOf(path);
+      path.setAttribute('stroke-width', value);
+      changes.push({ id: before.id, before, after: pathOf(path) });
+      this.args.onUpdate(before.id, { strokeWidth: size });
+    }
+    this.record(changes);
+  }
+
+  /**
+   * The delete button, Delete and Backspace (see `onKeyDown`) all come here,
+   * so they can't drift apart; each checks `nothingSelected` first.
+   */
+  @action
+  deleteSelection(): void {
+    this.endGesture();
+    // Bottom to top, so undo puts them back in the same order.
+    const changes = this.selections
+      .map(({ path }) => path)
+      .sort(byDrawingOrder)
+      .map((path) => ({ id: idOf(path), before: pathOf(path), after: null }));
+    for (const { path } of this.selections) {
+      path.remove();
+      this.args.onDelete(idOf(path));
+    }
+    this.selections = [];
+    this.record(changes);
+  }
+
+  /**
+   * Takes back the last edit, if not mid-drag.
+   */
+  @action
+  undo(): void {
+    const step = this.done.at(-1);
+    if (!step || this.gesture) return;
+    this.done = this.done.slice(0, -1);
+    this.undone = [...this.undone, step];
+    this.replay(step, 'before');
+  }
+
+  /**
+   * Makes the last undone edit again, if not mid-drag.
+   */
+  @action
+  redo(): void {
+    const step = this.undone.at(-1);
+    if (!step || this.gesture) return;
+    this.undone = this.undone.slice(0, -1);
+    this.done = [...this.done, step];
+    this.replay(step, 'after');
+  }
+
+  /**
+   * Adds an edit to the history, forgetting the oldest past `HISTORY_DEPTH`.
+   * A new edit can't be redone over, so it ends what redo could do.
+   *
+   * @param changes - the paths it changed; none, and it isn't an edit
+   * @param angles - the box's angle before and after, for a transform
+   */
+  private record(changes: PathChange[], angles?: HistoryStep['angles']): void {
+    if (changes.length === 0) return;
+    this.done = [...this.done, { changes, angles }].slice(-HISTORY_DEPTH);
+    this.undone = [];
+  }
+
+  /**
+   * Draws each path of a step as it was on one side of it, and reports
+   * the difference, path by path, as edits.  A path that comes back goes on
+   * top (see the class's docs).
+   *
+   * @param step - the edit
+   * @param side - `before` to undo it, `after` to redo it
+   */
+  private replay(step: HistoryStep, side: 'before' | 'after'): void {
+    const drawing = this.drawing;
+    const drawn = new Map(
+      [...drawing.querySelectorAll('path')].map((path) => [idOf(path), path]),
+    );
+    for (const { id, [side]: target } of step.changes) {
+      const path = drawn.get(id);
+      if (!target) {
+        path?.remove();
+        if (path) this.args.onDelete(id);
+      } else if (!path) {
+        drawing.append(createPath(target));
+        this.args.onCreate(target);
+      } else {
+        const changes = this.restyle(path, target);
+        if (Object.keys(changes).length > 0) this.args.onUpdate(id, changes);
+      }
+    }
+    const selections = this.selections
+      .filter(({ path }) => path.isConnected)
+      .map(({ path }) => selectPath(path));
+    this.selections = selections;
+    const ids = new Set(step.changes.map(({ id }) => id));
+    const sameItems =
+      selections.length === ids.size &&
+      selections.every(({ path }) => ids.has(idOf(path)));
+    if (step.angles && sameItems) this.boxAngle = step.angles[side];
+    this.showStyleOf(selections);
+  }
+
+  /**
+   * @param path - a drawn path
+   * @param target - what it should draw
+   * @returns what had to change
+   */
+  private restyle(path: SVGPathElement, target: Path): PathChanges {
+    const changes: PathChanges = {};
+    if (path.getAttribute('class') !== target.strokeColor) {
+      path.setAttribute('class', target.strokeColor);
+      changes.strokeColor = target.strokeColor;
+    }
+    if (path.getAttribute('stroke-width') !== String(target.strokeWidth)) {
+      path.setAttribute('stroke-width', String(target.strokeWidth));
+      changes.strokeWidth = target.strokeWidth;
+    }
+    if (dataOf(path) !== target.d) {
+      path.setAttribute('d', target.d);
+      changes.d = target.d;
+    }
+    return changes;
+  }
+
+  /**
+   * Undoes or redoes on the history shortcuts, unless focus is in text,
+   * which has its own undo.  With nothing to undo or redo, the browser's
+   * default is left alone, as ProseMirror does.
+   *
+   * @param event - a `keydown` anywhere in the document
+   */
+  private onHistoryKey = (event: KeyboardEvent): void => {
+    const command = historyCommand(event);
+    if (!command || editsText(event.target)) return;
+    if (command === 'undo' ? this.cannotUndo : this.cannotRedo) return;
+    event.preventDefault();
+    this[command]();
+  };
+
+  /**
+   * Shows the paths' shared color and size in the selects, so picking another
+   * restyles them all.  Where they differ, the selects stay as they were,
+   * as no one value describes them.
+   *
+   * @param selections - the newly selected paths
+   */
+  private showStyleOf(selections: readonly Selection[]): void {
+    // With no paths, every style would be "shared".
+    if (selections.length === 0) return;
+    const color = COLORS.find(({ stroke }) =>
+      selections.every(({ path }) => path.getAttribute('class') === stroke),
+    );
+    if (color) this.color = color.stroke;
+    const size = SIZES.find(({ width }) =>
+      selections.every(
+        ({ path }) => path.getAttribute('stroke-width') === String(width),
+      ),
+    );
+    if (size) this.size = size.width;
+  }
+
+  /**
+   * In order:  the box's handles and rotate zones (see `boxHitAt`), even over
+   * a path, as they're only there to be pressed; then a path; then empty
+   * canvas, which starts a marquee (see `startMarquee`).
+   *
+   * @param event - the `pointerdown`
+   * @param svg - the drawing
+   */
+  private startSelect(event: PointerEvent, svg: SVGSVGElement): void {
+    const hit = this.boxHitAt(event);
+    if (hit) {
+      this.startTransform(event, hit);
+      return;
+    }
+    const { target } = event;
+    if (target instanceof SVGPathElement && svg.contains(target)) {
+      this.grab(event, svg, target);
+    } else {
+      this.startMarquee(event, svg);
+    }
+  }
+
+  /**
+   * A box too small on screen (see `isSmallBox`) yields to its own paths,
+   * so pressing one moves it, rather than scaling it by handles that cover it.
+   *
+   * @param at - the pointer, and what it's over
+   * @param at.clientX - its screen x
+   * @param at.clientY - its screen y
+   * @param at.target - what it's over
+   * @returns the hit, or `undefined`
+   */
+  private boxHitAt({ clientX, clientY, target }: Hover): BoxHit | undefined {
+    const box = this.box;
+    if (!box) return undefined;
+    const matrix = screenMatrix(this.drawing);
+    const pxPerUnit = matrix.a;
+    if (
+      isSmallBox(box, pxPerUnit) &&
+      this.selections.some(({ path }) => path === target)
+    ) {
+      return undefined;
+    }
+    return hitBox(
+      box,
+      toDrawing({ clientX, clientY }, matrix.inverse()),
+      pxPerUnit,
+    );
+  }
+
+  /**
+   * Changes nothing until the press becomes a drag, so a click there
+   * does nothing.  Shift is read on each move (see `scaleTo` and `rotateTo`).
+   *
+   * @param event - the `pointerdown`
+   * @param hit - what the press does, at which corner
+   */
+  private startTransform(event: PointerEvent, hit: BoxHit): void {
+    const box = this.box;
+    assert('A transform starts from the bounding box', box);
+    const { clientX, clientY } = event;
+    const base = {
+      press: pressAt(event),
+      box,
+      corner: hit.corner,
+      from: toDrawing(event, screenMatrix(this.drawing).inverse()),
+      items: transformItems(this.selections),
+      last: { clientX, clientY },
+    };
+    this.gesture =
+      hit.kind === 'scale'
+        ? { ...base, tool: 'scale' }
+        : { ...base, tool: 'rotate', theta: 0 };
+    this.dragCursor = { kind: hit.kind, angle: cursorAngle(box, hit.corner) };
+  }
+
+  /**
+   * The cursor follows the corner's diagonal, which a free scale changes and
+   * a mirror flips.
+   *
+   * @param gesture - the scale
+   * @param at - the pointer
+   * @param free - whether the sides scale independently (Shift)
+   */
+  private scaleTo(gesture: ScaleDrag, at: ScreenPoint, free: boolean): void {
+    const { box, corner, from, items } = gesture;
+    const screen = screenMatrix(this.drawing);
+    const point = toDrawing(at, screen.inverse());
+    const { kx, ky } = scaleFactors(
+      box,
+      corner,
+      { x: point.x - from.x, y: point.y - from.y },
+      free,
+      MIN_SCALE_PX / screen.a,
+    );
+    gesture.last = { clientX: at.clientX, clientY: at.clientY };
+    this.selections = transform(items, scaleMatrix(box, corner, kx, ky));
+    this.dragCursor = {
+      kind: 'scale',
+      angle: cursorAngle(box, corner, kx, ky),
+    };
+  }
+
+  /**
+   * About the box's center, the box turning too (see `boxAngle`).
+   * `snap` rounds the turn to 45° steps from the start (see `snapAngle`).
+   * On the center the pointer has no direction, so the turn holds.
+   *
+   * @param gesture - the rotate
+   * @param at - the pointer
+   * @param snap - whether to snap (Shift)
+   */
+  private rotateTo(gesture: RotateDrag, at: ScreenPoint, snap: boolean): void {
+    const { box, corner, from, items } = gesture;
+    const screen = screenMatrix(this.drawing);
+    const point = toDrawing(at, screen.inverse());
+    gesture.last = { clientX: at.clientX, clientY: at.clientY };
+    gesture.theta =
+      rotationBetween(box.center, from, point, ROTATE_CENTER_PX / screen.a) ??
+      gesture.theta;
+    const theta = snap ? snapAngle(gesture.theta) : gesture.theta;
+    this.selections = transform(items, rotationAbout(box.center, theta));
+    this.boxAngle = normalizeAngle(box.angle + theta);
+    this.dragCursor = {
+      kind: 'rotate',
+      angle: cursorAngle({ ...box, angle: box.angle + theta }, corner),
+    };
+  }
+
+  /**
+   * So pressing or releasing Shift mid-drag shows at once,
+   * without a pointer move.
+   *
+   * @param event - the Shift key's `keydown` or `keyup`
+   */
+  private reapplyShift(event: KeyboardEvent): void {
+    const gesture = this.gesture;
+    if (event.key !== 'Shift') return;
+    if (gesture?.tool !== 'scale' && gesture?.tool !== 'rotate') return;
+    if (!gesture.press.dragging) return;
+    if (gesture.tool === 'scale') {
+      this.scaleTo(gesture, gesture.last, event.shiftKey);
+    } else {
+      this.rotateTo(gesture, gesture.last, event.shiftKey);
+    }
+  }
+
+  /**
+   * Grabbing a selected path drags the whole selection; another is selected
+   * alone first.  Shift adds it instead, so a Shift-drag adds and moves in
+   * one go.  If it's selected, Shift removes it and the drag does nothing,
+   * as moving what's left would surprise.  After a Shift, the selects show
+   * the whole selection's style, as that's what they'd restyle.
+   *
+   * @param event - the `pointerdown`
+   * @param svg - the drawing
+   * @param path - the path grabbed
+   */
+  private grab(
+    event: PointerEvent,
+    svg: SVGSVGElement,
+    path: SVGPathElement,
+  ): void {
+    const shift = event.shiftKey;
+    const selected = this.selections.some((other) => other.path === path);
+    if (shift && selected) {
+      this.selections = this.selections.filter((other) => other.path !== path);
+      this.showStyleOf(this.selections);
+      return;
+    }
+    const grabbed = selectPath(path);
+    if (!selected) {
+      this.selections = shift ? [...this.selections, grabbed] : [grabbed];
+    }
+    this.showStyleOf(shift ? this.selections : [grabbed]);
+    const inverse = screenMatrix(svg).inverse();
+    this.gesture = {
+      tool: 'move',
+      press: pressAt(event),
+      origin: toDrawing(event, inverse),
+      inverse,
+      items: transformItems(this.selections),
+    };
+  }
+
+  /**
+   * Without Shift it clears the selection first, so a click on empty
+   * canvas deselects.  With Shift the selection becomes the base it only adds
+   * to, so a Shift-click there leaves it be:  marquees reach paths too many
+   * or too small to Shift-click, and mustn't undo the clicks they add to.
+   *
+   * @param event - the `pointerdown`
+   * @param svg - the drawing
+   */
+  private startMarquee(event: PointerEvent, svg: SVGSVGElement): void {
+    const base = event.shiftKey ? this.selections : [];
+    this.selections = base;
+    const matrix = screenMatrix(svg);
+    // Base paths aren't sampled, as they stay selected anyway.
+    const candidates = [...svg.querySelectorAll('path')]
+      .filter((path) => !base.some((selection) => selection.path === path))
+      .map((path) => ({
+        selection: selectPath(path),
+        points: samplePath(path, matrix.a),
+      }));
+    this.gesture = {
+      tool: 'marquee',
+      press: pressAt(event),
+      origin: toDrawing(event, matrix.inverse()),
+      candidates,
+      base,
+    };
+  }
+
+  /**
+   * The canvas holds only the drawing, so keys typed in the toolbar never
+   * reach it.  Delete and Backspace are default-prevented, so the browser
+   * doesn't also act, unless there's nothing to delete.
+   *
+   * @param event - the canvas's `keydown`
+   */
+  @action
+  onKeyDown(event: KeyboardEvent): void {
+    this.reapplyShift(event);
+    if (event.key !== 'Delete' && event.key !== 'Backspace') return;
+    if (this.nothingSelected) return;
+    event.preventDefault();
+    this.deleteSelection();
+  }
+
+  /**
+   * For releasing Shift (see `reapplyShift`).
+   *
+   * @param event - the canvas's `keyup`
+   */
+  @action
+  onKeyUp(event: KeyboardEvent): void {
+    this.reapplyShift(event);
+  }
+
+  /**
+   * Only a bounding box changes the cursor, so without one the hover is just
+   * cleared, not tracked on every move.
+   *
+   * @param event - a `pointermove` between drags
+   */
+  @action
+  onHover(event: PointerEvent): void {
+    const { clientX, clientY, target } = event;
+    if (this.box) this.hover = { clientX, clientY, target };
+    else if (this.hover) this.hover = null;
+  }
+
+  /**
+   * A marker stroke shows as a dot until it moves.  The select tool focuses
+   * the canvas, so Delete and Backspace work, without scrolling to it:
+   * `pointerDrag` prevents the `pointerdown` default, which would have
+   * focused it (and lets a Shift-click extend the page's text selection).
+   *
+   * @param event - the `pointerdown`, on the canvas
+   */
+  @action
+  onDragStart(event: PointerEvent): void {
+    this.args.onDragChange?.(true);
+    // The drag's own cursor (see `dragCursor`) shows until it ends, not the
+    // hover's.
+    this.hover = null;
+    const svg = this.drawing;
+    if (this.tool === 'marker') {
+      const point = toDrawing(event, screenMatrix(svg).inverse());
+      const drawn: Path = {
+        id: crypto.randomUUID(),
+        strokeColor: this.color,
+        strokeWidth: this.size,
+        d: formatPath([
+          { type: 'M', values: [point.x, point.y] },
+          { type: 'L', values: [point.x, point.y] },
+        ]),
+      };
+      const path = createPath(drawn);
+      svg.append(path);
+      this.gesture = { tool: 'marker', path, drawn, points: [point] };
+    } else {
+      const canvas = event.currentTarget;
+      assert('The drag is on the canvas', canvas instanceof HTMLElement);
+      canvas.focus({ preventScroll: true });
+      this.startSelect(event, svg);
+    }
+  }
+
+  /**
+   * Moves keep the grabbed point under the pointer.  A marquee selects live,
+   * on top of its base (see `startMarquee`), so it's clear what letting go
+   * leaves selected.  The select tool does nothing until the press becomes
+   * a drag (see `isDragging`), so a click's drift neither moves anything nor
+   * flashes a marquee.  Marker strokes are only smoothed when they end.
+   *
+   * @param event - the `pointermove`
+   */
+  @action
+  onDragMove(event: PointerEvent): void {
+    const gesture = this.gesture;
+    if (!gesture) return;
+    if ('press' in gesture && !isDragging(gesture.press, event)) return;
+    if (gesture.tool === 'marker') {
+      const { drawn, path, points } = gesture;
+      const point = toDrawing(event, screenMatrix(this.drawing).inverse());
+      points.push(point);
+      drawn.d += formatPath([{ type: 'L', values: [point.x, point.y] }]);
+      path.setAttribute('d', drawn.d);
+    } else if (gesture.tool === 'move') {
+      const { inverse, items, origin } = gesture;
+      const point = toDrawing(event, inverse);
+      this.selections = transform(
+        items,
+        translation(point.x - origin.x, point.y - origin.y),
+      );
+    } else if (gesture.tool === 'scale') {
+      this.scaleTo(gesture, event, event.shiftKey);
+    } else if (gesture.tool === 'rotate') {
+      this.rotateTo(gesture, event, event.shiftKey);
+    } else {
+      const { base, candidates, origin } = gesture;
+      const point = toDrawing(event, screenMatrix(this.drawing).inverse());
+      const marquee = rectFromPoints(origin, point);
+      this.marquee = marquee;
+      this.selections = [
+        ...base,
+        ...candidates
+          .filter(({ points }) => polylineIntersectsRect(points, marquee))
+          .map(({ selection }) => selection),
+      ];
+    }
+  }
+
+  /**
+   * The ending event's position isn't applied, as the last move reached it
+   * and a cancelled pointer's may be meaningless; it only sets the new hover.
+   *
+   * @param event - the `pointerup`, `pointercancel` or `lostpointercapture`
+   */
+  @action
+  onDragEnd(event: PointerEvent): void {
+    this.endGesture();
+    // Reset even with no gesture:  other paths passed mid-drag drop the gesture,
+    // but the drag only ends when the pointer lifts.
+    this.dragCursor = null;
+    // A lifted mouse or pen still hovers, so the cursor can show what pressing
+    // again would do; a finger, or a cancelled pointer, is gone.
+    const { clientX, clientY, target, type, pointerType } = event;
+    const hovers = type === 'pointerup' && pointerType !== 'touch';
+    this.hover = hovers ? { clientX, clientY, target } : null;
+    this.args.onDragChange?.(false);
+  }
+
+  /**
+   * Reports only real changes:  a smoothed marker stroke, or a move, scale or
+   * rotate that moved something.  Clicks and marquees only change the view.
+   * However the drag ends, even by choosing a tool or deleting, what it
+   * showed is kept.
+   */
+  private endGesture(): void {
+    const gesture = this.gesture;
+    if (!gesture) return;
+    this.gesture = undefined;
+    if (gesture.tool === 'marker') {
+      this.endStroke(gesture);
+    } else if (gesture.tool === 'marquee') {
+      this.marquee = null;
+      this.showStyleOf(this.selections);
+    } else {
+      const moved = movedItems(gesture.items);
+      // A turn back to the start undoes the pointer's drift, too.
+      if (gesture.tool === 'rotate' && moved.length === 0) {
+        this.boxAngle = gesture.box.angle;
+      }
+      for (const { path } of moved) {
+        this.args.onUpdate(idOf(path), { d: dataOf(path) });
+      }
+      this.record(
+        moved
+          .map(({ path, original }) => {
+            const after = pathOf(path);
+            return {
+              path,
+              change: {
+                id: after.id,
+                before: { ...after, d: original },
+                after,
+              },
+            };
+          })
+          .sort((a, b) => byDrawingOrder(a.path, b.path))
+          .map(({ change }) => change),
+        {
+          // A move keeps the box's angle.
+          before: 'box' in gesture ? gesture.box.angle : this.boxAngle,
+          after: this.boxAngle,
+        },
+      );
+    }
+  }
+
+  /**
+   * Smooths the stroke, and reports it.
+   *
+   * @param gesture - the marker stroke
+   */
+  private endStroke(gesture: StrokeDrag): void {
+    const { drawn, path, points } = gesture;
+    const scale = screenMatrix(this.drawing).a;
+    const d = formatPath(
+      smoothPath(points, SIMPLIFY_TOLERANCE_PX / scale, 1 / scale),
+    );
+    path.setAttribute('d', d);
+    const created = { ...drawn, d };
+    this.args.onCreate(created);
+    this.record([{ id: created.id, before: null, after: created }]);
+  }
+
+  <template>
+    <div class="flex flex-col" ...attributes {{this.historyKeys}}>
+      <div
+        role="toolbar"
+        aria-label="Drawing tools"
+        class="flex items-center divide-x divide-default-200 border-b border-default-200 p-2"
+      >
+        <div class="flex gap-1 px-2 first:pl-0">
+          {{#each TOOLS as |tool|}}
+            <button
+              type="button"
+              aria-label={{tool.label}}
+              title={{tool.label}}
+              aria-pressed={{pressed tool.id this.tool}}
+              class="flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-default-500 transition-colors hover:bg-default-100 hover:text-primary-600 active:bg-primary-50 active:text-primary-700 aria-pressed:bg-primary-50 aria-pressed:text-primary-700"
+              {{on "click" (fn this.selectTool tool.id)}}
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.5"
+                aria-hidden="true"
+                class="h-5 w-5"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  d={{tool.iconPath}}
+                />
+              </svg>
+            </button>
+          {{/each}}
+        </div>
+
+        <div class="flex gap-1 px-2">
+          {{! A customizable select's button only shows the chosen option; it
+              isn't a second control. }}
+          {{! template-lint-disable no-nested-interactive }}
+          <select
+            class="drawing-select"
+            aria-label="Color"
+            title="Color"
+            {{on "change" this.onColorChange}}
+            {{chooseValue this.color}}
+          >
+            <button type="button"><selectedcontent></selectedcontent></button>
+            {{#each COLORS as |color|}}
+              <option value={{color.stroke}}>
+                <span class="block size-4 rounded-sm {{color.swatch}}"></span>
+                <span class="sr-only">{{color.label}}</span>
+              </option>
+            {{/each}}
+          </select>
+
+          <select
+            class="drawing-select"
+            aria-label="Size"
+            title="Size"
+            {{on "change" this.onSizeChange}}
+            {{chooseValue this.size}}
+          >
+            <button type="button"><selectedcontent></selectedcontent></button>
+            {{#each SIZES as |size|}}
+              <option value={{size.width}}>
+                <span class="flex size-4 items-center justify-center">
+                  <span
+                    class="block rounded-full bg-current {{size.dot}}"
+                  ></span>
+                </span>
+                <span class="sr-only">{{size.label}}</span>
+              </option>
+            {{/each}}
+          </select>
+        </div>
+
+        <div class="flex gap-1 px-2">
+          <button
+            type="button"
+            aria-label="Delete selected paths"
+            title="Delete selected paths"
+            disabled={{this.nothingSelected}}
+            class="flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-default-500 transition-colors hover:bg-default-100 hover:text-danger-600 active:bg-danger-50 active:text-danger-700 disabled:cursor-default disabled:bg-transparent disabled:text-default-300"
+            {{on "click" this.deleteSelection}}
+          >
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+              aria-hidden="true"
+              class="h-5 w-5"
+            >
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                d={{DELETE_ICON_PATH}}
+              />
+            </svg>
+          </button>
+        </div>
+
+        <div class="flex gap-1 px-2">
+          <button
+            type="button"
+            aria-label="Undo"
+            title="Undo"
+            aria-keyshortcuts={{UNDO_KEYS}}
+            disabled={{this.cannotUndo}}
+            class="flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-default-500 transition-colors hover:bg-default-100 hover:text-primary-600 active:bg-primary-50 active:text-primary-700 disabled:cursor-default disabled:bg-transparent disabled:text-default-300"
+            {{on "click" this.undo}}
+          >
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+              aria-hidden="true"
+              class="h-5 w-5"
+            >
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                d={{UNDO_ICON_PATH}}
+              />
+            </svg>
+          </button>
+          <button
+            type="button"
+            aria-label="Redo"
+            title="Redo"
+            aria-keyshortcuts={{REDO_KEYS}}
+            disabled={{this.cannotRedo}}
+            class="flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-default-500 transition-colors hover:bg-default-100 hover:text-primary-600 active:bg-primary-50 active:text-primary-700 disabled:cursor-default disabled:bg-transparent disabled:text-default-300"
+            {{on "click" this.redo}}
+          >
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+              aria-hidden="true"
+              class="h-5 w-5"
+            >
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                d={{REDO_ICON_PATH}}
+              />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      {{! touch-none keeps touch drags drawing, not scrolling.  An application,
+          as its gestures and keys follow no standard widget's, so screen
+          readers pass keys such as Delete through to it. }}
+      <div
+        role="application"
+        aria-label="Drawing canvas"
+        tabindex="0"
+        class="relative min-h-0 flex-1 touch-none select-none focus-visible:outline-0 focus-visible:outline-offset-2 focus-visible:outline-primary-500
+          {{this.cursorClass}}"
+        {{on "keydown" this.onKeyDown}}
+        {{on "keyup" this.onKeyUp}}
+        {{pointerDrag
+          onStart=this.onDragStart
+          onMove=this.onDragMove
+          onEnd=this.onDragEnd
+          onHover=this.onHover
+        }}
+        {{cursor this.boxCursor}}
+      >
+        <svg
+          xmlns="http://www.w3.org/2000/svg"
+          data-drawing
+          class="absolute inset-0 size-full text-foreground"
+          viewBox={{VIEW_BOX}}
+          {{this.mount @paths}}
+        ></svg>
+        {{! Shares the drawing's box, viewBox and aspect handling, so it
+            lines up. }}
+        <svg
+          xmlns="http://www.w3.org/2000/svg"
+          aria-hidden="true"
+          data-overlay
+          class="pointer-events-none absolute inset-0 size-full"
+          viewBox={{VIEW_BOX}}
+        >
+          {{! Keyed, so moves and marquees, which replace the selection on every
+              pointer move, update these in place. }}
+          {{#each this.selections key="path" as |selection|}}
+            <g data-selection fill="none" class="stroke-primary-500">
+              <path
+                d={{selection.d}}
+                data-outline
+                stroke-width="1"
+                vector-effect="non-scaling-stroke"
+              />
+              {{! See `marker` for how these draw as fixed-size squares. }}
+              {{#each (anchorMarkers selection) key="@index" as |d|}}
+                <path
+                  d={{d}}
+                  data-anchor
+                  stroke-width="7"
+                  stroke-linecap="square"
+                  vector-effect="non-scaling-stroke"
+                />
+              {{/each}}
+            </g>
+          {{/each}}
+          {{! Like the marquee, but paths, as the box may be turned.  See
+              `marker` for its handles. }}
+          {{#if this.boxOverlay}}
+            <g data-bounding-box class="stroke-primary-500">
+              <path
+                d={{this.boxOverlay.outline}}
+                fill="none"
+                stroke-width="1"
+                stroke-dasharray="4 3"
+                vector-effect="non-scaling-stroke"
+              />
+              {{#each this.boxOverlay.handles as |handle|}}
+                <path
+                  d={{handle}}
+                  data-box-handle
+                  stroke-width="7"
+                  stroke-linecap="square"
+                  vector-effect="non-scaling-stroke"
+                />
+              {{/each}}
+            </g>
+          {{/if}}
+          {{#if this.marquee}}
+            <g data-marquee class="stroke-primary-500">
+              <rect
+                fill="none"
+                x={{this.marquee.x}}
+                y={{this.marquee.y}}
+                width={{this.marquee.width}}
+                height={{this.marquee.height}}
+                stroke-width="1"
+                stroke-dasharray="4 3"
+                vector-effect="non-scaling-stroke"
+              />
+              {{#each (corners this.marquee) as |corner|}}
+                <path
+                  d={{corner}}
+                  stroke-width="7"
+                  stroke-linecap="square"
+                  vector-effect="non-scaling-stroke"
+                />
+              {{/each}}
+            </g>
+          {{/if}}
+        </svg>
+      </div>
+    </div>
+  </template>
+}

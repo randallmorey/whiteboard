@@ -1,0 +1,656 @@
+import { module, test } from 'qunit';
+import {
+  click,
+  currentURL,
+  find,
+  findAll,
+  getContext,
+  select,
+  settled,
+  triggerKeyEvent,
+  visit,
+  waitFor,
+  waitUntil,
+  type TestContext,
+} from '@ember/test-helpers';
+import {
+  present,
+  setupApplicationTest,
+} from 'whiteboard-frontend/tests/helpers';
+import {
+  D,
+  Deferred,
+  NOT_FOUND,
+  UUID,
+  setupApi,
+  type ApiAnswer,
+  type ApiRequest,
+} from 'whiteboard-frontend/tests/helpers/api';
+import {
+  drag,
+  dragNow,
+  lShape,
+  press,
+  SHIFT,
+} from 'whiteboard-frontend/tests/helpers/drawing';
+import type { StoredPath } from 'whiteboard-frontend/services/api';
+import type PathQueueService from 'whiteboard-frontend/services/path-queue';
+
+const BOARD = {
+  id: '0b0f7c9e-6f1a-4c55-9a39-1f2d4c3b7a10',
+  slug: 'team-planning',
+};
+
+const STORED: StoredPath[] = [
+  {
+    id: '5f0c7a52-3d0f-4f0e-8a67-0a3c1c8f2b11',
+    whiteboardId: BOARD.id,
+    strokeColor: 'text-foreground',
+    strokeWidth: 4,
+    d: 'M100 100L300 100',
+  },
+  {
+    id: 'a3f1de7c-92bd-4e0b-8a8e-5f3fb6f0c9d2',
+    whiteboardId: BOARD.id,
+    strokeColor: 'text-primary-500',
+    strokeWidth: 8,
+    d: 'M100 300L300 300',
+  },
+];
+
+const LIST = `GET /api/whiteboards/${BOARD.slug}/paths`;
+const READ = `GET /api/whiteboards/${BOARD.slug}`;
+const REJECTED: ApiAnswer = {
+  status: 422,
+  json: { error: { code: 'validation_failed', message: 'No.', fields: {} } },
+};
+
+/**
+ * @returns the drawn paths
+ */
+function paths(): SVGPathElement[] {
+  return findAll('svg[data-drawing] path') as unknown as SVGPathElement[];
+}
+
+/**
+ * @param index - which one, from the bottom
+ * @returns a drawn path
+ */
+function path(index: number): SVGPathElement {
+  return present(paths()[index], `path ${index}`);
+}
+
+/**
+ * @returns the drawn paths' data
+ */
+function drawn(): (string | null)[] {
+  return paths().map((element) => element.getAttribute('d'));
+}
+
+/**
+ * Answers for a whiteboard with the stored paths, as the API does.
+ *
+ * @param request - the request
+ * @returns the answer
+ */
+function answer(request: ApiRequest): ApiAnswer {
+  const { call } = request;
+  if (call === 'POST /api/whiteboards') return { status: 201, json: BOARD };
+  if (call === READ) return { status: 200, json: BOARD };
+  if (call === LIST) return { status: 200, json: STORED };
+  if (call === 'POST /api/paths') return { status: 201, json: {} };
+  if (call.startsWith('PATCH /api/paths/')) return { status: 200, json: {} };
+  if (call.startsWith('DELETE /api/paths/')) return { status: 204 };
+  return NOT_FOUND;
+}
+
+/**
+ * The URLs the router pushes onto, and replaces in, the history,
+ * through the test build's `none` location.  It has no `replaceURL`,
+ * so the router would push replacements too; this gives it one,
+ * as `HistoryLocation` has.
+ *
+ * @returns the URLs, as they come
+ */
+function spyOnHistory(): { pushed: string[]; replaced: string[] } {
+  const { owner } = getContext() as TestContext;
+  const location = owner.lookup('location:none') as {
+    setURL: (url: string) => void;
+    replaceURL?: (url: string) => void;
+  };
+  const pushed: string[] = [];
+  const replaced: string[] = [];
+  const setURL = location.setURL.bind(location);
+  /**
+   * @param url - pushed
+   */
+  location.setURL = (url) => {
+    pushed.push(url);
+    setURL(url);
+  };
+  /**
+   * @param url - put in place of the current one
+   */
+  location.replaceURL = (url) => {
+    replaced.push(url);
+    setURL(url);
+  };
+  return { pushed, replaced };
+}
+
+/**
+ * Waits a little, for what must not happen.
+ *
+ * @returns when it's over
+ */
+function aMoment(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 30));
+}
+
+module('Acceptance | whiteboard', function (hooks) {
+  setupApplicationTest(hooks);
+  const stub = setupApi(hooks);
+
+  hooks.beforeEach(function () {
+    stub().respond(answer);
+  });
+
+  /**
+   * @returns the requests that change paths, as they were sent
+   */
+  function writes(): [string, unknown?][] {
+    return stub()
+      .requests.filter(({ call }) => call.includes('/api/paths'))
+      .map(({ call, body }) => (body === undefined ? [call] : [call, body]));
+  }
+
+  module('routes', function () {
+    test('/ creates one whiteboard and replaces the URL with its own', async function (assert) {
+      const { pushed, replaced } = spyOnHistory();
+
+      await visit('/');
+
+      assert.strictEqual(currentURL(), '/team-planning');
+      assert.deepEqual(stub().requests[0], {
+        call: 'POST /api/whiteboards',
+        body: {},
+        contentType: 'application/json',
+      });
+      assert.deepEqual(stub().calls, ['POST /api/whiteboards', READ, LIST]);
+      assert.false(pushed.includes('/team-planning'), pushed.join());
+      assert.deepEqual(replaced, ['/team-planning']);
+      assert.dom('[aria-label="Drawing canvas"]').exists();
+    });
+
+    test('/:slug draws the stored paths, bottom to top, creating nothing', async function (assert) {
+      await visit('/team-planning');
+
+      assert.deepEqual(stub().calls, [READ, LIST]);
+      assert.deepEqual(
+        paths().map((element) => [
+          element.getAttribute('d'),
+          element.getAttribute('class'),
+          element.getAttribute('stroke'),
+          element.getAttribute('stroke-width'),
+          element.getAttribute('fill'),
+          element.getAttribute('stroke-linecap'),
+          element.getAttribute('stroke-linejoin'),
+          element.getAttribute('transform'),
+        ]),
+        STORED.map(({ d, strokeColor, strokeWidth }) => [
+          d,
+          strokeColor,
+          'currentColor',
+          String(strokeWidth),
+          'none',
+          'round',
+          'round',
+          null,
+        ]),
+      );
+      assert.dom('[role="status"]').hasText('');
+      assert.true(document.title.startsWith('team-planning'), document.title);
+    });
+
+    test('the board and its paths load at the same time', async function (assert) {
+      await visit('/team-planning');
+
+      assert.strictEqual(stub().mostInFlight, 2);
+    });
+
+    test('a slug is encoded in URLs', async function (assert) {
+      await visit('/a%2Fb%3F');
+
+      assert.deepEqual(stub().calls, [
+        'GET /api/whiteboards/a%2Fb%3F',
+        'GET /api/whiteboards/a%2Fb%3F/paths',
+      ]);
+    });
+
+    test('an unknown slug shows a page with a link to a new whiteboard, creating nothing', async function (assert) {
+      await visit('/unknown');
+
+      assert.strictEqual(currentURL(), '/unknown');
+      assert.dom('h1').hasText('This whiteboard doesn’t exist');
+      assert.dom('[aria-label="Drawing canvas"]').doesNotExist();
+      assert.false(stub().calls.some((call) => call.startsWith('POST')));
+
+      await click('main a');
+      assert.strictEqual(currentURL(), '/team-planning');
+      assert.dom('[aria-label="Drawing canvas"]').exists();
+    });
+
+    for (const failed of [READ, LIST]) {
+      test(`a failed ${failed} shows an error, and can be tried again`, async function (assert) {
+        stub().respond((request) =>
+          request.call === failed ? { status: 500 } : answer(request),
+        );
+        await visit('/team-planning');
+
+        assert
+          .dom('[role="alert"]')
+          .hasText('The whiteboard couldn’t be loaded.');
+        assert.deepEqual(stub().calls, [READ, LIST], 'it is not retried');
+
+        await click('main button');
+        assert.dom('[role="alert"]').exists('it failed again');
+
+        stub().respond(answer);
+        await click('main button');
+        assert.dom('[role="alert"]').doesNotExist();
+        assert.strictEqual(paths().length, 2);
+        assert.strictEqual(currentURL(), '/team-planning');
+      });
+    }
+
+    test('a failed create shows an error, and can be tried again', async function (assert) {
+      stub().respond(() => 'offline');
+      await visit('/');
+
+      assert.strictEqual(currentURL(), '/');
+      assert
+        .dom('[role="alert"]')
+        .hasText('A new whiteboard couldn’t be created.');
+      assert.strictEqual(stub().calls.length, 1, 'it is not retried');
+
+      stub().respond(answer);
+      const { pushed, replaced } = spyOnHistory();
+      await click('main button');
+      assert.strictEqual(currentURL(), '/team-planning');
+      assert.deepEqual(pushed, [], 'Back creates no other whiteboard');
+      assert.deepEqual(replaced, ['/team-planning']);
+      assert.strictEqual(paths().length, 2);
+    });
+
+    test('another whiteboard gets a page of its own', async function (assert) {
+      await visit('/team-planning');
+      stub().respond(({ call }) =>
+        call === 'GET /api/whiteboards/other'
+          ? { status: 200, json: { id: 'other-id', slug: 'other' } }
+          : call === 'GET /api/whiteboards/other/paths'
+            ? { status: 200, json: [] }
+            : { status: 201, json: {} },
+      );
+      await visit('/other');
+      assert.strictEqual(paths().length, 0);
+
+      await drag([10, 10]);
+      assert.strictEqual(
+        (stub().requests.at(-1)?.body as StoredPath).whiteboardId,
+        'other-id',
+      );
+    });
+  });
+
+  module('saving', function () {
+    test('a stroke is sent once, when it ends, smoothed, with the chosen style', async function (assert) {
+      await visit('/team-planning');
+      await select('[aria-label="Color"]', 'text-success-500');
+      await select('[aria-label="Size"]', '16');
+      const [first, ...rest] = lShape();
+      const p = await press(present(first, 'a point'));
+      for (const [x, y] of rest) await p.move(x, y);
+      assert.deepEqual(writes(), [], 'nothing is sent while drawing');
+      await p.up();
+
+      assert.strictEqual(writes().length, 1);
+      const [call, body] = present(writes()[0], 'the create');
+      const { id, d, ...others } = body as StoredPath;
+      assert.strictEqual(call, 'POST /api/paths');
+      assert.true(UUID.test(id), id);
+      assert.true(D.test(d), d);
+      assert.strictEqual(d, drawn()[2], 'what is shown is sent');
+      assert.true(/^M\S+ \S+L\S+ \S+L\S+ \S+$/.test(d), 'an L of two lines');
+      assert.deepEqual(others, {
+        whiteboardId: BOARD.id,
+        strokeColor: 'text-success-500',
+        strokeWidth: 16,
+      });
+    });
+
+    test('choosing tools, selecting and marquees send nothing', async function (assert) {
+      await visit('/team-planning');
+      await select('[aria-label="Color"]', 'text-danger-500');
+      await select('[aria-label="Size"]', '2');
+      await click('[aria-label="Select"]');
+      await drag(path(0), [200, 100]);
+      await drag(path(1), SHIFT, [200, 300]);
+      await drag([0, 0], [700, 400]);
+      await drag([700, 700]);
+      await click('[aria-label="Marker"]');
+
+      assert.deepEqual(writes(), []);
+    });
+
+    test('a selection’s edits send one request per path they change', async function (assert) {
+      const [a, b] = STORED.map(({ id }) => `/api/paths/${id}`);
+      await visit('/team-planning');
+      await click('[aria-label="Select"]');
+      await drag([50, 50], [700, 400]);
+
+      await select('[aria-label="Color"]', 'text-primary-500');
+      await select('[aria-label="Size"]', '8');
+      await drag(path(0), [200, 100], [210, 120], [200, 100]);
+      assert.deepEqual(writes(), [
+        [`PATCH ${a}`, { strokeColor: 'text-primary-500' }],
+        [`PATCH ${a}`, { strokeWidth: 8 }],
+      ]);
+
+      await drag(path(0), [200, 100], [210, 120]);
+      assert.deepEqual(writes().slice(2), [
+        [`PATCH ${a}`, { d: 'M110 120L310 120' }],
+        [`PATCH ${b}`, { d: 'M110 320L310 320' }],
+      ]);
+
+      await triggerKeyEvent('[role="application"]', 'keydown', 'Delete');
+      assert.deepEqual(writes().slice(4), [[`DELETE ${a}`], [`DELETE ${b}`]]);
+      assert.strictEqual(stub().mostInFlight, 2, 'only the first reads were');
+    });
+
+    test('undo and redo are saved like any other edit', async function (assert) {
+      const [a, b] = STORED.map(({ id }) => `/api/paths/${id}`);
+      const first = present(STORED[0], 'the first path');
+      const second = present(STORED[1], 'the second path');
+      await visit('/team-planning');
+      await drag(...lShape());
+      const [, created] = present(writes()[0], 'the create') as [
+        string,
+        StoredPath,
+      ];
+
+      await click('[aria-label="Undo"]');
+      await click('[aria-label="Redo"]');
+      assert.deepEqual(writes().slice(1), [
+        [`DELETE /api/paths/${created.id}`],
+        ['POST /api/paths', created],
+      ]);
+
+      await click('[aria-label="Select"]');
+      await drag([50, 50], [700, 400]);
+      await triggerKeyEvent('[role="application"]', 'keydown', 'Delete');
+      await click('[aria-label="Undo"]');
+      assert.deepEqual(writes().slice(3), [
+        [`DELETE ${a}`],
+        [`DELETE ${b}`],
+        [`DELETE /api/paths/${created.id}`],
+        ['POST /api/paths', first],
+        ['POST /api/paths', second],
+        ['POST /api/paths', created],
+      ]);
+      assert.deepEqual(
+        paths().map((element) => element.dataset['id']),
+        [first.id, second.id, created.id],
+      );
+    });
+
+    test('a slow create blocks no drawing, and its edits wait for it', async function (assert) {
+      const slow = new Deferred<ApiAnswer>();
+      let held = true;
+      stub().respond((request) =>
+        request.call === 'POST /api/paths' && held
+          ? slow.promise
+          : answer(request),
+      );
+      await visit('/team-planning');
+
+      dragNow([500, 500], [600, 500]);
+      dragNow([500, 600], [600, 600]);
+      await aMoment();
+      assert.strictEqual(paths().length, 4);
+      find('[aria-label="Select"]')?.dispatchEvent(new Event('click'));
+      dragNow(path(2), [550, 500], [560, 520]);
+      const color = find('[aria-label="Color"]') as HTMLSelectElement;
+      color.value = 'text-danger-500';
+      color.dispatchEvent(new Event('change'));
+      find('[role="application"]')?.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Delete' }),
+      );
+      await aMoment();
+      assert.strictEqual(paths().length, 3);
+      assert.strictEqual(writes().length, 1, 'one in flight');
+
+      held = false;
+      slow.resolve({ status: 201, json: {} });
+      await settled();
+
+      const id = (writes()[0]?.[1] as StoredPath).id;
+      const sent = writes().map(([call]) => call);
+      assert.deepEqual(sent, [
+        'POST /api/paths',
+        'POST /api/paths',
+        `PATCH /api/paths/${id}`,
+        `PATCH /api/paths/${id}`,
+        `DELETE /api/paths/${id}`,
+      ]);
+      assert.deepEqual(Object.keys(writes()[2]?.[1] as object), ['d']);
+      assert.deepEqual(writes()[3]?.[1], { strokeColor: 'text-danger-500' });
+    });
+  });
+
+  module('failing', function () {
+    test('a change that cannot be sent says so, and keeps the drawing, until it can', async function (assert) {
+      stub().respond((request) =>
+        request.call.startsWith('POST') ? 'offline' : answer(request),
+      );
+      await visit('/team-planning');
+      await drag([500, 500], [600, 500]);
+      await drag([500, 600], [600, 600]);
+
+      assert
+        .dom('[role="status"]')
+        .hasText('Changes aren’t saved yet. Retrying…');
+      assert.strictEqual(paths().length, 4, 'editing continues');
+      assert.strictEqual(writes().length, 1);
+
+      stub().respond(answer);
+      window.dispatchEvent(new Event('online'));
+      await settled();
+
+      assert.dom('[role="status"]').hasText('');
+      assert.strictEqual(writes().length, 3);
+      assert.deepEqual(writes()[1], writes()[0], 'the same one again');
+      assert.strictEqual(paths().length, 4);
+      assert.strictEqual(stub().calls.filter((c) => c === LIST).length, 1);
+    });
+
+    test('a rejected change is dropped and said, and the paths are reloaded', async function (assert) {
+      const id = present(STORED[0], 'a path').id;
+      const reread = [{ ...STORED[1], d: 'M1 1L2 2' }];
+      let reads = 0;
+      stub().respond((request) => {
+        if (request.call === `PATCH /api/paths/${id}`) return NOT_FOUND;
+        if (request.call === LIST && reads++) {
+          return { status: 200, json: reread };
+        }
+        return answer(request);
+      });
+      await visit('/team-planning');
+      await click('[aria-label="Select"]');
+      await drag(path(0), [200, 100], [210, 110]);
+
+      assert
+        .dom('[role="status"]')
+        .includesText('Some changes couldn’t be saved');
+      assert.deepEqual(stub().calls, [
+        READ,
+        LIST,
+        `PATCH /api/paths/${id}`,
+        LIST,
+      ]);
+      assert.deepEqual(drawn(), ['M1 1L2 2']);
+      assert.dom('[data-selection]').doesNotExist();
+
+      await click('[role="status"] button');
+      assert.dom('[role="status"]').hasText('');
+    });
+
+    test('a rejection only drops its own path’s changes', async function (assert) {
+      const slow = new Deferred<ApiAnswer>();
+      stub().respond((request) =>
+        request.call === `PATCH /api/paths/${STORED[0]?.id}`
+          ? slow.promise
+          : answer(request),
+      );
+      await visit('/team-planning');
+      find('[aria-label="Select"]')?.dispatchEvent(new Event('click'));
+      dragNow(path(0), [200, 100], [210, 110]);
+      dragNow(path(0), [210, 110], [220, 110]);
+      dragNow(path(1), [200, 300], [210, 310]);
+      slow.resolve(REJECTED);
+      await settled();
+
+      assert.deepEqual(
+        writes().map(([call]) => call),
+        [
+          `PATCH /api/paths/${STORED[0]?.id}`,
+          `PATCH /api/paths/${STORED[1]?.id}`,
+        ],
+      );
+      assert.strictEqual(stub().calls.at(-1), LIST, 'then they are reloaded');
+    });
+
+    test('reloading waits for a drag to end, and for its edit to be saved', async function (assert) {
+      const slow = new Deferred<ApiAnswer>();
+      let creates = 0;
+      stub().respond((request) =>
+        request.call === 'POST /api/paths' && creates++ === 0
+          ? slow.promise
+          : answer(request),
+      );
+      await visit('/team-planning');
+      dragNow([500, 500], [600, 500]);
+      const canvas = present(find('svg[data-drawing]'), 'the drawing');
+      const event = {
+        bubbles: true,
+        pointerId: 1,
+        clientX: 100,
+        clientY: 100,
+      };
+      canvas.dispatchEvent(new PointerEvent('pointerdown', event));
+      slow.resolve(REJECTED);
+      await settled();
+      assert.strictEqual(stub().calls.filter((c) => c === LIST).length, 1);
+      assert.strictEqual(paths().length, 4, 'nothing is redrawn mid-drag');
+
+      canvas.dispatchEvent(new PointerEvent('pointerup', event));
+      await settled();
+      assert.deepEqual(stub().calls.slice(-2), ['POST /api/paths', LIST]);
+      assert.strictEqual(paths().length, 2, 'as the API has them');
+    });
+
+    test('paths read while something was edited are read again', async function (assert) {
+      const slow = new Deferred<ApiAnswer>();
+      let reads = 0;
+      let creates = 0;
+      stub().respond((request) => {
+        if (request.call === LIST && reads++ === 1) return slow.promise;
+        if (request.call === 'POST /api/paths' && creates++ === 0) {
+          return REJECTED;
+        }
+        return answer(request);
+      });
+      await visit('/team-planning');
+      dragNow([500, 500], [600, 500]);
+      await waitUntil(() => reads === 2);
+
+      // Saved before the read returns, which may not have it.
+      dragNow([500, 600], [600, 600]);
+      await waitUntil(() => creates === 2);
+      await aMoment();
+      slow.resolve({ status: 200, json: [] });
+      await settled();
+
+      assert.strictEqual(reads, 3);
+      assert.strictEqual(paths().length, 2, 'the last read is what shows');
+    });
+
+    test('a whiteboard deleted elsewhere shows the not-found page', async function (assert) {
+      let gone = false;
+      stub().respond((request) => (gone ? NOT_FOUND : answer(request)));
+      await visit('/team-planning');
+      gone = true;
+      await drag([500, 500], [600, 500]);
+
+      assert.dom('h1').hasText('This whiteboard doesn’t exist');
+      assert.dom('[aria-label="Drawing canvas"]').doesNotExist();
+    });
+
+    test('a failed reload can be tried again', async function (assert) {
+      let reads = 0;
+      stub().respond((request) => {
+        if (request.call === 'POST /api/paths') return REJECTED;
+        if (request.call === LIST && reads++ === 1) return { status: 503 };
+        return answer(request);
+      });
+      await visit('/team-planning');
+      await drag([500, 500], [600, 500]);
+
+      assert
+        .dom('[role="status"]')
+        .includesText('The whiteboard couldn’t be reloaded.');
+      assert.strictEqual(reads, 2, 'it is not retried');
+      assert.strictEqual(paths().length, 3);
+
+      await click('[role="status"] p:last-child button');
+      assert.strictEqual(reads, 3);
+      assert.strictEqual(paths().length, 2);
+      assert
+        .dom('[role="status"]')
+        .doesNotIncludeText('The whiteboard couldn’t be reloaded.');
+    });
+
+    test('leaving a whiteboard loses no edits, and coming back shows them', async function (assert) {
+      const router = this.owner.lookup('service:router');
+      const queue = this.owner.lookup('service:path-queue') as PathQueueService;
+      const slow = new Deferred<ApiAnswer>();
+      let stored = STORED;
+      stub().respond(async (request) => {
+        if (request.call === 'POST /api/paths') {
+          await slow.promise;
+          stored = [...STORED, request.body as StoredPath];
+          return { status: 201, json: {} };
+        }
+        if (request.call === LIST) return { status: 200, json: stored };
+        return answer(request);
+      });
+      await visit('/team-planning');
+      dragNow([500, 500], [600, 500]);
+
+      router.transitionTo('whiteboard', 'unknown');
+      await waitFor('h1');
+      assert.false(queue.isEmpty);
+
+      router.transitionTo('whiteboard', 'team-planning');
+      await waitFor('svg[data-drawing]');
+      slow.resolve({ status: 201, json: {} });
+      await settled();
+
+      assert.true(queue.isEmpty);
+      assert.deepEqual(
+        drawn(),
+        stored.map(({ d }) => d),
+      );
+      assert.strictEqual(paths().length, 3);
+    });
+  });
+});
