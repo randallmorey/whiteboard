@@ -6,7 +6,7 @@ This is the contract between `backend/` and `frontend/`. Where code and this doc
 
 | Topic | Decision |
 | --- | --- |
-| Prefix | Every endpoint is under `/api`. `GET /health` stays as it is, unprefixed. |
+| Prefix | Every endpoint is under `/api`, including `GET /api/health`. |
 | Format | Plain JSON, camelCase, UTF-8. A single resource is a bare object and a list is a bare array. No envelope. |
 | Requests with a body | `POST` and `PATCH` must send `Content-Type: application/json` and a JSON **object** (at least `{}`). Otherwise `400 bad_request`. |
 | Unknown or immutable body fields | Rejected with `422 validation_failed`. |

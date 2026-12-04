@@ -30,14 +30,13 @@ export function createApp({ pool }: AppDependencies): Express {
   // contract.
   app.disable('etag');
 
-  app.get('/health', (_req, res) => {
-    res.json({ status: 'ok' });
-  });
-
-  // All API routes are in one router, so that the last handler also catches
-  // `OPTIONS` requests, which Express would otherwise answer.
+  // All routes are in one router under `/api`, so that the last handler also
+  // catches `OPTIONS` requests, which Express would otherwise answer.
   const api = express.Router();
 
+  api.get('/health', (_req, res) => {
+    res.json({ status: 'ok' });
+  });
   addWhiteboardRoutes(api, pool);
   addPathRoutes(api, pool);
   api.use(() => {

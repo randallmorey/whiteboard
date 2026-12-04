@@ -21,20 +21,24 @@ const BAD_REQUEST = {
   },
 };
 
-test('GET /health returns an ok status', async () => {
-  assert.deepEqual(await api.request('GET', '/health'), {
+test('GET /api/health returns an ok status', async () => {
+  assert.deepEqual(await api.request('GET', '/api/health'), {
     status: 200,
     body: { status: 'ok' },
   });
 });
 
-test('without a database, /health works and the API returns a 500', async (t) => {
+test('nothing is served outside /api', async () => {
+  assert.equal((await fetch(`${api.origin}/health`)).status, 404);
+});
+
+test('without a database, /api/health works and the API returns a 500', async (t) => {
   // Nothing listens on port 1.
   const offline = await serve(createPool('postgres://u:p@127.0.0.1:1/none'));
   const log = t.mock.method(console, 'error', () => undefined);
 
   try {
-    assert.equal((await offline.request('GET', '/health')).status, 200);
+    assert.equal((await offline.request('GET', '/api/health')).status, 200);
     assert.deepEqual(await offline.request('GET', '/api/whiteboards/a'), {
       status: 500,
       body: {

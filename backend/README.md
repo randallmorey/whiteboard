@@ -24,7 +24,7 @@ The server applies any pending [migrations](#migrations), then listens on
 `PORT`, or 3000 if it's unset. If it can't reach the database, it prints why and
 exits.
 
-`GET /health` returns `{"status":"ok"}`. It doesn't use the database, so it
+`GET /api/health` returns `{"status":"ok"}`. It doesn't use the database, so it
 keeps working if the database goes down later.
 
 ## Database
