@@ -3,6 +3,7 @@ import { randomInt } from 'node:crypto';
 import type { IRouter } from 'express';
 import type { Pool } from 'pg';
 
+import type { ChangeHub } from './changes.js';
 import { isPgError, PG_ERROR } from './db.js';
 import { notFound, slugTaken } from './errors.js';
 import {
@@ -91,8 +92,13 @@ async function insertWithGeneratedSlug(pool: Pool): Promise<Whiteboard> {
  *
  * @param router the router
  * @param pool the database
+ * @param hub closes the sockets of deleted whiteboards
  */
-export function addWhiteboardRoutes(router: IRouter, pool: Pool): void {
+export function addWhiteboardRoutes(
+  router: IRouter,
+  pool: Pool,
+  hub: ChangeHub,
+): void {
   router.post('/whiteboards', parseBody, async (req, res) => {
     const { slug } = validateNewWhiteboard(getBody(req));
     const whiteboard =
@@ -158,7 +164,14 @@ export function addWhiteboardRoutes(router: IRouter, pool: Pool): void {
     const { slug } = req.params;
 
     if (isSlug(slug)) {
-      await pool.query('DELETE FROM whiteboards WHERE slug = $1', [slug]);
+      const { rows } = await pool.query<{ id: string }>(
+        'DELETE FROM whiteboards WHERE slug = $1 RETURNING id',
+        [slug],
+      );
+
+      if (rows[0]) {
+        hub.closeRoom(rows[0].id);
+      }
     }
 
     res.status(204).end();

@@ -36,6 +36,7 @@ import WhiteboardEditor, {
   DRAG_THRESHOLD_PX,
   HISTORY_DEPTH,
   IS_APPLE,
+  type RemotePaths,
 } from 'whiteboard-frontend/components/whiteboard-editor';
 import {
   COLORS,
@@ -2608,6 +2609,231 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
         assert.strictEqual(outlined().length, 1);
         assert.strictEqual(boxDirection(), 0, 'a marquee');
       });
+    });
+  });
+
+  module('changes made elsewhere', function () {
+    /**
+     * How often the editor handed over its handle.
+     */
+    let readies: number;
+
+    /**
+     * Renders the editor as `setup` does, with `@onReady`.
+     *
+     * @param given - the paths
+     * @param tool - the tool's label
+     * @returns the handle it hands over
+     */
+    async function setupRemote(
+      given: readonly Path[],
+      tool?: 'Select' | 'Marker',
+    ): Promise<RemotePaths> {
+      readies = 0;
+      let remote: RemotePaths | undefined;
+      /**
+       * @param handle - draws changes made elsewhere
+       */
+      const onReady = (handle: RemotePaths): void => {
+        readies++;
+        remote = handle;
+      };
+      await render(
+        <template>
+          <WhiteboardEditor
+            class="h-240 w-400"
+            @paths={{given}}
+            @onCreate={{onCreate}}
+            @onUpdate={{onUpdate}}
+            @onDelete={{onDelete}}
+            @onDragChange={{onDragChange}}
+            @onReady={{onReady}}
+          />
+        </template>,
+      );
+      if (tool) await click(`[aria-label="${tool}"]`);
+      return present(remote, 'the handle');
+    }
+
+    /**
+     * @returns the drawn paths' IDs, bottom to top
+     */
+    function ids(): (string | undefined)[] {
+      return paths().map((element) => element.dataset['id']);
+    }
+
+    test('put draws a changed path in place, reporting nothing', async function (assert) {
+      const remote = await setupRemote(TWO_PATHS);
+      const drawn = paths();
+
+      remote.put({
+        id: 'p0',
+        strokeColor: 'text-danger-500',
+        strokeWidth: 16,
+        d: 'M1 1L2 2',
+      });
+      await settled();
+
+      assert.strictEqual(readies, 1);
+      assert.deepEqual(paths(), drawn, 'the same elements, in order');
+      assert.dom(path(0)).hasAttribute('d', 'M1 1L2 2');
+      assert.dom(path(0)).hasAttribute('class', 'text-danger-500');
+      assert.dom(path(0)).hasAttribute('stroke-width', '16');
+      assert.deepEqual(edits, []);
+    });
+
+    test('put draws a path not drawn yet on top', async function (assert) {
+      const remote = await setupRemote(TWO_PATHS);
+      const added: Path = {
+        id: 'new',
+        strokeColor: 'text-primary-500',
+        strokeWidth: 2,
+        d: 'M5 5L6 6',
+      };
+
+      remote.put(added);
+      await settled();
+
+      assert.deepEqual(ids(), ['p0', 'p1', 'new']);
+      assert.deepEqual(
+        Object.fromEntries(
+          [...path(2).attributes].map(({ name, value }) => [name, value]),
+        ),
+        {
+          'data-id': 'new',
+          d: 'M5 5L6 6',
+          class: 'text-primary-500',
+          stroke: 'currentColor',
+          'stroke-width': '2',
+          fill: 'none',
+          'stroke-linecap': 'round',
+          'stroke-linejoin': 'round',
+        },
+      );
+      assert.deepEqual(edits, []);
+    });
+
+    test('put outlines a selected path as it is now, and shows its style', async function (assert) {
+      const remote = await setupRemote(TWO_PATHS, 'Select');
+      await drag(path(1), [150, 300]);
+
+      remote.put({
+        ...present(TWO_PATHS[1], 'a path'),
+        strokeColor: 'text-danger-500',
+        d: 'M100 350L200 350',
+      });
+      await settled();
+
+      assert.deepEqual(outlined(), ['M100 350L200 350']);
+      assert
+        .dom('[aria-label="Color"] selectedcontent .bg-danger-500')
+        .exists();
+      assert.deepEqual(edits, []);
+    });
+
+    test('remove takes a path off the drawing and the selection', async function (assert) {
+      const remote = await setupRemote(THREE_PATHS, 'Select');
+      await drag([50, 50], [250, 250]);
+      assert.strictEqual(outlined().length, 2);
+
+      remote.remove('p0');
+      remote.remove('unknown');
+      await settled();
+
+      assert.deepEqual(ids(), ['p1', 'p2']);
+      assert.deepEqual(outlined(), ['M100 200L200 200']);
+      assert.deepEqual(edits, []);
+    });
+
+    test('remove keeps the history', async function (assert) {
+      const remote = await setupRemote(TWO_PATHS);
+      await drag(...lShape());
+      const [, created] = present(edits[0], 'the create') as ['create', Path];
+      edits = [];
+
+      remote.remove('p0');
+      await settled();
+      assert.dom('[aria-label="Undo"]').isEnabled();
+
+      await click('[aria-label="Undo"]');
+      assert.deepEqual(ids(), ['p1']);
+      assert.deepEqual(edits, [['delete', created.id]]);
+    });
+
+    test('sync draws the list in place, reordering, adding and removing, keeping the selection', async function (assert) {
+      const remote = await setupRemote(THREE_PATHS, 'Select');
+      await drag(path(0), [150, 100]);
+      const [p0, , p2] = paths();
+
+      remote.sync([
+        present(THREE_PATHS[2], 'a path'),
+        { ...present(THREE_PATHS[0], 'a path'), d: 'M100 120L200 120' },
+        {
+          id: 'p3',
+          strokeColor: 'text-primary-500',
+          strokeWidth: 2,
+          d: 'M0 0L9 9',
+        },
+      ]);
+      await settled();
+
+      assert.deepEqual(ids(), ['p2', 'p0', 'p3']);
+      assert.strictEqual(path(0), p2, 'the same elements');
+      assert.strictEqual(path(1), p0);
+      assert.dom(path(1)).hasAttribute('d', 'M100 120L200 120');
+      assert.dom(path(2)).hasAttribute('stroke-width', '2');
+      assert.deepEqual(outlined(), ['M100 120L200 120']);
+      assert.deepEqual(edits, []);
+    });
+
+    test('sync drops a selected path it removes', async function (assert) {
+      const remote = await setupRemote(TWO_PATHS, 'Select');
+      await drag(path(0), [150, 100]);
+
+      remote.sync([present(TWO_PATHS[1], 'a path')]);
+      await settled();
+
+      assert.deepEqual(ids(), ['p1']);
+      assert.dom(OUTLINE).doesNotExist();
+      assert.dom('[aria-label="Delete selected paths"]').isDisabled();
+    });
+
+    test('sync keeps the history, and undo writes the earlier values back', async function (assert) {
+      const remote = await setupRemote(THREE_PATHS, 'Select');
+      await drag(path(0), [150, 100]);
+      await select('[aria-label="Size"]', '16');
+      edits = [];
+
+      // As stored, with the edit made here and one made elsewhere.
+      remote.sync(
+        THREE_PATHS.map((given) =>
+          given.id === 'p0'
+            ? { ...given, strokeWidth: 16, strokeColor: 'text-primary-500' }
+            : given,
+        ),
+      );
+      await settled();
+      assert.dom('[aria-label="Undo"]').isEnabled();
+
+      await click('[aria-label="Undo"]');
+      assert.deepEqual(edits, [
+        ['update', 'p0', { strokeColor: 'text-danger-500', strokeWidth: 8 }],
+      ]);
+      assert.dom(path(0)).hasAttribute('stroke-width', '8');
+
+      edits = [];
+      await click('[aria-label="Redo"]');
+      assert.deepEqual(edits, [['update', 'p0', { strokeWidth: 16 }]]);
+    });
+
+    test('other paths passed still draw afresh, clearing the history', async function (assert) {
+      const state = await setupState(TWO_PATHS);
+      await drag(...lShape());
+
+      state.paths = drawingOf('M0 0L5 5');
+      await settled();
+
+      assert.dom('[aria-label="Undo"]').isDisabled();
     });
   });
 });

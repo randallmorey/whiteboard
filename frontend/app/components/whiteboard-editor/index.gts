@@ -59,6 +59,7 @@ import {
   type TransformKind,
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/cursors';
 import { samePaths } from 'whiteboard-frontend/components/whiteboard-editor/utils/selection';
+import { randomUuid } from 'whiteboard-frontend/utils/uuid';
 
 /**
  * What dragging on the canvas does.
@@ -579,6 +580,28 @@ function corners(rect: Rect): string[] {
 }
 
 /**
+ * Draws changes made elsewhere into the live drawing, in place,
+ * keeping the undo history and as much of the selection as is still drawn.
+ * Not for mid-drag, which they'd disrupt:  hold them until `@onDragChange`
+ * says it's over.
+ */
+export interface RemotePaths {
+  /**
+   * Draws a path as given:  in place if it's drawn, else on top.
+   */
+  put(path: Path): void;
+  /**
+   * Takes a path off the drawing, and the selection, if it's there.
+   */
+  remove(id: string): void;
+  /**
+   * Draws the paths as given, bottom to top, reordering those already drawn,
+   * and takes any others off.
+   */
+  sync(paths: readonly Path[]): void;
+}
+
+/**
  * The component's types.
  */
 interface Signature {
@@ -605,6 +628,11 @@ interface Signature {
      * reported:  passing other `@paths` during one would drop it.
      */
     onDragChange?: (isDragging: boolean) => void;
+    /**
+     * Called once, as the drawing mounts, with a handle for drawing changes
+     * made elsewhere without clearing the history (see `RemotePaths`).
+     */
+    onReady?: (remote: RemotePaths) => void;
   };
   Element: HTMLDivElement;
 }
@@ -628,7 +656,10 @@ interface Signature {
  * as the API stores a re-created path.  The selection survives undo and redo,
  * keeping the paths still drawn, and the box turns back and forth with
  * a rotate.  Mid-drag, both are ignored.  Other `@paths` clear the history,
- * as the paths it changed may be gone.
+ * as the paths it changed may be gone.  Changes made elsewhere don't:
+ * they're drawn in place through `@onReady`'s handle (see `RemotePaths`),
+ * and undo over one writes the earlier values back, as the API
+ * is last-write-wins.
  *
  * The bounding box (see `box`) scales from the opposite corner by its handles,
  * freely with Shift, mirroring past it, and rotates from just outside
@@ -768,6 +799,54 @@ export default class WhiteboardEditor extends Component<Signature> {
     this.undone = [];
     svg.replaceChildren(...paths.map(createPath));
   });
+
+  /**
+   * Hands the parent `remotePaths` once the drawing is there.
+   */
+  ready = modifier(
+    (_svg: SVGSVGElement, [onReady]: [Signature['Args']['onReady']]) => {
+      onReady?.(this.remotePaths);
+    },
+  );
+
+  /**
+   * See `RemotePaths`.  The parent may call these as the drawing mounts,
+   * so they read the selection's untracked copy (see `previous`).
+   */
+  readonly remotePaths: RemotePaths = {
+    /**
+     * @param path - what to draw
+     */
+    put: (path) => {
+      this.draw(path, this.drawnPaths());
+      this.refreshSelection();
+    },
+    /**
+     * @param id - the path's
+     */
+    remove: (id) => {
+      this.drawnPaths().get(id)?.remove();
+      this.refreshSelection();
+    },
+    /**
+     * @param paths - what to draw, bottom to top
+     */
+    sync: (paths) => {
+      const drawing = this.drawing;
+      const drawn = this.drawnPaths();
+      const kept = new Set<SVGPathElement>();
+      for (const path of paths) {
+        const element = this.draw(path, drawn);
+        // Moves it to the top, so they end up in the given order.
+        drawing.appendChild(element);
+        kept.add(element);
+      }
+      for (const element of drawn.values()) {
+        if (!kept.has(element)) element.remove();
+      }
+      this.refreshSelection();
+    },
+  };
 
   /**
    * Asserts it's mounted.
@@ -1006,6 +1085,55 @@ export default class WhiteboardEditor extends Component<Signature> {
       selections.every(({ path }) => ids.has(idOf(path)));
     if (step.angles && sameItems) this.boxAngle = step.angles[side];
     this.showStyleOf(selections);
+  }
+
+  /**
+   * @returns every drawn path, by ID
+   */
+  private drawnPaths(): Map<string, SVGPathElement> {
+    return new Map(
+      [...this.drawing.querySelectorAll('path')].map((path) => [
+        idOf(path),
+        path,
+      ]),
+    );
+  }
+
+  /**
+   * Reports nothing, as it isn't an edit made here.
+   *
+   * @param path - what to draw
+   * @param drawn - every drawn path, by ID (see `drawnPaths`)
+   * @returns its element:  the one drawn, updated, or a new one on top
+   */
+  private draw(path: Path, drawn: Map<string, SVGPathElement>): SVGPathElement {
+    const element = drawn.get(path.id);
+    if (!element) {
+      const created = createPath(path);
+      this.drawing.append(created);
+      return created;
+    }
+    element.setAttribute('d', path.d);
+    element.setAttribute('class', path.strokeColor);
+    element.setAttribute('stroke-width', String(path.strokeWidth));
+    return element;
+  }
+
+  /**
+   * After a change made elsewhere:  drops selected paths no longer drawn,
+   * redraws the overlay for those whose data changed, and shows their style
+   * in the selects.  Reads `previous`, not the tracked selection (see there).
+   */
+  private refreshSelection(): void {
+    const before = this.previous;
+    const after = before
+      .filter(({ path }) => path.isConnected)
+      .map(({ path }) => selectPath(path));
+    const same =
+      after.length === before.length &&
+      after.every(({ d }, index) => d === before[index]?.d);
+    if (!same) this.selections = after;
+    this.showStyleOf(after);
   }
 
   /**
@@ -1338,7 +1466,7 @@ export default class WhiteboardEditor extends Component<Signature> {
     if (this.tool === 'marker') {
       const point = toDrawing(event, screenMatrix(svg).inverse());
       const drawn: Path = {
-        id: crypto.randomUUID(),
+        id: randomUuid(),
         strokeColor: this.color,
         strokeWidth: this.size,
         d: formatPath([
@@ -1670,6 +1798,7 @@ export default class WhiteboardEditor extends Component<Signature> {
           class="absolute inset-0 size-full text-foreground"
           viewBox={{VIEW_BOX}}
           {{this.mount @paths}}
+          {{this.ready @onReady}}
         ></svg>
         {{! Shares the drawing's box, viewBox and aspect handling, so it
             lines up. }}

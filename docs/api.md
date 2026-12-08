@@ -11,7 +11,8 @@ This is the contract between `backend/` and `frontend/`. Where code and this doc
 | Requests with a body | `POST` and `PATCH` must send `Content-Type: application/json` and a JSON **object** (at least `{}`). Otherwise `400 bad_request`. |
 | Unknown or immutable body fields | Rejected with `422 validation_failed`. |
 | Body limit | 256 KiB (`express.json({ limit: '256kb' })`). Over it: `413 payload_too_large`. |
-| Authentication, pagination, versioning, realtime | None. Concurrent editors are last-write-wins per field. |
+| Authentication, pagination, versioning | None. Concurrent editors are last-write-wins per field. |
+| Realtime | One WebSocket per open board streams the IDs of changed paths; clients re-read each with `GET /api/paths/:id` (see §6). |
 | Ports (dev) | Backend 3000 (`PORT`), frontend 4200. |
 | Cross-origin | No CORS. The browser always calls same-origin `/api/...`. Vite proxies it in dev, and production is expected to serve both from one origin. |
 
@@ -90,6 +91,7 @@ Valid: `M10 20L10 20` (a dot), `M-5 -3L4.25 8`, `M0 0L9 0L9 9Z`, `M0 0L1 1M5 5L6
 | `GET /api/paths/:id` | Read | 200 Path | 404 |
 | `PATCH /api/paths/:id` | Change color, width and/or `d` | 200 Path | 400, 404, 413, 422 |
 | `DELETE /api/paths/:id` | Delete | 204 | none |
+| `GET /api/whiteboards/:slug/changes` | WebSocket: the board's path changes (§6) | 101 | refused before the upgrade |
 
 There is no endpoint listing all whiteboards and no bulk endpoint.
 
@@ -307,12 +309,68 @@ An immutable field, `{ "whiteboardId": "…" }`:
 { "error": { "code": "bad_request", "message": "The request body must be a JSON object." } }
 ```
 
-## 6. How the editor uses the API
+## 6. Live changes
+
+Several people may edit one board at once. Each open board holds a WebSocket that streams **the IDs of changed paths**, never their data. A client re-reads each changed path with the ordinary `GET /api/paths/:id` and patches it into its drawing. The server never sends a client its own changes, so a client never re-reads what it wrote.
+
+**Client ID.** Each browser tab makes up one lowercase UUID when the app boots (from `Math.random`, as it needn't be unguessable) and keeps it until the tab closes. It goes:
+
+- on the socket URL, as `?clientId=`, and
+- on every path write (`POST /api/paths`, `PATCH /api/paths/:id`, `DELETE /api/paths/:id`), as the header `X-Client-Id`.
+
+Because the client makes it up, a write sent while the socket is down or reconnecting still carries it. The header is optional: a write without it, or with a value that isn't a lowercase UUID, is accepted as usual, and every socket on the board is told about it. The client ID only decides who isn't told; it grants nothing.
+
+**Connecting.** `GET /api/whiteboards/:slug/changes?clientId=<uuid>` with a WebSocket upgrade. The server resolves the slug to the board once, at the upgrade, so a later rename doesn't affect an open socket. These are refused with an HTTP error before the upgrade, which a browser sees only as a failed connection:
+
+| Status | When |
+| --- | --- |
+| 400 | `clientId` missing or not a lowercase UUID |
+| 404 | Unknown whiteboard, malformed slug, or any other path |
+
+The server adds the socket to the board **before** the client sees it open. So a path list requested after `open` includes every change the socket won't report.
+
+**Messages** go only from the server to the client, as JSON text frames:
+
+| Message | Meaning | Client does |
+| --- | --- | --- |
+| `{"id":"<pathId>"}` | The path was created or edited | `GET /api/paths/:id`, then draws it: in place if it's already drawn, else on top. A 404 means it was deleted since. |
+| `{"id":"<pathId>","deleted":true}` | The path was deleted | Removes it, with no request |
+
+| Request | Tells the board's other sockets |
+| --- | --- |
+| `POST /api/paths` | `{id}` on 201 only. The idempotent 200 changed nothing, so it sends nothing. |
+| `PATCH /api/paths/:id` | `{id}` on 200, including `{}` |
+| `DELETE /api/paths/:id` | `{id, deleted: true}` only if a path was deleted |
+| `DELETE /api/whiteboards/:slug` | Closes every socket on the board with code `4404` |
+
+A message is sent only after its write is stored, so the GET always sees it. Messages arrive in the order the server stored the writes, which is also the order new paths stack in.
+
+**Close codes**
+
+| Code | Meaning | Client does |
+| --- | --- | --- |
+| `4404` | The whiteboard was deleted | Shows the not-found page and doesn't reconnect |
+| `1003` | The client sent a message (clients send none) | It's a bug; reconnects as for any other close |
+| Any other, or a failed connection | The connection was lost or dropped. The server also drops a socket that doesn't answer pings within about 30 s, or that falls more than 256 KiB behind. | Reconnects after 1, 2, 4, 8, then 10 s each time, and at once on the window's `online` event |
+
+**Nothing is replayed.** Changes made while a socket is closed are lost to it. After every reconnect the client re-reads the whole board with `GET /api/whiteboards/:slug/paths` and updates its drawing in place, keeping the selection and undo history.
+
+**Client rules**
+
+- **Opening a board** connects first and lists the paths once the socket is open, so nothing falls between the list and the stream (see §7). If the socket isn't open within 2 s, the list goes ahead anyway; the board still works, and the client lists again once the socket does open.
+- **Coalescing.** Changes to a path not yet re-read are merged into one re-read. Changes are applied in the order they arrived, at most 4 reads at a time.
+- **Own edits win until they're saved.** A remote change to a path is held while that path is being dragged or has writes waiting in the queue. It's re-read once both are done, so the read returns both sides' edits merged per field. A read that was in flight when the path was edited locally is discarded and done again. All remote changes are also held while the whole board is being re-read, then re-read after it, so an older list can't overwrite a newer path.
+- **Conflicts** stay last-write-wins per field. Undoing over someone else's edit writes the earlier values back.
+- **A failed re-read** (other than 404) re-reads the whole board, with the usual failure rules (§7, rule 4).
+
+## 7. How the editor uses the API
 
 | Editor action | Requests |
 | --- | --- |
 | Open `/` | `POST /api/whiteboards` `{}`, then replace the URL with `/{slug}` |
-| Open `/{slug}` | `GET /api/whiteboards/{slug}` and `GET /api/whiteboards/{slug}/paths`, in parallel |
+| Open `/{slug}` | `GET /api/whiteboards/{slug}` in parallel with opening `/api/whiteboards/{slug}/changes`; `GET /api/whiteboards/{slug}/paths` once the socket is open, or after 2 s |
+| Another client changes a path | `GET /api/paths/{id}` per `{id}` message; none for `{id, deleted}` (§6) |
+| The changes socket reconnects | `GET /api/whiteboards/{slug}/paths`, applied in place |
 | Finish a marker stroke (a dot too) | One `POST /api/paths` with a new `id` and the **smoothed** `d`. Nothing is sent while drawing. |
 | Change color / width with a selection | One `PATCH` per selected path whose value differs: `{strokeColor}` / `{strokeWidth}` |
 | Change color / width with no selection | None; it sets the next stroke's style |
@@ -333,7 +391,7 @@ An immutable field, `{ "whiteboardId": "…" }`:
 
 Success bodies of writes are ignored; the editor's own state is already right.
 
-## 7. Database
+## 8. Database
 
 ```sql
 CREATE TABLE whiteboards (

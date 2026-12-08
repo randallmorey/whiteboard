@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type { IRouter } from 'express';
 import type { Pool } from 'pg';
 
+import { type ChangeHub, originOf } from './changes.js';
 import { isPgError, PG_ERROR } from './db.js';
 import { idTaken, notFound } from './errors.js';
 import {
@@ -94,8 +95,13 @@ async function insert(
  *
  * @param router the router
  * @param pool the database
+ * @param hub tells open whiteboards about path changes
  */
-export function addPathRoutes(router: IRouter, pool: Pool): void {
+export function addPathRoutes(
+  router: IRouter,
+  pool: Pool,
+  hub: ChangeHub,
+): void {
   router.get('/whiteboards/:slug/paths', async (req, res) => {
     const { slug } = req.params;
 
@@ -129,6 +135,7 @@ export function addPathRoutes(router: IRouter, pool: Pool): void {
       const created = await insert(pool, id, input);
 
       if (created) {
+        hub.publish(created.whiteboardId, { id: created.id }, originOf(req));
         res.status(201).json(created);
         return;
       }
@@ -182,6 +189,7 @@ export function addPathRoutes(router: IRouter, pool: Pool): void {
       throw notFound('path');
     }
 
+    hub.publish(rows[0].whiteboardId, { id }, originOf(req));
     res.json(rows[0]);
   });
 
@@ -189,7 +197,15 @@ export function addPathRoutes(router: IRouter, pool: Pool): void {
     const { id } = req.params;
 
     if (isUuid(id)) {
-      await pool.query('DELETE FROM paths WHERE id = $1', [id]);
+      const { rows } = await pool.query<{ whiteboardId: string }>(
+        'DELETE FROM paths WHERE id = $1 RETURNING whiteboard_id AS "whiteboardId"',
+        [id],
+      );
+
+      // Nothing changed if there was no such path.
+      if (rows[0]) {
+        hub.publish(rows[0].whiteboardId, { id, deleted: true }, originOf(req));
+      }
     }
 
     res.status(204).end();

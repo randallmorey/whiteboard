@@ -6,7 +6,8 @@ import tailwindcss from '@tailwindcss/vite';
 export default defineConfig({
   server: {
     // A pattern, as plain `/api` would also take a board called `api-ideas`.
-    proxy: { '^/api/': 'http://localhost:3000' },
+    // `ws`, for each board's live changes (see `services/changes`).
+    proxy: { '^/api/': { target: 'http://localhost:3000', ws: true } },
   },
   plugins: [
     tailwindcss(),

@@ -9,6 +9,7 @@ import {
 import PathQueueService, {
   RETRY_DELAYS,
 } from 'whiteboard-frontend/services/path-queue';
+import { CLIENT_ID } from 'whiteboard-frontend/utils/client-id';
 import type { StoredPath } from 'whiteboard-frontend/services/api';
 
 /**
@@ -88,18 +89,21 @@ module('Unit | Service | path-queue', function (hooks) {
         call: 'POST /api/paths',
         body: pathOf('a'),
         contentType: 'application/json',
+        clientId: CLIENT_ID,
       },
       {
         call: 'PATCH /api/paths/a',
         body: { strokeColor: 'text-danger-500' },
         contentType: 'application/json',
+        clientId: CLIENT_ID,
       },
       {
         call: 'POST /api/paths',
         body: pathOf('b'),
         contentType: 'application/json',
+        clientId: CLIENT_ID,
       },
-      { call: 'DELETE /api/paths/a', contentType: null },
+      { call: 'DELETE /api/paths/a', contentType: null, clientId: CLIENT_ID },
     ]);
     assert.strictEqual(stub().mostInFlight, 1);
     assert.true(queue.isEmpty);
@@ -282,6 +286,22 @@ module('Unit | Service | path-queue', function (hooks) {
     queue.delete('a');
     await settled();
     assert.false(asksToLeave(), 'rejected');
+  });
+
+  test('it says which paths have changes waiting, until they are saved', async function (assert) {
+    const slow = new Deferred<ApiAnswer>();
+    stub().respond(() => slow.promise);
+    queue.create(pathOf('a'));
+    queue.update('b', {});
+
+    assert.true(queue.hasWrites('a'), 'being sent');
+    assert.true(queue.hasWrites('b'), 'waiting');
+    assert.false(queue.hasWrites('c'));
+
+    slow.resolve(OK);
+    await settled();
+    assert.false(queue.hasWrites('a'));
+    assert.false(queue.hasWrites('b'));
   });
 
   test('its revision counts every change', async function (assert) {

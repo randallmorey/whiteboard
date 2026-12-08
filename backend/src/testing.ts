@@ -1,12 +1,15 @@
 // Helpers for tests.  The build leaves this file out.
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { request as httpRequest, type IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 import type { Pool } from 'pg';
 
 import { createApp } from './app.js';
+import { ChangeHub } from './changes.js';
 import { createPool } from './db.js';
 import { migrate } from './migrate.js';
 import type { Path } from './paths.js';
@@ -51,6 +54,133 @@ export interface RawRequest {
 }
 
 /**
+ * Reads a response's body as JSON.
+ *
+ * @param res the response
+ * @returns the parsed body, or `undefined` if the body is empty
+ */
+async function readBody(res: IncomingMessage): Promise<unknown> {
+  let text = '';
+
+  for await (const chunk of res) {
+    text += String(chunk);
+  }
+
+  return text === '' ? undefined : (JSON.parse(text) as unknown);
+}
+
+/**
+ * Waits until a condition holds.
+ *
+ * @param condition checks the condition
+ * @param timeout how long to wait, in milliseconds, before failing
+ */
+export async function waitFor(
+  condition: () => boolean,
+  timeout = 2000,
+): Promise<void> {
+  const deadline = Date.now() + timeout;
+
+  while (!condition()) {
+    assert.ok(Date.now() < deadline, 'The condition never held.');
+    await sleep(10);
+  }
+}
+
+/**
+ * A client's socket on a whiteboard's changes.  It keeps the messages that it
+ * receives until they're read.
+ */
+export class TestSocket {
+  /**
+   * The socket.
+   */
+  readonly socket: WebSocket;
+
+  /**
+   * Resolves with the close code when the socket closes.
+   */
+  readonly closed: Promise<number>;
+
+  /**
+   * The parsed messages that haven't been read yet.
+   */
+  readonly #messages: unknown[] = [];
+
+  /**
+   * Starts collecting a socket's messages.
+   *
+   * @param socket the socket, which may still be connecting
+   */
+  constructor(socket: WebSocket) {
+    this.socket = socket;
+    socket.addEventListener('message', ({ data }) => {
+      this.#messages.push(JSON.parse(String(data)));
+    });
+    this.closed = new Promise((resolve) => {
+      socket.addEventListener('close', ({ code }) => resolve(code));
+    });
+  }
+
+  /**
+   * Opens a socket.
+   *
+   * @param url the URL
+   * @returns the open socket
+   * @throws {Error} if the connection fails
+   */
+  static async open(url: string): Promise<TestSocket> {
+    const testSocket = new TestSocket(new WebSocket(url));
+
+    await new Promise((resolve, reject) => {
+      testSocket.socket.addEventListener('open', resolve);
+      testSocket.socket.addEventListener('error', () =>
+        reject(new Error(`Couldn't connect to ${url}.`)),
+      );
+    });
+
+    return testSocket;
+  }
+
+  /**
+   * Reads the next message, waiting for it if needed.
+   *
+   * @param timeout how long to wait, in milliseconds, before failing
+   * @returns the parsed message
+   */
+  async next(timeout = 2000): Promise<unknown> {
+    if (this.#messages.length === 0) {
+      await once(this.socket, 'message', {
+        signal: AbortSignal.timeout(timeout),
+      });
+    }
+
+    return this.#messages.shift();
+  }
+
+  /**
+   * Asserts that no message arrives for a while.
+   *
+   * @param window how long to wait, in milliseconds
+   */
+  async expectNone(window = 100): Promise<void> {
+    await sleep(window);
+    assert.deepEqual(this.#messages, []);
+  }
+
+  /**
+   * Closes the socket.
+   *
+   * @returns the close code
+   */
+  async close(): Promise<number> {
+    this.socket.close();
+
+    return this.closed;
+  }
+}
+
+/**
  * A server for tests to make requests to.
  */
 export class TestApi {
@@ -65,6 +195,11 @@ export class TestApi {
   readonly origin: string;
 
   /**
+   * Tells the server's open whiteboards about path changes.
+   */
+  readonly hub: ChangeHub;
+
+  /**
    * Stops the server and disconnects from the database.
    */
   readonly close: () => Promise<void>;
@@ -74,11 +209,18 @@ export class TestApi {
    *
    * @param pool the database that the server uses
    * @param origin the address of the server
+   * @param hub tells the server's open whiteboards about path changes
    * @param close stops the server and disconnects from the database
    */
-  constructor(pool: Pool, origin: string, close: () => Promise<void>) {
+  constructor(
+    pool: Pool,
+    origin: string,
+    hub: ChangeHub,
+    close: () => Promise<void>,
+  ) {
     this.pool = pool;
     this.origin = origin;
+    this.hub = hub;
     this.close = close;
   }
 
@@ -114,19 +256,66 @@ export class TestApi {
    * @param method the method
    * @param path the path of the URL
    * @param body the body
+   * @param headers more headers
    * @returns the response
    */
   async request(
     method: string,
     path: string,
     body?: unknown,
+    headers: Record<string, string> = {},
   ): Promise<TestResponse> {
     return body === undefined
-      ? this.send(method, path)
+      ? this.send(method, path, { headers })
       : this.send(method, path, {
           raw: JSON.stringify(body),
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...headers },
         });
+  }
+
+  /**
+   * Opens a socket on a whiteboard's changes.
+   *
+   * @param slug the slug of the whiteboard
+   * @param clientId the ID that the client's writes carry
+   * @returns the open socket
+   */
+  async connect(slug: string, clientId: string): Promise<TestSocket> {
+    return TestSocket.open(
+      `${this.origin.replace(/^http/, 'ws')}/api/whiteboards/${slug}/changes?clientId=${clientId}`,
+    );
+  }
+
+  /**
+   * Requests a WebSocket upgrade, to see whether it's refused.
+   *
+   * @param path the path of the URL, with its query
+   * @returns the response, whose status is 101 if the upgrade succeeded
+   */
+  async upgrade(path: string): Promise<TestResponse> {
+    const req = httpRequest(`${this.origin}${path}`, {
+      headers: {
+        Connection: 'Upgrade',
+        Upgrade: 'websocket',
+        'Sec-WebSocket-Key': randomBytes(16).toString('base64'),
+        'Sec-WebSocket-Version': '13',
+      },
+    });
+
+    return new Promise((resolve, reject) => {
+      req.on('error', reject);
+      req.on('upgrade', (res, socket) => {
+        socket.destroy();
+        resolve({ status: res.statusCode ?? 0, body: undefined });
+      });
+      req.on('response', (res) => {
+        readBody(res).then(
+          (body) => resolve({ status: res.statusCode ?? 0, body }),
+          reject,
+        );
+      });
+      req.end();
+    });
   }
 
   /**
@@ -188,12 +377,15 @@ export class TestApi {
  * @returns the server
  */
 export async function serve(pool: Pool): Promise<TestApi> {
-  const server = createApp({ pool }).listen(0, '127.0.0.1');
+  const hub = new ChangeHub();
+  const server = createApp({ pool, hub }).listen(0, '127.0.0.1');
+  hub.attach(server, pool);
   await once(server, 'listening');
 
   const { port } = server.address() as AddressInfo;
 
-  return new TestApi(pool, `http://127.0.0.1:${port}`, async () => {
+  return new TestApi(pool, `http://127.0.0.1:${port}`, hub, async () => {
+    hub.close();
     server.close();
     server.closeAllConnections();
     await pool.end();

@@ -27,6 +27,18 @@ exits.
 `GET /api/health` returns `{"status":"ok"}`. It doesn't use the database, so it
 keeps working if the database goes down later.
 
+## Live changes
+
+`GET /api/whiteboards/:slug/changes` is a WebSocket that tells each open board
+which paths changed (see section 6 of the contract).
+[`src/changes.ts`](src/changes.ts) keeps the open sockets in memory, by
+whiteboard, so this only works with a single server process. A path write
+notifies the board's other sockets once it's stored, skipping the sockets of the
+client named in its `X-Client-Id` header. Deleting a whiteboard closes its
+sockets with code `4404`. One timer pings every socket each 30 seconds and drops
+those that didn't answer the last ping. A socket that falls more than 256 KiB
+behind is dropped too.
+
 ## Database
 
 [`compose.yaml`](compose.yaml) has two Postgres databases, which accept

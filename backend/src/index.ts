@@ -1,4 +1,5 @@
 import { createApp } from './app.js';
+import { ChangeHub } from './changes.js';
 import { createPool } from './db.js';
 import { migrate } from './migrate.js';
 
@@ -19,9 +20,12 @@ try {
   process.exit(1);
 }
 
-createApp({ pool }).listen(port, (error) => {
+const hub = new ChangeHub();
+const server = createApp({ pool, hub }).listen(port, (error) => {
   if (error) {
     throw error;
   }
   console.log(`Listening on http://localhost:${port}`);
 });
+
+hub.attach(server, pool);

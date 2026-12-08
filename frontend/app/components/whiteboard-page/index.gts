@@ -7,8 +7,10 @@ import { registerDestructor } from '@ember/destroyable';
 import { pageTitle } from 'ember-page-title';
 import NotFound from 'whiteboard-frontend/components/not-found';
 import WhiteboardEditor from 'whiteboard-frontend/components/whiteboard-editor';
+import RemoteChanges from 'whiteboard-frontend/components/whiteboard-page/remote-changes';
 import { statusOf } from 'whiteboard-frontend/services/api';
 import type Owner from '@ember/owner';
+import type { RemotePaths } from 'whiteboard-frontend/components/whiteboard-editor';
 import type ApiService from 'whiteboard-frontend/services/api';
 import type { StoredPath } from 'whiteboard-frontend/services/api';
 import type PathQueueService from 'whiteboard-frontend/services/path-queue';
@@ -29,10 +31,15 @@ interface Signature {
 
 /**
  * A loaded whiteboard:  the editor, saving what it reports through the queue,
- * and whether that's working.
+ * and whether that's working; and what other tabs change, drawn as it comes
+ * (see `RemoteChanges`).  It owns the board's live changes,
+ * closing them as it goes.
  *
  * Once the API rejects a change, what's drawn isn't what's stored,
- * so the paths are reloaded, though not over edits (see `reconcile`).
+ * so the paths are reloaded and redrawn, though not over edits
+ * (see `reconcile`).  Once the live changes reconnect, some may have been
+ * missed, so the paths are reloaded too, but drawn in place,
+ * keeping the selection and undo history.
  */
 export default class WhiteboardPage extends Component<Signature> {
   /**
@@ -66,6 +73,22 @@ export default class WhiteboardPage extends Component<Signature> {
   private isStale: boolean;
 
   /**
+   * Whether changes made elsewhere may have been missed, so the paths must be
+   * read again, and drawn in place.
+   */
+  private needsResync = false;
+
+  /**
+   * Applies changes made elsewhere.
+   */
+  private remoteChanges: RemoteChanges;
+
+  /**
+   * Draws changes made elsewhere, once the editor has mounted.
+   */
+  private remote?: RemotePaths;
+
+  /**
    * Whether a drag is in progress, which a reload would drop.
    */
   private isDragging = false;
@@ -81,11 +104,71 @@ export default class WhiteboardPage extends Component<Signature> {
    */
   constructor(owner: Owner, args: Signature['Args']) {
     super(owner, args);
-    this.paths = args.loaded.paths;
-    this.isStale = args.loaded.isStale;
+    const { changes, isStale, paths } = args.loaded;
+    this.paths = paths;
+    this.isStale = isStale;
+    this.remoteChanges = new RemoteChanges({
+      api: this.api,
+      pathQueue: this.pathQueue,
+      /**
+       * A reload's paths may predate the change, so it's read after.
+       *
+       * @returns whether to hold every change back
+       */
+      isHeld: () =>
+        this.isDragging || this.isReloading || this.isMissing || !this.remote,
+      /**
+       * @param path - as stored
+       */
+      put: (path) => {
+        this.remote?.put(path);
+      },
+      /**
+       * @param id - the path's
+       */
+      remove: (id) => {
+        this.remote?.remove(id);
+      },
+      onFailed: this.resync,
+    });
     registerDestructor(this, this.pathQueue.onDrain(this.onDrain));
+    registerDestructor(this, () => {
+      changes.close();
+      this.remoteChanges.stop();
+    });
+    // With whatever happened as the whiteboard loaded.
+    changes.attach({
+      /**
+       * @param id - the path's
+       * @param deleted - whether it was deleted
+       */
+      onChange: (id, deleted) => {
+        this.remoteChanges.receive(id, deleted);
+      },
+      /**
+       * @param isReconnect - whether changes may have been missed
+       */
+      onOpen: (isReconnect) => {
+        if (isReconnect) this.resync();
+      },
+      /**
+       * The whiteboard was deleted elsewhere.
+       */
+      onGone: () => {
+        this.isMissing = true;
+      },
+    });
     // The queue may have emptied as the whiteboard loaded.
     void this.reconcile();
+  }
+
+  /**
+   * @param remote - draws changes made elsewhere
+   */
+  @action
+  onReady(remote: RemotePaths): void {
+    this.remote = remote;
+    this.remoteChanges.drain();
   }
 
   /**
@@ -94,6 +177,7 @@ export default class WhiteboardPage extends Component<Signature> {
   @action
   onCreate(path: Path): void {
     const { id: whiteboardId } = this.args.loaded.whiteboard;
+    this.remoteChanges.touch(path.id);
     this.pathQueue.create({ ...path, whiteboardId });
   }
 
@@ -103,6 +187,7 @@ export default class WhiteboardPage extends Component<Signature> {
    */
   @action
   onUpdate(id: string, changes: PathChanges): void {
+    this.remoteChanges.touch(id);
     this.pathQueue.update(id, changes);
   }
 
@@ -111,18 +196,22 @@ export default class WhiteboardPage extends Component<Signature> {
    */
   @action
   onDelete(id: string): void {
+    this.remoteChanges.touch(id);
     this.pathQueue.delete(id);
   }
 
   /**
-   * A reload put off by a drag can go ahead when it ends.
+   * A reload, or changes made elsewhere, put off by a drag can go ahead
+   * when it ends.
    *
    * @param isDragging - whether a drag is in progress
    */
   @action
   onDragChange(isDragging: boolean): void {
     this.isDragging = isDragging;
-    if (!isDragging) void this.reconcile();
+    if (isDragging) return;
+    void this.reconcile();
+    this.remoteChanges.drain();
   }
 
   /**
@@ -148,12 +237,26 @@ export default class WhiteboardPage extends Component<Signature> {
   private onDrain = (rejected: boolean): void => {
     this.isStale ||= rejected;
     void this.reconcile();
+    this.remoteChanges.drain();
   };
 
   /**
-   * Reloads the paths if they're stale, once the queue is empty and no drag
-   * is in progress (each calls this as it ends).  An edit made meanwhile may
-   * not be in what was read, so then they're read again.
+   * Some changes made elsewhere may have been missed.
+   */
+  private resync = (): void => {
+    this.needsResync = true;
+    void this.reconcile();
+  };
+
+  /**
+   * Reloads the paths if they're stale, or need resyncing, once the queue is
+   * empty and no drag is in progress (each calls this as it ends).  An edit
+   * made meanwhile may not be in what was read, so then they're read again.
+   *
+   * Stale paths are redrawn afresh, as the editor's history may refer to
+   * changes the API rejected; a resync is drawn in place, keeping it.
+   * Changes made elsewhere wait for it (see `RemoteChanges`), as what's read
+   * may predate them.
    */
   private async reconcile(): Promise<void> {
     const { api, pathQueue } = this;
@@ -164,13 +267,16 @@ export default class WhiteboardPage extends Component<Signature> {
     if (this.isReloading || this.reloadFailed) return;
     this.isReloading = true;
     try {
-      while (this.isStale && !isBusy()) {
+      while ((this.isStale || this.needsResync) && !isBusy()) {
         const { revision } = pathQueue;
         const paths = await api.listPaths(this.args.loaded.whiteboard.slug);
         if (this.isDestroying) return;
         if (isBusy() || pathQueue.revision !== revision) continue;
+        const { isStale, remote } = this;
         this.isStale = false;
-        this.paths = paths;
+        this.needsResync = false;
+        if (isStale || !remote) this.paths = paths;
+        else remote.sync(paths);
       }
     } catch (error) {
       if (this.isDestroying) return;
@@ -178,6 +284,7 @@ export default class WhiteboardPage extends Component<Signature> {
       else this.reloadFailed = true;
     } finally {
       this.isReloading = false;
+      if (!this.isDestroying) this.remoteChanges.drain();
     }
   }
 
@@ -193,6 +300,7 @@ export default class WhiteboardPage extends Component<Signature> {
         @onUpdate={{this.onUpdate}}
         @onDelete={{this.onDelete}}
         @onDragChange={{this.onDragChange}}
+        @onReady={{this.onReady}}
       />
       {{! Over the canvas, as resizing it mid-stroke would move the pointer on
           it.  Always there, so changes are announced. }}

@@ -32,6 +32,10 @@ export interface ApiRequest {
    * Its content type, if any.
    */
   contentType: string | null;
+  /**
+   * Its `X-Client-Id` header, only if it had one.
+   */
+  clientId?: string;
 }
 
 /**
@@ -102,10 +106,13 @@ export class ApiStub {
   ): Promise<Response> => {
     const { body, method } = init;
     if (typeof input !== 'string') throw new Error('Expected a URL string');
+    const headers = new Headers(init.headers);
+    const clientId = headers.get('x-client-id');
     const request: ApiRequest = {
       call: `${method} ${input}`,
-      contentType: new Headers(init.headers).get('content-type'),
+      contentType: headers.get('content-type'),
       ...(typeof body === 'string' && { body: JSON.parse(body) as unknown }),
+      ...(clientId !== null && { clientId }),
     };
     this.requests.push(request);
     this.inFlight++;

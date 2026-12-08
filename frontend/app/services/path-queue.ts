@@ -97,6 +97,17 @@ export default class PathQueueService extends Service {
   }
 
   /**
+   * A change from elsewhere waits for these, so it can't undo them before
+   * they're saved (see `RemoteChanges`).
+   *
+   * @param pathId - a path's ID
+   * @returns whether any change to it is waiting to be saved, or being saved
+   */
+  hasWrites(pathId: string): boolean {
+    return this.writes.some((write) => write.pathId === pathId);
+  }
+
+  /**
    * @param path - the new path
    */
   create(path: StoredPath): void {

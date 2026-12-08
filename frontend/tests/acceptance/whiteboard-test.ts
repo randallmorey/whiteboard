@@ -33,6 +33,9 @@ import {
   press,
   SHIFT,
 } from 'whiteboard-frontend/tests/helpers/drawing';
+import { testChanges } from 'whiteboard-frontend/tests/helpers/changes';
+import { GONE, OPEN_TIMEOUT } from 'whiteboard-frontend/services/changes';
+import { CLIENT_ID } from 'whiteboard-frontend/utils/client-id';
 import type { StoredPath } from 'whiteboard-frontend/services/api';
 import type PathQueueService from 'whiteboard-frontend/services/path-queue';
 
@@ -213,9 +216,50 @@ module('Acceptance | whiteboard', function (hooks) {
     });
 
     test('the board and its paths load at the same time', async function (assert) {
-      await visit('/team-planning');
+      const slow = new Deferred<ApiAnswer>();
+      stub().respond((request) =>
+        request.call === READ ? slow.promise : answer(request),
+      );
+      const visited = visit('/team-planning');
+      await waitUntil(() => stub().calls.includes(LIST));
 
-      assert.strictEqual(stub().mostInFlight, 2);
+      assert.strictEqual(stub().inFlight, 1, 'the board is still being read');
+      slow.resolve({ status: 200, json: BOARD });
+      await visited;
+      assert.strictEqual(paths().length, 2);
+    });
+
+    test('the paths are listed once the board’s changes are connected', async function (assert) {
+      testChanges().autoOpen = false;
+      const visited = visit('/team-planning');
+      await waitUntil(() => stub().calls.includes(READ));
+      await aMoment();
+      assert.deepEqual(stub().calls, [READ], 'not before');
+      assert.true(
+        testChanges().socket.url.endsWith(
+          `/api/whiteboards/${BOARD.slug}/changes?clientId=${CLIENT_ID}`,
+        ),
+      );
+
+      testChanges().socket.open();
+      await visited;
+      assert.deepEqual(stub().calls, [READ, LIST], 'listed once');
+      assert.strictEqual(paths().length, 2);
+    });
+
+    test('the paths are listed anyway if the changes do not connect in time, and again once they do', async function (assert) {
+      testChanges().autoOpen = false;
+      const visited = visit('/team-planning');
+      await waitUntil(() => stub().calls.includes(READ));
+
+      testChanges().fire(OPEN_TIMEOUT);
+      await visited;
+      assert.deepEqual(stub().calls, [READ, LIST]);
+      assert.strictEqual(paths().length, 2);
+
+      testChanges().socket.open();
+      await settled();
+      assert.deepEqual(stub().calls, [READ, LIST, LIST]);
     });
 
     test('a slug is encoded in URLs', async function (assert) {
@@ -229,6 +273,7 @@ module('Acceptance | whiteboard', function (hooks) {
 
     test('an unknown slug shows a page with a link to a new whiteboard, creating nothing', async function (assert) {
       await visit('/unknown');
+      assert.true(testChanges().socket.isClosed, 'its changes are closed');
 
       assert.strictEqual(currentURL(), '/unknown');
       assert.dom('h1').hasText('This whiteboard doesn’t exist');
@@ -345,6 +390,7 @@ module('Acceptance | whiteboard', function (hooks) {
     test('a selection’s edits send one request per path they change', async function (assert) {
       const [a, b] = STORED.map(({ id }) => `/api/paths/${id}`);
       await visit('/team-planning');
+      stub().mostInFlight = 0;
       await click('[aria-label="Select"]');
       await drag([50, 50], [700, 400]);
 
@@ -364,7 +410,7 @@ module('Acceptance | whiteboard', function (hooks) {
 
       await triggerKeyEvent('[role="application"]', 'keydown', 'Delete');
       assert.deepEqual(writes().slice(4), [[`DELETE ${a}`], [`DELETE ${b}`]]);
-      assert.strictEqual(stub().mostInFlight, 2, 'only the first reads were');
+      assert.strictEqual(stub().mostInFlight, 1, 'one at a time');
     });
 
     test('undo and redo are saved like any other edit', async function (assert) {
@@ -651,6 +697,241 @@ module('Acceptance | whiteboard', function (hooks) {
         stored.map(({ d }) => d),
       );
       assert.strictEqual(paths().length, 3);
+    });
+  });
+
+  module('live changes', function () {
+    const ADDED: StoredPath = {
+      id: 'c3a1d2e4-5f60-4718-9a2b-3c4d5e6f7081',
+      whiteboardId: BOARD.id,
+      strokeColor: 'text-success-500',
+      strokeWidth: 2,
+      d: 'M500 500L600 600',
+    };
+    const [FIRST, SECOND] = STORED as [StoredPath, StoredPath];
+
+    /**
+     * Answers as `answer`, with the stored paths as given.
+     *
+     * @param stored - every stored path, by ID, bottom to top
+     * @returns answers each request
+     */
+    function storing(
+      stored: Map<string, StoredPath>,
+    ): (request: ApiRequest) => ApiAnswer {
+      return (request) => {
+        const { call } = request;
+        if (call === LIST) return { status: 200, json: [...stored.values()] };
+        if (call.startsWith('GET /api/paths/')) {
+          const path = stored.get(call.replace('GET /api/paths/', ''));
+          return path ? { status: 200, json: path } : NOT_FOUND;
+        }
+        return answer(request);
+      };
+    }
+
+    /**
+     * @returns the stored paths, by ID
+     */
+    function storedPaths(): Map<string, StoredPath> {
+      return new Map(STORED.map((path) => [path.id, path]));
+    }
+
+    test('a path changed elsewhere is read once, and drawn', async function (assert) {
+      const stored = storedPaths();
+      stub().respond(storing(stored));
+      await visit('/team-planning');
+
+      stored.set(ADDED.id, ADDED);
+      stored.set(FIRST.id, { ...FIRST, d: 'M1 1L2 2' });
+      testChanges().socket.push({ id: ADDED.id });
+      testChanges().socket.push({ id: FIRST.id });
+      await settled();
+
+      assert.deepEqual(stub().calls.slice(2), [
+        `GET /api/paths/${ADDED.id}`,
+        `GET /api/paths/${FIRST.id}`,
+      ]);
+      assert.deepEqual(drawn(), ['M1 1L2 2', SECOND.d, ADDED.d]);
+      assert.dom(path(2)).hasClass('text-success-500');
+      assert.dom(path(2)).hasAttribute('stroke-width', '2');
+    });
+
+    test('a path deleted elsewhere is removed, with no request', async function (assert) {
+      await visit('/team-planning');
+
+      testChanges().socket.push({ id: FIRST.id, deleted: true });
+      await settled();
+
+      assert.deepEqual(stub().calls, [READ, LIST]);
+      assert.deepEqual(drawn(), [SECOND.d]);
+    });
+
+    test('a path changed, then deleted, elsewhere is removed', async function (assert) {
+      stub().respond(storing(new Map([[SECOND.id, SECOND]])));
+      await visit('/team-planning');
+
+      testChanges().socket.push({ id: FIRST.id });
+      await settled();
+
+      assert.deepEqual(drawn(), [SECOND.d], 'a 404 is a delete');
+      assert.dom('[role="status"]').hasText('');
+    });
+
+    test('own writes say which tab made them, and reads do not', async function (assert) {
+      await visit('/team-planning');
+      await drag(...lShape());
+      await click('[aria-label="Select"]');
+      await drag(path(0), [200, 100], [210, 110]);
+      await triggerKeyEvent('[role="application"]', 'keydown', 'Delete');
+
+      const { requests } = stub();
+      assert.deepEqual(
+        requests.map(({ call, clientId }) => [call.split(' ')[0], clientId]),
+        [
+          ['GET', undefined],
+          ['GET', undefined],
+          ['POST', CLIENT_ID],
+          ['PATCH', CLIENT_ID],
+          ['DELETE', CLIENT_ID],
+        ],
+      );
+    });
+
+    test('a change to a path being dragged waits for the drag, and its save', async function (assert) {
+      const stored = storedPaths();
+      const slow = new Deferred<void>();
+      const respond = storing(stored);
+      stub().respond(async (request) => {
+        if (request.call.startsWith('PATCH')) await slow.promise;
+        return respond(request);
+      });
+      await visit('/team-planning');
+      await click('[aria-label="Select"]');
+
+      const p = await press(path(0), [200, 100]);
+      await p.move(210, 110);
+      stored.set(FIRST.id, { ...FIRST, strokeColor: 'text-danger-500' });
+      testChanges().socket.push({ id: FIRST.id });
+      await aMoment();
+      assert.deepEqual(stub().calls, [READ, LIST], 'held during the drag');
+
+      // Not awaited, as it settles only once the edit is saved.
+      const released = p.up();
+      await aMoment();
+      assert.deepEqual(
+        stub().calls.slice(2),
+        [`PATCH /api/paths/${FIRST.id}`],
+        'and while it is saved',
+      );
+
+      // As the API merges them.
+      stored.set(FIRST.id, {
+        ...FIRST,
+        strokeColor: 'text-danger-500',
+        d: 'M110 110L310 110',
+      });
+      slow.resolve();
+      await released;
+      await settled();
+      assert.deepEqual(stub().calls.slice(3), [`GET /api/paths/${FIRST.id}`]);
+      assert.dom(path(0)).hasAttribute('d', 'M110 110L310 110');
+      assert.dom(path(0)).hasClass('text-danger-500');
+    });
+
+    test('a failed read reads the whole board again', async function (assert) {
+      let reads = 0;
+      stub().respond((request) => {
+        if (request.call.startsWith('GET /api/paths/')) return { status: 500 };
+        if (request.call === LIST && reads++) {
+          return { status: 200, json: [SECOND] };
+        }
+        return answer(request);
+      });
+      await visit('/team-planning');
+      await drag(...lShape());
+
+      testChanges().socket.push({ id: FIRST.id });
+      await settled();
+
+      assert.deepEqual(stub().calls.slice(-2), [
+        `GET /api/paths/${FIRST.id}`,
+        LIST,
+      ]);
+      assert.deepEqual(drawn(), [SECOND.d], 'in place');
+      assert.dom('[aria-label="Undo"]').isEnabled('keeping the history');
+    });
+
+    test('a reconnect lists the paths again, drawn in place, keeping the history and selection', async function (assert) {
+      const stored = storedPaths();
+      stub().respond((request) => {
+        if (request.call === 'POST /api/paths') {
+          const created = request.body as StoredPath;
+          stored.set(created.id, created);
+        }
+        return storing(stored)(request);
+      });
+      await visit('/team-planning');
+      await drag(...lShape());
+      await click('[aria-label="Select"]');
+      await drag(path(1), [200, 300]);
+      const [, second, created] = paths();
+
+      // Missed while disconnected.
+      stored.delete(FIRST.id);
+      stored.set(SECOND.id, { ...SECOND, d: 'M100 350L300 350' });
+      stored.set(ADDED.id, ADDED);
+      testChanges().socket.drop();
+      testChanges().fire();
+      await settled();
+
+      assert.strictEqual(testChanges().sockets.length, 2);
+      assert.deepEqual(
+        stub().calls.filter((call) => call === LIST).length,
+        2,
+        'listed again',
+      );
+      assert.deepEqual(paths().slice(0, 2), [second, created], 'in place');
+      assert.deepEqual(drawn(), ['M100 350L300 350', drawn()[1], ADDED.d]);
+      assert
+        .dom('[data-selection] [data-outline]')
+        .hasAttribute('d', 'M100 350L300 350');
+
+      await click('[aria-label="Undo"]');
+      assert.strictEqual(
+        stub().calls.at(-1),
+        `DELETE /api/paths/${created?.dataset['id']}`,
+      );
+    });
+
+    test('a whiteboard deleted elsewhere shows the not-found page, and stops listening', async function (assert) {
+      await visit('/team-planning');
+
+      testChanges().socket.drop(GONE);
+      await settled();
+      window.dispatchEvent(new Event('online'));
+
+      assert.dom('h1').hasText('This whiteboard doesn’t exist');
+      assert.dom('[aria-label="Drawing canvas"]').doesNotExist();
+      assert.strictEqual(testChanges().sockets.length, 1);
+      assert.deepEqual(testChanges().delays, []);
+    });
+
+    test('leaving a whiteboard closes its changes', async function (assert) {
+      stub().respond((request) =>
+        request.call === 'GET /api/whiteboards/other'
+          ? { status: 200, json: { id: 'other-id', slug: 'other' } }
+          : request.call === 'GET /api/whiteboards/other/paths'
+            ? { status: 200, json: [] }
+            : answer(request),
+      );
+      await visit('/team-planning');
+      const first = testChanges().socket;
+
+      await visit('/other');
+      assert.true(first.isClosed);
+      assert.false(testChanges().socket.isClosed);
+      assert.true(testChanges().socket.url.includes('/whiteboards/other/'));
     });
   });
 });
