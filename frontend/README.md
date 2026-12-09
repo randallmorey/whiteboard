@@ -53,7 +53,18 @@ The entry stylesheet is `app/styles/app.css`.
 
 ### Deploying
 
-Specify what it takes to deploy your app.
+The backend serves the built app. At the root of the repository, after
+`npm install` in both `backend/` and `frontend/`:
+
+- `npm run build` builds the backend, builds the frontend, and copies
+  `frontend/dist` to `backend/dist/public`.
+- `npm start` runs the server, which serves the app and the API on one port
+  (3000 unless `PORT` says otherwise).
+
+The server serves the files in `assets/` and the files at the top of the
+build, such as `robots.txt` from `public/`. It answers any other URL outside
+`/api/` with `index.html`, so deep links and reloads work. Files in subfolders
+of `public/` aren't served.
 
 ## Further Reading / Useful Links
 

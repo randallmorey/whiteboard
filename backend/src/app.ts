@@ -3,6 +3,7 @@ import type { ChangeHub } from './changes.js';
 import type { Database } from './db.js';
 import { handleError, notFound } from './errors.js';
 import { addPathRoutes } from './paths.js';
+import { addSiteRoutes } from './site.js';
 import { addWhiteboardRoutes } from './whiteboards.js';
 
 /**
@@ -18,6 +19,12 @@ export interface AppDependencies {
    * Tells open whiteboards about path changes.
    */
   hub: ChangeHub;
+
+  /**
+   * The folder of the site to serve outside `/api`.  Without one,
+   * only the API is served.
+   */
+  siteDir?: string;
 }
 
 /**
@@ -27,9 +34,10 @@ export interface AppDependencies {
  * @param dependencies what the application needs to run
  * @param dependencies.db the database
  * @param dependencies.hub tells open whiteboards about path changes
+ * @param dependencies.siteDir the folder of the site to serve outside `/api`
  * @returns the configured application
  */
-export function createApp({ db, hub }: AppDependencies): Express {
+export function createApp({ db, hub, siteDir }: AppDependencies): Express {
   const app = express();
 
   // Without this, conditional requests could get a 304, which isn't in the API
@@ -51,6 +59,10 @@ export function createApp({ db, hub }: AppDependencies): Express {
   api.use(handleError);
 
   app.use('/api', api);
+
+  if (siteDir !== undefined) {
+    addSiteRoutes(app, siteDir);
+  }
 
   return app;
 }

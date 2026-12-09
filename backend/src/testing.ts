@@ -365,11 +365,12 @@ export class TestApi {
  * Starts a server.
  *
  * @param db the database that it uses
+ * @param siteDir the folder of the site to serve outside `/api`, if any
  * @returns the server
  */
-export async function serve(db: Database): Promise<TestApi> {
+export async function serve(db: Database, siteDir?: string): Promise<TestApi> {
   const hub = new ChangeHub();
-  const server = createApp({ db, hub }).listen(0, '127.0.0.1');
+  const server = createApp({ db, hub, siteDir }).listen(0, '127.0.0.1');
   hub.attach(server, db);
   await once(server, 'listening');
 
@@ -389,13 +390,14 @@ export async function serve(db: Database): Promise<TestApi> {
  * Starts a server with a new, migrated, in-memory database of its own.
  * Tests never use `DATABASE_PATH`.
  *
+ * @param siteDir the folder of the site to serve outside `/api`, if any
  * @returns the server
  */
-export async function startTestApi(): Promise<TestApi> {
+export async function startTestApi(siteDir?: string): Promise<TestApi> {
   const db = openDatabase(IN_MEMORY);
   await migrate(db);
 
-  return serve(db);
+  return serve(db, siteDir);
 }
 
 /**

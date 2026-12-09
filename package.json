@@ -1,0 +1,14 @@
+{
+  "name": "whiteboard",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Whiteboard: builds the backend and frontend into one server",
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.js",
+    "start": "npm start --prefix backend"
+  },
+  "engines": {
+    "node": ">=24.15.0"
+  }
+}

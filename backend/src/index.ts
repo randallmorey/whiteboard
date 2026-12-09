@@ -2,6 +2,7 @@ import { createApp } from './app.js';
 import { ChangeHub } from './changes.js';
 import { type Database, openDatabase } from './db.js';
 import { migrate } from './migrate.js';
+import { SITE_DIR } from './site.js';
 
 const port = Number(process.env.PORT || 3000);
 let db: Database;
@@ -22,7 +23,8 @@ try {
 }
 
 const hub = new ChangeHub();
-const server = createApp({ db, hub }).listen(port, (error) => {
+const app = createApp({ db, hub, siteDir: SITE_DIR });
+const server = app.listen(port, (error) => {
   if (error) {
     throw error;
   }

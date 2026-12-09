@@ -28,7 +28,7 @@ test('GET /api/health returns an ok status', async () => {
   });
 });
 
-test('nothing is served outside /api', async () => {
+test('without a site, nothing is served outside /api', async () => {
   assert.equal((await fetch(`${api.origin}/health`)).status, 404);
 });
 

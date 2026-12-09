@@ -28,6 +28,25 @@ can't open the database, it prints why and exits.
 `GET /api/health` returns `{"status":"ok"}`. It doesn't use the database, so it
 keeps working if the database goes down later.
 
+## Serving the site
+
+Outside `/api`, the server serves a single-page site from `dist/public/`:
+
+- `/assets/<name>` is the file of that name in `dist/public/assets/`, or a 404.
+  Assets are cached for a year as immutable, so a file's name must change when
+  its contents do, as with hashed build output.
+- `/<name>` is the file of that name at the top of `dist/public/`, if there is
+  one, such as `robots.txt`. Hidden files and folders are never served.
+- Any other `GET` or `HEAD` is `dist/public/index.html`, so that the site's
+  router handles the URL and history works.
+
+Everything outside `assets/` has `Cache-Control: no-cache`.
+
+The server finds `dist/public/` from both `src/` and `dist/`, so `npm run dev`
+serves the same site as `npm start`. `npm run build` here only compiles the
+server and leaves `dist/public/` alone. `npm run build` at the root of the
+repository fills it. Until there's a site, everything outside `/api` is a 404.
+
 ## Live changes
 
 `GET /api/whiteboards/:slug/changes` is a WebSocket that tells each open board
