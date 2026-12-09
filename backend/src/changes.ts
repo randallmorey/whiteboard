@@ -1,9 +1,9 @@
 import { type IncomingMessage, type Server, STATUS_CODES } from 'node:http';
 import type { Duplex } from 'node:stream';
 
-import type { Pool } from 'pg';
 import { WebSocket, WebSocketServer } from 'ws';
 
+import { type Database, queryOne } from './db.js';
 import { ApiError, notFound } from './errors.js';
 import { isSlug, isUuid } from './validation.js';
 
@@ -177,9 +177,9 @@ export class ChangeHub {
    * a server, and refuses every other upgrade with a 404.
    *
    * @param server the HTTP server
-   * @param pool the database, to find the whiteboard
+   * @param db the database, to find the whiteboard
    */
-  attach(server: Server, pool: Pool): void {
+  attach(server: Server, db: Database): void {
     const wss = new WebSocketServer({
       noServer: true,
       perMessageDeflate: false,
@@ -199,7 +199,7 @@ export class ChangeHub {
       socket: Duplex,
       head: Buffer,
     ): void => {
-      void this.#upgrade(wss, pool, req, socket, head);
+      this.#upgrade(wss, db, req, socket, head);
     };
 
     server.on('upgrade', onUpgrade);
@@ -336,18 +336,18 @@ export class ChangeHub {
    * Accepts or refuses an upgrade request.
    *
    * @param wss the server that completes upgrades
-   * @param pool the database
+   * @param db the database
    * @param req the request
    * @param socket the connection
    * @param head the first bytes after the request's headers
    */
-  async #upgrade(
+  #upgrade(
     wss: WebSocketServer,
-    pool: Pool,
+    db: Database,
     req: IncomingMessage,
     socket: Duplex,
     head: Buffer,
-  ): Promise<void> {
+  ): void {
     /**
      * Closes the connection after an error.  Node removes its own listener on
      * upgrade, and without one, a connection reset would end the process.
@@ -389,11 +389,11 @@ export class ChangeHub {
         return;
       }
 
-      const { rows } = await pool.query<{ id: string }>(
-        'SELECT id FROM whiteboards WHERE slug = $1',
-        [slug],
-      );
-      const whiteboardId = rows[0]?.id;
+      const whiteboardId = queryOne<{ id: string }>(
+        db,
+        'SELECT id FROM whiteboards WHERE slug = ?1',
+        slug,
+      )?.id;
 
       if (whiteboardId === undefined) {
         refuse(socket, notFound('whiteboard'));

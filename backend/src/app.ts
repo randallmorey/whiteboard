@@ -1,7 +1,6 @@
 import express, { type Express } from 'express';
-import type { Pool } from 'pg';
-
 import type { ChangeHub } from './changes.js';
+import type { Database } from './db.js';
 import { handleError, notFound } from './errors.js';
 import { addPathRoutes } from './paths.js';
 import { addWhiteboardRoutes } from './whiteboards.js';
@@ -13,7 +12,7 @@ export interface AppDependencies {
   /**
    * The database.
    */
-  pool: Pool;
+  db: Database;
 
   /**
    * Tells open whiteboards about path changes.
@@ -26,11 +25,11 @@ export interface AppDependencies {
  * used by both the server and the tests.
  *
  * @param dependencies what the application needs to run
- * @param dependencies.pool the database
+ * @param dependencies.db the database
  * @param dependencies.hub tells open whiteboards about path changes
  * @returns the configured application
  */
-export function createApp({ pool, hub }: AppDependencies): Express {
+export function createApp({ db, hub }: AppDependencies): Express {
   const app = express();
 
   // Without this, conditional requests could get a 304, which isn't in the API
@@ -44,8 +43,8 @@ export function createApp({ pool, hub }: AppDependencies): Express {
   api.get('/health', (_req, res) => {
     res.json({ status: 'ok' });
   });
-  addWhiteboardRoutes(api, pool, hub);
-  addPathRoutes(api, pool, hub);
+  addWhiteboardRoutes(api, db, hub);
+  addPathRoutes(api, db, hub);
   api.use(() => {
     throw notFound('endpoint');
   });

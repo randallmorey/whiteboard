@@ -1,49 +1,109 @@
-import pg from 'pg';
+import { mkdirSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
 
 /**
- * The database that `docker compose up db` starts.
+ * The database file when `DATABASE_PATH` is unset.  This works from both
+ * `src/` and `dist/`.
  */
-const DEFAULT_URL =
-  'postgres://whiteboard:whiteboard@localhost:5432/whiteboard';
+const DEFAULT_PATH = fileURLToPath(
+  new URL('../data/whiteboard.db', import.meta.url),
+);
 
 /**
- * The Postgres error codes that the application handles.
+ * The path that opens a private, in-memory database.
  */
-export const PG_ERROR = {
-  foreignKeyViolation: '23503',
-  uniqueViolation: '23505',
+export const IN_MEMORY = ':memory:';
+
+/**
+ * How long a write waits for another process's write to finish,
+ * in milliseconds, before it fails.
+ */
+const BUSY_TIMEOUT = 5000;
+
+/**
+ * The SQLite extended result codes that the application handles.
+ */
+export const SQLITE_ERROR = {
+  foreignKeyViolation: 787,
+  uniqueViolation: 2067,
 } as const;
 
 /**
- * Creates a connection pool.  It connects when it's first used.
- *
- * @param connectionString the URL of the database
- * @returns the pool
+ * The database.  Every query runs synchronously, so a transaction never
+ * spans an `await`.
  */
-export function createPool(
-  connectionString = process.env.DATABASE_URL || DEFAULT_URL,
-): pg.Pool {
-  const pool = new pg.Pool({
-    connectionString,
-    connectionTimeoutMillis: 5000,
-  });
+export type Database = DatabaseSync;
 
-  // Without a listener, losing an idle connection would end the process.  The
-  // pool replaces the connection when it's next needed.
-  pool.on('error', (error) => {
-    console.error('Lost an idle database connection:', error.message);
-  });
+/**
+ * Opens a database, creating its file and folder if needed.
+ *
+ * @param path the path of the file, or `:memory:`
+ * @returns the database
+ */
+export function openDatabase(
+  path = process.env.DATABASE_PATH || DEFAULT_PATH,
+): Database {
+  if (path !== IN_MEMORY) {
+    mkdirSync(dirname(resolve(path)), { recursive: true });
+  }
 
-  return pool;
+  const db = new DatabaseSync(path);
+
+  db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT}`);
+  // SQLite doesn't enforce foreign keys unless asked to, on every connection.
+  db.exec('PRAGMA foreign_keys = ON');
+  // Readers don't block the writer, and the reverse.
+  db.exec('PRAGMA journal_mode = WAL');
+
+  return db;
 }
 
 /**
- * Checks whether an error is a certain Postgres error.
+ * Runs a query and returns its first row.
+ *
+ * @param db the database
+ * @param sql the query, with `?1`, `?2`… for the parameters
+ * @param params the parameters, where `undefined` means `NULL`
+ * @returns the row, or `undefined` if there is none
+ */
+export function queryOne<T>(
+  db: Database,
+  sql: string,
+  ...params: (SQLInputValue | undefined)[]
+): T | undefined {
+  return db.prepare(sql).get(...params.map((value) => value ?? null)) as
+    T | undefined;
+}
+
+/**
+ * Runs a query and returns all its rows.
+ *
+ * @param db the database
+ * @param sql the query, with `?1`, `?2`… for the parameters
+ * @param params the parameters, where `undefined` means `NULL`
+ * @returns the rows
+ */
+export function queryAll<T>(
+  db: Database,
+  sql: string,
+  ...params: (SQLInputValue | undefined)[]
+): T[] {
+  return db.prepare(sql).all(...params.map((value) => value ?? null)) as T[];
+}
+
+/**
+ * Checks whether an error is a certain SQLite error.
  *
  * @param error what was thrown
- * @param code the Postgres error code
+ * @param code the SQLite extended result code
  * @returns whether it has that code
  */
-export function isPgError(error: unknown, code: string): boolean {
-  return error instanceof pg.DatabaseError && error.code === code;
+export function isSqliteError(error: unknown, code: number): boolean {
+  return (
+    error instanceof Error &&
+    'errcode' in error &&
+    (error as { errcode: unknown }).errcode === code
+  );
 }

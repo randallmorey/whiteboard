@@ -8,6 +8,9 @@ node_modules/
 /frontend/tmp/
 *.tsbuildinfo
 
+# local database (DATABASE_PATH defaults to backend/data/whiteboard.db)
+/backend/data/
+
 # environment (frontend/.env.development is meant to be committed)
 /backend/**/.env
 /backend/**/.env.*

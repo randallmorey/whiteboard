@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 
-import { createPool } from './db.js';
+import { IN_MEMORY, openDatabase } from './db.js';
 import {
   assertError,
   newPath,
@@ -32,9 +32,9 @@ test('nothing is served outside /api', async () => {
   assert.equal((await fetch(`${api.origin}/health`)).status, 404);
 });
 
-test('without a database, /api/health works and the API returns a 500', async (t) => {
-  // Nothing listens on port 1.
-  const offline = await serve(createPool('postgres://u:p@127.0.0.1:1/none'));
+test('when the database fails, /api/health works and the API returns a 500', async (t) => {
+  // Every query fails, because the database has no tables.
+  const offline = await serve(openDatabase(IN_MEMORY));
   const log = t.mock.method(console, 'error', () => undefined);
 
   try {

@@ -393,27 +393,36 @@ Success bodies of writes are ignored; the editor's own state is already right.
 
 ## 8. Database
 
+SQLite, through Node's built-in `node:sqlite`.
+
 ```sql
+-- STRICT tables, so that SQLite rejects values of the wrong type.  IDs are
+-- lowercase UUIDs that the application generates.
+
 CREATE TABLE whiteboards (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  slug text NOT NULL UNIQUE CHECK (slug ~ '^[A-Za-z0-9_-]{1,100}$')
-);
+  id TEXT NOT NULL PRIMARY KEY
+    CHECK (length(id) = 36 AND id NOT GLOB '*[^0-9a-f-]*'),
+  slug TEXT NOT NULL UNIQUE
+    CHECK (length(slug) BETWEEN 1 AND 100 AND slug NOT GLOB '*[^A-Za-z0-9_-]*')
+) STRICT;
 
 CREATE TABLE paths (
-  id uuid PRIMARY KEY,
-  whiteboard_id uuid NOT NULL REFERENCES whiteboards (id) ON DELETE CASCADE,
-  -- Stacking order.  Assigned on insert; never exposed or changed.
-  position bigint GENERATED ALWAYS AS IDENTITY,
-  stroke_color text NOT NULL CHECK (stroke_color IN (
+  -- Stacking order.  Assigned on insert; never exposed or changed.  An alias
+  -- of the rowid, so it only grows, and VACUUM keeps it.
+  position INTEGER PRIMARY KEY,
+  id TEXT NOT NULL UNIQUE
+    CHECK (length(id) = 36 AND id NOT GLOB '*[^0-9a-f-]*'),
+  whiteboard_id TEXT NOT NULL REFERENCES whiteboards (id) ON DELETE CASCADE,
+  stroke_color TEXT NOT NULL CHECK (stroke_color IN (
     'text-foreground', 'text-danger-500', 'text-warning-500',
     'text-success-500', 'text-primary-500')),
-  stroke_width smallint NOT NULL CHECK (stroke_width IN (2, 4, 8, 16)),
-  d text NOT NULL CHECK (char_length(d) BETWEEN 1 AND 100000)
-);
+  stroke_width INTEGER NOT NULL CHECK (stroke_width IN (2, 4, 8, 16)),
+  d TEXT NOT NULL CHECK (length(d) BETWEEN 1 AND 100000)
+) STRICT;
 
 CREATE INDEX paths_whiteboard_id_position_idx ON paths (whiteboard_id, position);
 ```
 
-Reserved slugs and the `d` grammar are enforced in the application.
+Reserved slugs and the `d` grammar are enforced in the application. Foreign keys are turned on for every connection.
 
-Migrations are numbered plain SQL files in `backend/migrations/` (`001_init.sql`), applied in name order at server start and test setup. Each runs in a transaction and is recorded in `schema_migrations (name text PRIMARY KEY)`, under a Postgres advisory lock. Forward only; no migration library or ORM.
+Migrations are numbered plain SQL files in `backend/migrations/` (`001_init.sql`), applied in name order at server start and test setup. Each runs in a `BEGIN IMMEDIATE` transaction and is recorded in `schema_migrations (name TEXT NOT NULL PRIMARY KEY) STRICT`. Forward only; no migration library or ORM.

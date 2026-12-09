@@ -1,10 +1,9 @@
-import { randomInt } from 'node:crypto';
+import { randomInt, randomUUID } from 'node:crypto';
 
 import type { IRouter } from 'express';
-import type { Pool } from 'pg';
 
 import type { ChangeHub } from './changes.js';
-import { isPgError, PG_ERROR } from './db.js';
+import { type Database, isSqliteError, queryOne, SQLITE_ERROR } from './db.js';
 import { notFound, slugTaken } from './errors.js';
 import {
   getBody,
@@ -53,33 +52,30 @@ function generateSlug(): string {
 /**
  * Creates a whiteboard, unless its slug is taken.
  *
- * @param pool the database
+ * @param db the database
  * @param slug the slug
  * @returns the whiteboard, or `undefined` if the slug is taken
  */
-async function insert(
-  pool: Pool,
-  slug: string,
-): Promise<Whiteboard | undefined> {
-  const { rows } = await pool.query<Whiteboard>(
-    `INSERT INTO whiteboards (slug) VALUES ($1)
+function insert(db: Database, slug: string): Whiteboard | undefined {
+  return queryOne<Whiteboard>(
+    db,
+    `INSERT INTO whiteboards (id, slug) VALUES (?1, ?2)
      ON CONFLICT (slug) DO NOTHING
      RETURNING id, slug`,
-    [slug],
+    randomUUID(),
+    slug,
   );
-
-  return rows[0];
 }
 
 /**
  * Creates a whiteboard with a generated slug.
  *
- * @param pool the database
+ * @param db the database
  * @returns the whiteboard
  */
-async function insertWithGeneratedSlug(pool: Pool): Promise<Whiteboard> {
+function insertWithGeneratedSlug(db: Database): Whiteboard {
   for (;;) {
-    const whiteboard = await insert(pool, generateSlug());
+    const whiteboard = insert(db, generateSlug());
 
     if (whiteboard) {
       return whiteboard;
@@ -91,20 +87,18 @@ async function insertWithGeneratedSlug(pool: Pool): Promise<Whiteboard> {
  * Adds the whiteboard endpoints to a router.
  *
  * @param router the router
- * @param pool the database
+ * @param db the database
  * @param hub closes the sockets of deleted whiteboards
  */
 export function addWhiteboardRoutes(
   router: IRouter,
-  pool: Pool,
+  db: Database,
   hub: ChangeHub,
 ): void {
-  router.post('/whiteboards', parseBody, async (req, res) => {
+  router.post('/whiteboards', parseBody, (req, res) => {
     const { slug } = validateNewWhiteboard(getBody(req));
     const whiteboard =
-      slug === undefined
-        ? await insertWithGeneratedSlug(pool)
-        : await insert(pool, slug);
+      slug === undefined ? insertWithGeneratedSlug(db) : insert(db, slug);
 
     if (!whiteboard) {
       throw slugTaken();
@@ -113,26 +107,27 @@ export function addWhiteboardRoutes(
     res.status(201).json(whiteboard);
   });
 
-  router.get('/whiteboards/:slug', async (req, res) => {
+  router.get('/whiteboards/:slug', (req, res) => {
     const { slug } = req.params;
 
     if (!isSlug(slug)) {
       throw notFound('whiteboard');
     }
 
-    const { rows } = await pool.query<Whiteboard>(
-      'SELECT id, slug FROM whiteboards WHERE slug = $1',
-      [slug],
+    const whiteboard = queryOne<Whiteboard>(
+      db,
+      'SELECT id, slug FROM whiteboards WHERE slug = ?1',
+      slug,
     );
 
-    if (!rows[0]) {
+    if (!whiteboard) {
       throw notFound('whiteboard');
     }
 
-    res.json(rows[0]);
+    res.json(whiteboard);
   });
 
-  router.patch('/whiteboards/:slug', parseBody, async (req, res) => {
+  router.patch('/whiteboards/:slug', parseBody, (req, res) => {
     const { slug } = req.params;
     const body = getBody(req);
 
@@ -142,35 +137,42 @@ export function addWhiteboardRoutes(
 
     const changes = validateWhiteboardChanges(body);
 
+    let whiteboard: Whiteboard | undefined;
+
     try {
-      const { rows } = await pool.query<Whiteboard>(
-        `UPDATE whiteboards SET slug = COALESCE($2, slug)
-         WHERE slug = $1
+      whiteboard = queryOne<Whiteboard>(
+        db,
+        `UPDATE whiteboards SET slug = COALESCE(?2, slug)
+         WHERE slug = ?1
          RETURNING id, slug`,
-        [slug, changes.slug],
+        slug,
+        changes.slug,
       );
-
-      if (!rows[0]) {
-        throw notFound('whiteboard');
-      }
-
-      res.json(rows[0]);
     } catch (error) {
-      throw isPgError(error, PG_ERROR.uniqueViolation) ? slugTaken() : error;
+      throw isSqliteError(error, SQLITE_ERROR.uniqueViolation)
+        ? slugTaken()
+        : error;
     }
+
+    if (!whiteboard) {
+      throw notFound('whiteboard');
+    }
+
+    res.json(whiteboard);
   });
 
-  router.delete('/whiteboards/:slug', async (req, res) => {
+  router.delete('/whiteboards/:slug', (req, res) => {
     const { slug } = req.params;
 
     if (isSlug(slug)) {
-      const { rows } = await pool.query<{ id: string }>(
-        'DELETE FROM whiteboards WHERE slug = $1 RETURNING id',
-        [slug],
+      const deleted = queryOne<{ id: string }>(
+        db,
+        'DELETE FROM whiteboards WHERE slug = ?1 RETURNING id',
+        slug,
       );
 
-      if (rows[0]) {
-        hub.closeRoom(rows[0].id);
+      if (deleted) {
+        hub.closeRoom(deleted.id);
       }
     }
 

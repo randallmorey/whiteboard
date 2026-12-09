@@ -1,6 +1,6 @@
 import { readdir, readFile } from 'node:fs/promises';
 
-import type { Pool, PoolClient } from 'pg';
+import { type Database, queryAll, queryOne } from './db.js';
 
 /**
  * Where the migrations are.  This works from both `src/` and `dist/`.
@@ -8,75 +8,78 @@ import type { Pool, PoolClient } from 'pg';
 const MIGRATIONS = new URL('../migrations/', import.meta.url);
 
 /**
- * An arbitrary key for the advisory lock that migrations run under.
- */
-const LOCK_KEY = 4_815_162_342;
-
-/**
- * Runs one migration in a transaction and records it.
+ * Runs one migration in a transaction and records it, unless another
+ * connection applied it first.  `BEGIN IMMEDIATE` takes the write lock,
+ * so only one connection at a time gets past it.  It all runs synchronously,
+ * so the transaction never spans an `await`.
  *
- * @param client the connection to use
+ * @param db the database
  * @param name the file name of the migration
  * @param sql its content
+ * @returns whether it was applied
  */
-async function apply(
-  client: PoolClient,
-  name: string,
-  sql: string,
-): Promise<void> {
-  await client.query('BEGIN');
+function apply(db: Database, name: string, sql: string): boolean {
+  db.exec('BEGIN IMMEDIATE');
 
   try {
-    await client.query(sql);
-    await client.query('INSERT INTO schema_migrations (name) VALUES ($1)', [
+    const applied = queryOne(
+      db,
+      'SELECT 1 FROM schema_migrations WHERE name = ?1',
       name,
-    ]);
-    await client.query('COMMIT');
+    );
+
+    if (!applied) {
+      db.exec(sql);
+      queryOne(db, 'INSERT INTO schema_migrations (name) VALUES (?1)', name);
+    }
+
+    db.exec('COMMIT');
+
+    return !applied;
   } catch (error) {
+    // Some errors end the transaction already.
+    if (db.isTransaction) {
+      db.exec('ROLLBACK');
+    }
+
     throw new Error(`Migration ${name} failed`, { cause: error });
   }
 }
 
 /**
  * Brings the database schema up to date by applying the migrations that it
- * doesn't have yet, in name order.  It's safe to run concurrently.
+ * doesn't have yet, in name order.  It's safe to run concurrently, from any
+ * number of connections and processes.
  *
- * @param pool the database
+ * @param db the database
  * @param directory where the migrations are
  * @returns the names of the migrations that were applied
  */
 export async function migrate(
-  pool: Pool,
+  db: Database,
   directory = MIGRATIONS,
 ): Promise<string[]> {
   const files = await readdir(directory);
   const names = files.filter((name) => name.endsWith('.sql')).sort();
-  const client = await pool.connect();
 
-  try {
-    await client.query('SELECT pg_advisory_lock($1)', [LOCK_KEY]);
-    await client.query(
-      'CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY)',
-    );
+  db.exec(
+    'CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT NOT NULL PRIMARY KEY) STRICT',
+  );
 
-    const { rows } = await client.query<{ name: string }>(
-      'SELECT name FROM schema_migrations',
-    );
-    const applied = new Set(rows.map(({ name }) => name));
-    const pending = names.filter((name) => !applied.has(name));
+  const applied = new Set(
+    queryAll<{ name: string }>(db, 'SELECT name FROM schema_migrations').map(
+      ({ name }) => name,
+    ),
+  );
+  const done: string[] = [];
 
-    for (const name of pending) {
-      await apply(
-        client,
-        name,
-        await readFile(new URL(name, directory), 'utf8'),
-      );
+  for (const name of names.filter((name) => !applied.has(name))) {
+    const sql = await readFile(new URL(name, directory), 'utf8');
+
+    if (apply(db, name, sql)) {
+      done.push(name);
     }
-
-    return pending;
-  } finally {
-    // Closing the connection, rather than returning it to the pool, releases
-    // the lock and rolls back a failed migration in every case.
-    client.release(true);
   }
+
+  return done;
 }

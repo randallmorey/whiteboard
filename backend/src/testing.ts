@@ -6,22 +6,13 @@ import { request as httpRequest, type IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-import type { Pool } from 'pg';
-
 import { createApp } from './app.js';
 import { ChangeHub } from './changes.js';
-import { createPool } from './db.js';
+import { type Database, IN_MEMORY, openDatabase } from './db.js';
 import { migrate } from './migrate.js';
 import type { Path } from './paths.js';
 import type { NewPathInput } from './validation.js';
 import type { Whiteboard } from './whiteboards.js';
-
-/**
- * The test database.  Tests must never use `DATABASE_URL`.
- */
-export const TEST_DATABASE_URL =
-  process.env.TEST_DATABASE_URL ||
-  'postgres://whiteboard:whiteboard@localhost:5433/whiteboard';
 
 /**
  * A response with its body parsed.
@@ -187,7 +178,7 @@ export class TestApi {
   /**
    * The database that the server uses.
    */
-  readonly pool: Pool;
+  readonly db: Database;
 
   /**
    * The address of the server.
@@ -200,25 +191,25 @@ export class TestApi {
   readonly hub: ChangeHub;
 
   /**
-   * Stops the server and disconnects from the database.
+   * Stops the server and closes the database.
    */
   readonly close: () => Promise<void>;
 
   /**
    * Creates an instance for a running server.
    *
-   * @param pool the database that the server uses
+   * @param db the database that the server uses
    * @param origin the address of the server
    * @param hub tells the server's open whiteboards about path changes
-   * @param close stops the server and disconnects from the database
+   * @param close stops the server and closes the database
    */
   constructor(
-    pool: Pool,
+    db: Database,
     origin: string,
     hub: ChangeHub,
     close: () => Promise<void>,
   ) {
-    this.pool = pool;
+    this.db = db;
     this.origin = origin;
     this.hub = hub;
     this.close = close;
@@ -373,35 +364,38 @@ export class TestApi {
 /**
  * Starts a server.
  *
- * @param pool the database that it uses
+ * @param db the database that it uses
  * @returns the server
  */
-export async function serve(pool: Pool): Promise<TestApi> {
+export async function serve(db: Database): Promise<TestApi> {
   const hub = new ChangeHub();
-  const server = createApp({ pool, hub }).listen(0, '127.0.0.1');
-  hub.attach(server, pool);
+  const server = createApp({ db, hub }).listen(0, '127.0.0.1');
+  hub.attach(server, db);
   await once(server, 'listening');
 
   const { port } = server.address() as AddressInfo;
 
-  return new TestApi(pool, `http://127.0.0.1:${port}`, hub, async () => {
+  return new TestApi(db, `http://127.0.0.1:${port}`, hub, () => {
     hub.close();
     server.close();
     server.closeAllConnections();
-    await pool.end();
+    db.close();
+
+    return Promise.resolve();
   });
 }
 
 /**
- * Starts a server that uses the migrated test database.
+ * Starts a server with a new, migrated, in-memory database of its own.
+ * Tests never use `DATABASE_PATH`.
  *
  * @returns the server
  */
 export async function startTestApi(): Promise<TestApi> {
-  const pool = createPool(TEST_DATABASE_URL);
-  await migrate(pool);
+  const db = openDatabase(IN_MEMORY);
+  await migrate(db);
 
-  return serve(pool);
+  return serve(db);
 }
 
 /**

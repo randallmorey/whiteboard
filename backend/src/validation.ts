@@ -98,9 +98,8 @@ export function isSlug(value: unknown): value is string {
 }
 
 /**
- * Checks whether a value has the form of an ID.  Postgres would reject
- * anything else as a syntax error, or accept it as another spelling of
- * the same ID.
+ * Checks whether a value has the form of an ID.  The database stores IDs as
+ * lowercase text, so another spelling of an ID would never match it.
  *
  * @param value the value
  * @returns whether it's a well-formed ID

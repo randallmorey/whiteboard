@@ -15,7 +15,6 @@
     "lint:js:fix": "eslint . --fix",
     "format": "prettier --write .",
     "typecheck": "tsc --noEmit",
-    "pretest": "docker compose up -d --wait --force-recreate test-db",
     "test": "node --import tsx --test \"src/**/*.test.ts\""
   },
   "engines": {
@@ -23,14 +22,12 @@
   },
   "dependencies": {
     "express": "^5.3.0",
-    "pg": "^8.23.1",
     "ws": "^8.23.1"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@types/express": "^5.0.6",
     "@types/node": "^24.19.4",
-    "@types/pg": "^8.23.1",
     "@types/ws": "^8.18.2",
     "concurrently": "^9.2.5",
     "eslint": "^10.16.0",

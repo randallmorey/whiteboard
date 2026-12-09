@@ -1,91 +1,146 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 
-import type { Pool } from 'pg';
-
-import { createPool } from './db.js';
+import { type Database, openDatabase, queryAll } from './db.js';
 import { migrate } from './migrate.js';
-import { TEST_DATABASE_URL } from './testing.js';
 
 /**
- * Runs a function with a new, empty database on the test server.
+ * Runs a function with a new, empty folder.
  *
- * @param run the function
+ * @param run the function, given the path of the folder
  */
-async function withDatabase(run: (pool: Pool) => Promise<void>): Promise<void> {
-  const name = `migrate_${randomUUID().replaceAll('-', '')}`;
-  const url = new URL(TEST_DATABASE_URL);
-  url.pathname = name;
-
-  const admin = createPool(TEST_DATABASE_URL);
+async function withFolder(run: (path: string) => Promise<void>): Promise<void> {
+  const path = await mkdtemp(join(tmpdir(), 'whiteboard-migrate-'));
 
   try {
-    await admin.query(`CREATE DATABASE ${name}`);
-    const pool = createPool(url.href);
-
-    try {
-      await run(pool);
-    } finally {
-      await pool.end();
-      await admin.query(`DROP DATABASE ${name} WITH (FORCE)`);
-    }
+    await run(path);
   } finally {
-    await admin.end();
+    await rm(path, { recursive: true });
   }
 }
 
-test('migrating twice is a no-op', async () => {
-  await withDatabase(async (pool) => {
-    assert.deepEqual(await migrate(pool), ['001_init.sql']);
-    await pool.query("INSERT INTO whiteboards (slug) VALUES ('kept')");
+/**
+ * Runs a function with connections to a new, empty database file.
+ *
+ * @param count how many connections to open
+ * @param run the function
+ */
+async function withDatabase(
+  count: number,
+  run: (...connections: Database[]) => Promise<void>,
+): Promise<void> {
+  await withFolder(async (path) => {
+    const connections = Array.from({ length: count }, () =>
+      openDatabase(join(path, 'test.db')),
+    );
 
-    assert.deepEqual(await migrate(pool), []);
-    const { rows } = await pool.query('SELECT slug FROM whiteboards');
-    assert.deepEqual(rows, [{ slug: 'kept' }]);
+    try {
+      await run(...connections);
+    } finally {
+      for (const db of connections) {
+        db.close();
+      }
+    }
+  });
+}
+
+/**
+ * Lists the values of a column, as plain values.
+ *
+ * @param db the database
+ * @param sql a query of one column
+ * @returns the values
+ */
+function column(db: Database, sql: string): unknown[] {
+  return queryAll<Record<string, unknown>>(db, sql).map(
+    (row) => Object.values(row)[0],
+  );
+}
+
+test('migrating twice is a no-op', async () => {
+  await withDatabase(1, async (db) => {
+    assert.deepEqual(await migrate(db), ['001_init.sql']);
+    db.exec(
+      "INSERT INTO whiteboards (id, slug) VALUES ('00000000-0000-4000-8000-000000000000', 'kept')",
+    );
+
+    assert.deepEqual(await migrate(db), []);
+    assert.deepEqual(column(db, 'SELECT slug FROM whiteboards'), ['kept']);
   });
 });
 
 test('concurrent migrations succeed and apply everything once', async () => {
-  await withDatabase(async (pool) => {
-    const results = await Promise.all([
-      migrate(pool),
-      migrate(pool),
-      migrate(pool),
-      migrate(pool),
-    ]);
+  await withDatabase(4, async (...connections) => {
+    const results = await Promise.all(connections.map((db) => migrate(db)));
 
     assert.deepEqual(results.flat(), ['001_init.sql']);
-    const { rows } = await pool.query('SELECT name FROM schema_migrations');
-    assert.deepEqual(rows, [{ name: '001_init.sql' }]);
+    assert.deepEqual(
+      column(connections[0]!, 'SELECT name FROM schema_migrations'),
+      ['001_init.sql'],
+    );
   });
 });
 
 test('a failed migration is rolled back, and can be retried', async () => {
-  const path = await mkdtemp(join(tmpdir(), 'whiteboard-migrations-'));
-  const directory = pathToFileURL(`${path}/`);
+  await withFolder(async (path) => {
+    const directory = pathToFileURL(`${path}/`);
 
-  try {
-    await writeFile(new URL('001_a.sql', directory), 'CREATE TABLE a ();');
+    await writeFile(new URL('001_a.sql', directory), 'CREATE TABLE a (x);');
     await writeFile(
       new URL('002_b.sql', directory),
-      'CREATE TABLE b (); SELECT * FROM missing;',
+      'CREATE TABLE b (x); SELECT * FROM missing;',
     );
 
-    await withDatabase(async (pool) => {
-      await assert.rejects(migrate(pool, directory), /002_b\.sql/);
+    await withDatabase(1, async (db) => {
+      await assert.rejects(migrate(db, directory), /002_b\.sql/);
 
-      const { rows } = await pool.query('SELECT name FROM schema_migrations');
-      assert.deepEqual(rows, [{ name: '001_a.sql' }]);
+      assert.deepEqual(column(db, 'SELECT name FROM schema_migrations'), [
+        '001_a.sql',
+      ]);
+      assert.deepEqual(
+        column(db, "SELECT name FROM sqlite_schema WHERE name IN ('a', 'b')"),
+        ['a'],
+      );
 
-      await writeFile(new URL('002_b.sql', directory), 'CREATE TABLE b ();');
-      assert.deepEqual(await migrate(pool, directory), ['002_b.sql']);
+      await writeFile(new URL('002_b.sql', directory), 'CREATE TABLE b (x);');
+      assert.deepEqual(await migrate(db, directory), ['002_b.sql']);
     });
-  } finally {
-    await rm(path, { recursive: true });
-  }
+  });
+});
+
+test('the schema enforces foreign keys and deletes paths with their board', async () => {
+  await withDatabase(1, async (db) => {
+    await migrate(db);
+
+    const board = '00000000-0000-4000-8000-000000000001';
+    /**
+     * Inserts a path.
+     *
+     * @param id the ID of the path
+     * @param whiteboardId the ID of its whiteboard
+     */
+    const insertPath = (id: string, whiteboardId: string): void => {
+      db.prepare(
+        `INSERT INTO paths (id, whiteboard_id, stroke_color, stroke_width, d)
+         VALUES (?1, ?2, 'text-foreground', 2, 'M0 0Z')`,
+      ).run(id, whiteboardId);
+    };
+
+    assert.throws(
+      () => insertPath('00000000-0000-4000-8000-000000000002', board),
+      /FOREIGN KEY/,
+    );
+
+    db.prepare("INSERT INTO whiteboards (id, slug) VALUES (?1, 'b')").run(
+      board,
+    );
+    insertPath('00000000-0000-4000-8000-000000000002', board);
+    db.prepare('DELETE FROM whiteboards WHERE id = ?1').run(board);
+
+    assert.deepEqual(column(db, 'SELECT id FROM paths'), []);
+  });
 });
