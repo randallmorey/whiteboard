@@ -196,6 +196,20 @@ function pxPerUnit(): number {
   return Math.hypot(a, b);
 }
 
+/**
+ * @param clientX - a client x
+ * @param clientY - a client y
+ * @returns what's there, in drawing units, rounded off the float error of
+ *          mapping to the screen and back
+ */
+function toDrawingAt(clientX: number, clientY: number): Point {
+  const matrix = present(drawing().getScreenCTM(), 'the screen matrix');
+  const { x, y } = new DOMPoint(clientX, clientY).matrixTransform(
+    DOMMatrix.fromMatrix(matrix).inverse(),
+  );
+  return { x: Math.round(x * 100) / 100, y: Math.round(y * 100) / 100 };
+}
+
 // Client pixel offsets that cross the drag threshold.
 const PAST_THRESHOLD: [number, number][] = [
   [DRAG_THRESHOLD_PX - 1, 0],
@@ -303,7 +317,7 @@ class State {
  */
 async function setupState(
   given: readonly Path[] = [],
-  tool?: 'Select' | 'Marker',
+  tool?: 'Select' | 'Pan' | 'Marker',
 ): Promise<State> {
   const state = new State();
   state.paths = given;
@@ -331,7 +345,7 @@ async function setupState(
  */
 async function setup(
   given: readonly Path[] = [],
-  tool?: 'Select' | 'Marker',
+  tool?: 'Select' | 'Pan' | 'Marker',
 ): Promise<void> {
   await setupState(given, tool);
 }
@@ -656,6 +670,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       ]),
       [
         'Select',
+        'Pan',
         'Marker',
         'Color',
         'Size',
@@ -694,6 +709,17 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
     assert.dom('[aria-label="Select"]').hasAria('pressed', 'true');
     assert.dom('[aria-label="Marker"]').hasAria('pressed', 'false');
     assert.dom(canvas()).hasClass('cursor-default');
+
+    await click('[aria-label="Pan"]');
+    assert.dom('[aria-label="Pan"]').hasAria('pressed', 'true');
+    assert.dom('[aria-label="Select"]').hasAria('pressed', 'false');
+    assert.dom(canvas()).hasClass('cursor-grab');
+
+    const p = await press([10, 10]);
+    assert.dom(canvas()).hasClass('cursor-grabbing');
+    assert.dom(canvas()).doesNotHaveClass('cursor-grab');
+    await p.up();
+    assert.dom(canvas()).hasClass('cursor-grab');
 
     await click('[aria-label="Marker"]');
     assert.dom(canvas()).hasClass('cursor-crosshair');
@@ -951,6 +977,11 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
     await click('[aria-label="Marker"]');
     assert.dom(`${OVERLAY} g`).doesNotExist();
     assert.dom('[aria-label="Delete selected paths"]').isDisabled();
+
+    await click('[aria-label="Select"]');
+    await drag(path(0), [150, 100]);
+    await click('[aria-label="Pan"]');
+    assert.dom(`${OVERLAY} g`).doesNotExist('nor does the pan tool keep it');
     assert.deepEqual(edits, []);
   });
 
@@ -1606,6 +1637,115 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
 
     assert.deepEqual(outlined(), ['M100 100L200 100']);
     await settledWithNoEdits(assert);
+  });
+
+  module('panning', function () {
+    test('dragging with the pan tool moves the view, which is no edit', async function (assert) {
+      await setup(TWO_PATHS, 'Pan');
+      await drag([800, 450], [700, 400], [600, 350]);
+
+      assert.dom(DRAWING).hasAttribute('viewBox', '200 100 1600 900');
+      assert.dom(OVERLAY).hasAttribute('viewBox', '200 100 1600 900');
+      assert.dom(path(0)).hasAttribute('d', 'M100 100L200 100');
+      await settledWithNoEdits(assert, 'panning reports no edit');
+      assert.dom('[aria-label="Undo"]').isDisabled('nor is it an undo step');
+      assert.deepEqual(drags, [
+        [true, 0],
+        [false, 0],
+      ]);
+    });
+
+    test('a pan keeps the grabbed point under the pointer', async function (assert) {
+      await setup([], 'Pan');
+      const start = client(drawing(), 800, 450);
+      const p = await press([800, 450]);
+      await p.nudge(-100, -50);
+      await p.nudge(-200, -100);
+
+      // At 0.5px a unit, 200px is 400 units.
+      assert.dom(DRAWING).hasAttribute('viewBox', '400 200 1600 900');
+      const under = toDrawingAt(start.clientX - 200, start.clientY - 100);
+      assert.deepEqual(under, { x: 800, y: 450 });
+      await p.up();
+    });
+
+    test('the overlay lines up with the drawing once panned', async function (assert) {
+      await setup(TWO_PATHS, 'Pan');
+      await drag([600, 350], [800, 450]);
+      const overlay = find(OVERLAY) as SVGSVGElement;
+
+      assert.strictEqual(
+        String(DOMMatrix.fromMatrix(overlay.getScreenCTM() ?? undefined)),
+        String(DOMMatrix.fromMatrix(drawing().getScreenCTM() ?? undefined)),
+      );
+    });
+
+    test('a stroke lands where it is drawn once panned', async function (assert) {
+      await setup([], 'Pan');
+      await drag([600, 350], [800, 450]);
+      await click('[aria-label="Marker"]');
+      await drag(...lShape());
+
+      assert.dom(path(0)).hasAttribute('d', 'M100 100L300 100L300 300');
+      assert.dom(DRAWING).hasAttribute('viewBox', '-200 -100 1600 900');
+    });
+
+    test('moving and marquees work once panned', async function (assert) {
+      await setup(TWO_PATHS, 'Pan');
+      await drag([600, 350], [800, 450]);
+      await click('[aria-label="Select"]');
+
+      await drag(path(0), [150, 100], [160, 110]);
+      assert.deepEqual(edits, [['update', 'p0', { d: 'M110 110L210 110' }]]);
+
+      await drag([50, 250], [250, 350]);
+      assert.deepEqual(outlined(), ['M100 300L200 300']);
+    });
+
+    test('other paths passed keep the view', async function (assert) {
+      const state = await setupState(TWO_PATHS, 'Pan');
+      await drag([600, 350], [800, 450]);
+
+      state.paths = drawingOf('M0 0L5 5');
+      await settled();
+
+      assert.dom(DRAWING).hasAttribute('viewBox', '-200 -100 1600 900');
+      assert.dom(OVERLAY).hasAttribute('viewBox', '-200 -100 1600 900');
+    });
+
+    test('other paths passed mid-pan stop it when the pointer lifts', async function (assert) {
+      const state = await setupState(TWO_PATHS, 'Pan');
+      const end = client(drawing(), 600, 350);
+      const p = await press([800, 450]);
+      assert.dom(canvas()).hasClass('cursor-grabbing');
+
+      state.paths = drawingOf('M0 0L5 5');
+      await settled();
+      await triggerEvent(drawing(), 'pointermove', pointer(end));
+      assert
+        .dom(DRAWING)
+        .hasAttribute('viewBox', '0 0 1600 900', 'the pan stops moving it');
+
+      await p.up();
+      assert.dom(canvas()).hasClass('cursor-grab');
+      assert.dom(canvas()).doesNotHaveClass('cursor-grabbing');
+      assert.deepEqual(edits, []);
+    });
+
+    test('undo and redo leave the view be', async function (assert) {
+      await setup();
+      await drag(...lShape());
+      await click('[aria-label="Pan"]');
+      await drag([600, 350], [800, 450]);
+
+      await click('[aria-label="Undo"]');
+      assert.strictEqual(paths().length, 0, 'the stroke is undone');
+      assert.dom(DRAWING).hasAttribute('viewBox', '-200 -100 1600 900');
+
+      await click('[aria-label="Redo"]');
+      assert.strictEqual(paths().length, 1, 'the stroke is redone');
+      assert.dom(DRAWING).hasAttribute('viewBox', '-200 -100 1600 900');
+    });
   });
 
   module('undo and redo', function () {
@@ -2627,7 +2767,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
      */
     async function setupRemote(
       given: readonly Path[],
-      tool?: 'Select' | 'Marker',
+      tool?: 'Select' | 'Pan' | 'Marker',
     ): Promise<RemotePaths> {
       readies = 0;
       let remote: RemotePaths | undefined;

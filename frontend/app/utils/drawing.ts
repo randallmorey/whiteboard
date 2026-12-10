@@ -5,10 +5,35 @@
 export const SVG_NS = 'http://www.w3.org/2000/svg';
 
 /**
- * The area every whiteboard shows, in drawing units.  Not stored, so paths
- * saved under one area mustn't be shown in another.
+ * An area of the drawing, in drawing units.
  */
-export const VIEW_BOX = '0 0 1600 900';
+export interface ViewBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * The area every whiteboard shows as it opens.  Panning moves it, but no view
+ * is stored, so every board opens on the same area, and its paths where
+ * they were drawn.
+ */
+export const DEFAULT_VIEW_BOX: Readonly<ViewBox> = {
+  x: 0,
+  y: 0,
+  width: 1600,
+  height: 900,
+};
+
+/**
+ * @param viewBox - the area
+ * @returns the attribute value, e.g. `0 0 1600 900`
+ */
+export function formatViewBox(viewBox: ViewBox): string {
+  const { x, y, width, height } = viewBox;
+  return `${x} ${y} ${width} ${height}`;
+}
 
 /**
  * Strokes use `currentColor`, colored by class, so they follow the theme and
