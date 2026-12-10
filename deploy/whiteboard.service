@@ -1,0 +1,27 @@
+[Unit]
+Description=Whiteboard
+After=network.target
+
+[Service]
+User=whiteboard
+Group=whiteboard
+WorkingDirectory=/opt/whiteboard
+Environment=NODE_ENV=production
+Environment=PORT=3000
+Environment=DATABASE_PATH=/var/lib/whiteboard/whiteboard.db
+ExecStart=/usr/bin/node dist/index.js
+Restart=always
+RestartSec=2
+
+# systemd creates /var/lib/whiteboard, owned by the user above, and keeps it.
+StateDirectory=whiteboard
+StateDirectoryMode=0750
+
+# Everything else is read-only to the server.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

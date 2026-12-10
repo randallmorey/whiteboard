@@ -1,0 +1,6 @@
+# deploy.sh replaces __SITE_ADDRESS__ with the site's host name, such as
+# 3-91-20-14.sslip.io, and Caddy gets a certificate for it.  WebSockets pass
+# through without further settings.
+__SITE_ADDRESS__ {
+	reverse_proxy localhost:3000
+}
