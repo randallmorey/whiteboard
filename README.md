@@ -13,6 +13,8 @@ view, edit and delete it.
 ## What it does
 
 - Draw with a marker. Strokes are smoothed when you finish them.
+- Pan around the board by dragging with the hand tool. Panning only moves your
+  own view, so others don't see it, and it isn't saved.
 - Select strokes, by clicking or by dragging a box, then move, scale, rotate or delete
   them, or change their color or width.
 - Undo and redo.

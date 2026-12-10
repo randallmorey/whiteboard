@@ -9,13 +9,15 @@ import pointerDrag from 'whiteboard-frontend/modifiers/pointer-drag';
 import chooseValue from 'whiteboard-frontend/modifiers/choose-value';
 import {
   COLORS,
+  DEFAULT_VIEW_BOX,
   SIZES,
   SVG_NS,
-  VIEW_BOX,
+  formatViewBox,
   type Path,
   type PathChanges,
   type StrokeColor,
   type StrokeWidth,
+  type ViewBox,
 } from 'whiteboard-frontend/utils/drawing';
 import {
   allNodes,
@@ -64,7 +66,7 @@ import { randomUuid } from 'whiteboard-frontend/utils/uuid';
 /**
  * What dragging on the canvas does.
  */
-type Tool = 'select' | 'marker';
+type Tool = 'select' | 'pan' | 'marker';
 
 /**
  * Screen px a smoothed stroke may stray from the drawn one, so smoothing
@@ -107,6 +109,13 @@ const TOOLS: ToolButton[] = [
     id: 'select',
     label: 'Select',
     iconPath: 'M6 3v16l4-4 2.75 6 2.25-1-2.75-5.75h5.25L6 3Z',
+  },
+  {
+    // Heroicons' `hand-raised`, as in ember-notes.
+    id: 'pan',
+    label: 'Pan',
+    iconPath:
+      'M10.05 4.575a1.575 1.575 0 1 0-3.15 0v3m3.15-3v-1.5a1.575 1.575 0 0 1 3.15 0v1.5m-3.15 0 .075 5.925m3.075.75V4.575m0 0a1.575 1.575 0 0 1 3.15 0V15M6.9 7.575a1.575 1.575 0 1 0-3.15 0v8.175a6.75 6.75 0 0 0 6.75 6.75h2.018a5.25 5.25 0 0 0 3.712-1.538l1.732-1.732a5.25 5.25 0 0 0 1.538-3.712l.003-2.024a.668.668 0 0 1 .198-.471 1.575 1.575 0 1 0-2.228-2.228 3.818 3.818 0 0 0-1.12 2.687M6.9 7.575V12m6.27 4.318A4.49 4.49 0 0 1 16.35 15m.002 0h-.002',
   },
   {
     // Heroicons has no felt-tip marker, so this is one in its style.
@@ -301,16 +310,19 @@ interface StrokeDrag {
 }
 
 /**
- * The drag in progress, and what it needs.  A move only counts as an edit if
- * something ends up elsewhere.  A marquee's `base` is what was selected
- * before (empty unless Shift was held), kept apart so the selection follows
+ * The drag in progress, and what it needs.  A pan keeps its start's screen
+ * matrix, as panning changes it.  A move only counts as an edit if something
+ * ends up elsewhere.  A marquee's `base` is what was selected before
+ * (empty unless Shift was held), kept apart so the selection follows
  * the marquee live without losing earlier paths.
  *
  * The select tool's gestures keep their `press`, as they only start once it's
- * a drag.  A marker's starts at once, as a click draws a dot.
+ * a drag.  A marker's starts at once, as a click draws a dot, and so does
+ * a pan's, as it never edits.
  */
 type Gesture =
   | StrokeDrag
+  | { tool: 'pan'; origin: Point; start: ViewBox; inverse: DOMMatrix }
   | {
       tool: 'move';
       press: Press;
@@ -348,7 +360,7 @@ function pressed(tool: Tool, current: Tool): string {
 }
 
 /**
- * Read fresh, as scrolling and resizing change it.
+ * Read fresh, as scrolling, resizing and panning all change it.
  *
  * @param svg - the rendered drawing
  * @returns the matrix from its coordinates to the screen's
@@ -638,8 +650,12 @@ interface Signature {
 }
 
 /**
- * An SVG whiteboard editor:  marker and select tools, with stroke
+ * An SVG whiteboard editor:  marker, select and pan tools, with stroke
  * color and size.
+ *
+ * Panning only moves the view (see `viewBox`), so it isn't an edit:
+ * it's never reported, undo leaves it be, and it stays as other `@paths` are
+ * drawn, as they're the same whiteboard.
  *
  * Shift extends the selection on every platform, as in most drawing apps:
  * Shift-click toggles, and a Shift-marquee adds.  Delete and Backspace delete
@@ -685,6 +701,17 @@ export default class WhiteboardEditor extends Component<Signature> {
    * The next stroke's width, in drawing units.
    */
   @tracked size: StrokeWidth = SIZES[1].width;
+
+  /**
+   * The area shown, in drawing units.  Panning moves it, and the overlay
+   * follows to stay aligned.
+   */
+  @tracked viewBox: ViewBox = { ...DEFAULT_VIEW_BOX };
+
+  /**
+   * For the grabbing cursor.
+   */
+  @tracked isPanning = false;
 
   /**
    * Backs `selections`.
@@ -926,10 +953,20 @@ export default class WhiteboardEditor extends Component<Signature> {
   }
 
   /**
+   * @returns the shown area, for both SVGs' `viewBox`
+   */
+  get viewBoxAttribute(): string {
+    return formatViewBox(this.viewBox);
+  }
+
+  /**
    * @returns a Tailwind cursor class for what dragging does
    */
   get cursorClass(): string {
     if (this.tool === 'marker') return 'cursor-crosshair';
+    if (this.tool === 'pan') {
+      return this.isPanning ? 'cursor-grabbing' : 'cursor-grab';
+    }
     // A transform cursor is set on the canvas (see `cursor`), and must win
     // over paths too.
     return this.boxCursor
@@ -1477,6 +1514,15 @@ export default class WhiteboardEditor extends Component<Signature> {
       const path = createPath(drawn);
       svg.append(path);
       this.gesture = { tool: 'marker', path, drawn, points: [point] };
+    } else if (this.tool === 'pan') {
+      const inverse = screenMatrix(svg).inverse();
+      this.gesture = {
+        tool: 'pan',
+        origin: toDrawing(event, inverse),
+        start: this.viewBox,
+        inverse,
+      };
+      this.isPanning = true;
     } else {
       const canvas = event.currentTarget;
       assert('The drag is on the canvas', canvas instanceof HTMLElement);
@@ -1486,8 +1532,9 @@ export default class WhiteboardEditor extends Component<Signature> {
   }
 
   /**
-   * Moves keep the grabbed point under the pointer.  A marquee selects live,
-   * on top of its base (see `startMarquee`), so it's clear what letting go
+   * Moves keep the grabbed point under the pointer, and so do pans,
+   * mapping it by the view they started from.  A marquee selects live, on top
+   * of its base (see `startMarquee`), so it's clear what letting go
    * leaves selected.  The select tool does nothing until the press becomes
    * a drag (see `isDragging`), so a click's drift neither moves anything nor
    * flashes a marquee.  Marker strokes are only smoothed when they end.
@@ -1505,6 +1552,14 @@ export default class WhiteboardEditor extends Component<Signature> {
       points.push(point);
       drawn.d += formatPath([{ type: 'L', values: [point.x, point.y] }]);
       path.setAttribute('d', drawn.d);
+    } else if (gesture.tool === 'pan') {
+      const { inverse, origin, start } = gesture;
+      const point = toDrawing(event, inverse);
+      this.viewBox = {
+        ...start,
+        x: start.x - (point.x - origin.x),
+        y: start.y - (point.y - origin.y),
+      };
     } else if (gesture.tool === 'move') {
       const { inverse, items, origin } = gesture;
       const point = toDrawing(event, inverse);
@@ -1542,6 +1597,7 @@ export default class WhiteboardEditor extends Component<Signature> {
     // Reset even with no gesture:  other paths passed mid-drag drop the gesture,
     // but the drag only ends when the pointer lifts.
     this.dragCursor = null;
+    this.isPanning = false;
     // A lifted mouse or pen still hovers, so the cursor can show what pressing
     // again would do; a finger, or a cancelled pointer, is gone.
     const { clientX, clientY, target, type, pointerType } = event;
@@ -1552,9 +1608,9 @@ export default class WhiteboardEditor extends Component<Signature> {
 
   /**
    * Reports only real changes:  a smoothed marker stroke, or a move, scale or
-   * rotate that moved something.  Clicks and marquees only change the view.
-   * However the drag ends, even by choosing a tool or deleting, what it
-   * showed is kept.
+   * rotate that moved something.  Clicks, marquees and pans only change
+   * the view.  However the drag ends, even by choosing a tool or deleting,
+   * what it showed is kept.
    */
   private endGesture(): void {
     const gesture = this.gesture;
@@ -1565,7 +1621,7 @@ export default class WhiteboardEditor extends Component<Signature> {
     } else if (gesture.tool === 'marquee') {
       this.marquee = null;
       this.showStyleOf(this.selections);
-    } else {
+    } else if (gesture.tool !== 'pan') {
       const moved = movedItems(gesture.items);
       // A turn back to the start undoes the pointer's drift, too.
       if (gesture.tool === 'rotate' && moved.length === 0) {
@@ -1796,7 +1852,7 @@ export default class WhiteboardEditor extends Component<Signature> {
           xmlns="http://www.w3.org/2000/svg"
           data-drawing
           class="absolute inset-0 size-full text-foreground"
-          viewBox={{VIEW_BOX}}
+          viewBox={{this.viewBoxAttribute}}
           {{this.mount @paths}}
           {{this.ready @onReady}}
         ></svg>
@@ -1807,7 +1863,7 @@ export default class WhiteboardEditor extends Component<Signature> {
           aria-hidden="true"
           data-overlay
           class="pointer-events-none absolute inset-0 size-full"
-          viewBox={{VIEW_BOX}}
+          viewBox={{this.viewBoxAttribute}}
         >
           {{! Keyed, so moves and marquees, which replace the selection on every
               pointer move, update these in place. }}
