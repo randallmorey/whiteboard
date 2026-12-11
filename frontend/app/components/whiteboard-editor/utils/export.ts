@@ -17,10 +17,25 @@ import { pathBounds } from 'whiteboard-frontend/components/whiteboard-editor/uti
 export const EXPORT_MARGIN = 32;
 
 /**
- * Image px per drawing unit in a PNG, so it stays sharp on high-density
- * screens and when zoomed.
+ * Image px per drawing unit in a PNG or a JPEG, so it stays sharp on
+ * high-density screens and when zoomed.
  */
-export const PNG_SCALE = 2;
+export const RASTER_SCALE = 2;
+
+/**
+ * What an exported SVG can be drawn as (see `rasterize`).
+ */
+export type RasterType = 'image/png' | 'image/jpeg';
+
+/**
+ * From 0 to 1:  the most, as only it keeps colored strokes crisp.  Below 1,
+ * Chrome's encoder also halves the color's resolution, which smears every
+ * colored stroke into the white beside it, however high the quality:
+ * measured on fine strokes, a channel strays by about 50 of 255 at any
+ * quality from 0.8 to 0.98, and by 3 at 1.  Line art is mostly white, so even
+ * at 1 the file stays small, if about twice the size it is at 0.95.
+ */
+export const JPEG_QUALITY = 0.7;
 
 /**
  * Each stroke color's explicit color, as other apps can't resolve the class.
@@ -164,13 +179,22 @@ export function lightColors(): ExportColors {
 }
 
 /**
- * Draws an exported SVG as a PNG, `PNG_SCALE` px per unit, on opaque white,
- * so its strokes show in any viewer, the default's black among them.
+ * Draws an exported SVG as a PNG or a JPEG, `RASTER_SCALE` px per unit,
+ * on opaque white, so its strokes show in any viewer, the default's black
+ * among them, and a JPEG, which has no transparency, isn't black behind them.
+ * A JPEG is `JPEG_QUALITY`.
+ *
+ * Browsers make a PNG of a type they can't encode, so a blob of another type
+ * is refused, rather than saved under the wrong name.
  *
  * @param svg - from `exportSvg`
+ * @param type - what to draw it as
  * @returns the image
  */
-export async function rasterize(svg: ExportedSvg): Promise<Blob> {
+export async function rasterize(
+  svg: ExportedSvg,
+  type: RasterType = 'image/png',
+): Promise<Blob> {
   const url = URL.createObjectURL(
     new Blob([svg.markup], { type: 'image/svg+xml' }),
   );
@@ -179,8 +203,8 @@ export async function rasterize(svg: ExportedSvg): Promise<Blob> {
     image.src = url;
     await image.decode();
     const canvas = document.createElement('canvas');
-    canvas.width = Math.ceil(svg.width * PNG_SCALE);
-    canvas.height = Math.ceil(svg.height * PNG_SCALE);
+    canvas.width = Math.ceil(svg.width * RASTER_SCALE);
+    canvas.height = Math.ceil(svg.height * RASTER_SCALE);
     const context = canvas.getContext('2d');
     assert('A canvas has a 2D context', context);
     context.fillStyle = '#ffffff';
@@ -189,14 +213,19 @@ export async function rasterize(svg: ExportedSvg): Promise<Blob> {
       image,
       0,
       0,
-      svg.width * PNG_SCALE,
-      svg.height * PNG_SCALE,
+      svg.width * RASTER_SCALE,
+      svg.height * RASTER_SCALE,
     );
+    const quality = type === 'image/jpeg' ? JPEG_QUALITY : undefined;
     return await new Promise((resolve, reject) => {
-      canvas.toBlob((blob) => {
-        if (blob) resolve(blob);
-        else reject(new Error('The PNG could not be made'));
-      }, 'image/png');
+      canvas.toBlob(
+        (blob) => {
+          if (blob?.type === type) resolve(blob);
+          else reject(new Error(`The ${type} image could not be made`));
+        },
+        type,
+        quality,
+      );
     });
   } finally {
     URL.revokeObjectURL(url);

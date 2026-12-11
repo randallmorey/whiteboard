@@ -163,7 +163,15 @@ const CHEVRON_ICON_PATH = 'm19.5 8.25-7.5 7.5-7.5-7.5';
 /**
  * What a drawing exports as.
  */
-type ExportFormat = 'svg' | 'png';
+type ExportFormat = 'svg' | 'png' | 'jpeg';
+
+/**
+ * Each image format's type, and the file it's saved as.
+ */
+const RASTERS = {
+  png: { type: 'image/png', filename: 'whiteboard.png' },
+  jpeg: { type: 'image/jpeg', filename: 'whiteboard.jpg' },
+} as const;
 
 /**
  * How many edits undo reaches back, as in ProseMirror's history.
@@ -707,8 +715,8 @@ interface Signature {
  * the selection changes, and its angle is never saved.  Both rewrite path
  * data (see `mapNodes`), leaving stroke widths alone.
  *
- * The export menu downloads the whole drawing as an SVG or a PNG, framed by
- * its paths, in light mode's colors (see `exportAs`).
+ * The export menu downloads the whole drawing as an SVG, a PNG or a JPEG,
+ * framed by its paths, in light mode's colors (see `exportAs`).
  *
  * The live SVG element is the source of truth, edited in place so strokes
  * needn't re-render on every move; tracked state is only for the UI around it.
@@ -1111,8 +1119,8 @@ export default class WhiteboardEditor extends Component<Signature> {
   /**
    * Downloads the whole drawing, whatever is selected or panned to, framed by
    * its paths (see `exportSvg`), in light mode's colors (see `lightColors`).
-   * A PNG is drawn from the SVG (see `rasterize`).  Its menu item also
-   * closes the menu.
+   * A PNG or a JPEG is drawn from the SVG (see `rasterize`).  Its menu item
+   * also closes the menu.
    *
    * @param format - what to export as
    */
@@ -1127,8 +1135,9 @@ export default class WhiteboardEditor extends Component<Signature> {
       const blob = new Blob([svg.markup], { type: 'image/svg+xml' });
       this.downloads.start(blob, 'whiteboard.svg');
     } else {
-      const png = await waitForPromise(rasterize(svg));
-      this.downloads.start(png, 'whiteboard.png');
+      const { type, filename } = RASTERS[format];
+      const image = await waitForPromise(rasterize(svg, type));
+      this.downloads.start(image, filename);
     }
   }
 
@@ -1972,6 +1981,13 @@ export default class WhiteboardEditor extends Component<Signature> {
                 disabled={{this.cannotExport}}
                 {{on "click" (fn this.exportAs "png")}}
               >PNG</button>
+              <button
+                type="button"
+                popovertarget={{menuId}}
+                popovertargetaction="hide"
+                disabled={{this.cannotExport}}
+                {{on "click" (fn this.exportAs "jpeg")}}
+              >JPEG</button>
             </div>
           </div>
         {{/let}}

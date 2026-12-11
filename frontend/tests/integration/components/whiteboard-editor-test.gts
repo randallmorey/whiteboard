@@ -45,7 +45,7 @@ import {
   type PathChanges,
 } from 'whiteboard-frontend/utils/drawing';
 import {
-  PNG_SCALE,
+  RASTER_SCALE,
   lightColors,
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/export';
 import DownloadsService from 'whiteboard-frontend/services/downloads';
@@ -3041,7 +3041,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
      * @param format - its label
      * @returns the menu's item
      */
-    function item(format: 'SVG' | 'PNG'): HTMLButtonElement {
+    function item(format: 'SVG' | 'PNG' | 'JPEG'): HTMLButtonElement {
       return present(
         [...menu().querySelectorAll('button')].find(
           (button) => button.textContent.trim() === format,
@@ -3055,7 +3055,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
      *
      * @param format - its label
      */
-    async function exportAs(format: 'SVG' | 'PNG'): Promise<void> {
+    async function exportAs(format: 'SVG' | 'PNG' | 'JPEG'): Promise<void> {
       await click(exportButton());
       await click(item(format));
     }
@@ -3105,7 +3105,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       assert.notStrictEqual(button.getAttribute('popovertarget'), '');
     });
 
-    test('it opens a menu of SVG and PNG, under the button', async function (assert) {
+    test('it opens a menu of SVG, PNG and JPEG, under the button', async function (assert) {
       await setup(TWO_PATHS);
       assert.false(menu().matches(':popover-open'));
 
@@ -3115,7 +3115,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
         [...menu().querySelectorAll('button')].map((button) =>
           button.textContent.trim(),
         ),
-        ['SVG', 'PNG'],
+        ['SVG', 'PNG', 'JPEG'],
       );
       const below = exportButton().getBoundingClientRect();
       const shown = menu().getBoundingClientRect();
@@ -3259,7 +3259,20 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       const bitmap = await createImageBitmap(present(started, 'a PNG').blob);
       // The SVG would be 172 by 270, as strokes reach x 96 to 204 and
       // y 96 to 302.
-      assert.strictEqual(PNG_SCALE, 2);
+      assert.strictEqual(RASTER_SCALE, 2);
+      assert.deepEqual([bitmap.width, bitmap.height], [344, 540]);
+    });
+
+    test('JPEG exports the drawing at twice its size', async function (assert) {
+      await setup(TWO_PATHS);
+
+      await exportAs('JPEG');
+      assert.false(menu().matches(':popover-open'), 'choosing closes it');
+      const [started] = downloads.started;
+      assert.strictEqual(downloads.started.length, 1);
+      assert.strictEqual(started?.filename, 'whiteboard.jpg');
+      assert.strictEqual(started?.blob.type, 'image/jpeg');
+      const bitmap = await createImageBitmap(present(started, 'a JPEG').blob);
       assert.deepEqual([bitmap.width, bitmap.height], [344, 540]);
     });
   });
