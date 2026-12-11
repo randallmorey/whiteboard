@@ -2,7 +2,7 @@ import { module, test } from 'qunit';
 import { COLORS, type Path } from 'whiteboard-frontend/utils/drawing';
 import {
   EXPORT_MARGIN,
-  PNG_SCALE,
+  RASTER_SCALE,
   exportBounds,
   exportSvg,
   lightColors,
@@ -222,41 +222,98 @@ module('Unit | Utility | export', function () {
   });
 
   module('rasterize', function () {
-    test(`it draws the SVG at ${PNG_SCALE}×, on white`, async function (assert) {
+    /**
+     * @param image - a PNG or a JPEG
+     * @returns its size, and each pixel's channels, by image px
+     */
+    async function pixels(image: Blob): Promise<{
+      width: number;
+      height: number;
+      at: (x: number, y: number) => number[];
+    }> {
+      const bitmap = await createImageBitmap(image);
+      const { width, height } = bitmap;
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const context = canvas.getContext('2d');
+      if (!context) throw new Error('Expected a 2D context');
+      context.drawImage(bitmap, 0, 0);
+      const { data } = context.getImageData(0, 0, width, height);
+      /**
+       * @param x - in image px
+       * @param y - in image px
+       * @returns the pixel's channels
+       */
+      const at = (x: number, y: number) => {
+        const start = (y * width + x) * 4;
+        return [...data.subarray(start, start + 4)];
+      };
+      return { width, height, at };
+    }
+
+    test(`it draws the SVG at ${RASTER_SCALE}×, on white`, async function (assert) {
       const svg = exportSvg(
         [pathOf('M100 100L200 100', { strokeWidth: 8 })],
         COLORS_BY_CLASS,
       );
       const png = await rasterize(svg);
-      const bitmap = await createImageBitmap(png);
-      const canvas = document.createElement('canvas');
-      canvas.width = bitmap.width;
-      canvas.height = bitmap.height;
-      const context = canvas.getContext('2d');
-      if (!context) throw new Error('Expected a 2D context');
-      context.drawImage(bitmap, 0, 0);
+      const { width, height, at } = await pixels(png);
       // The image starts at the bounds' corner, (64, 64).
       /**
        * @param x - in drawing units
        * @param y - in drawing units
        * @returns the pixel there
        */
-      const at = (x: number, y: number) => [
-        ...context.getImageData(
-          (x - 64) * PNG_SCALE,
-          (y - 64) * PNG_SCALE,
-          1,
-          1,
-        ).data,
-      ];
+      const unit = (x: number, y: number) =>
+        at((x - 64) * RASTER_SCALE, (y - 64) * RASTER_SCALE);
 
       assert.strictEqual(png.type, 'image/png');
       assert.deepEqual(
-        [bitmap.width, bitmap.height],
-        [svg.width * PNG_SCALE, svg.height * PNG_SCALE],
+        [width, height],
+        [svg.width * RASTER_SCALE, svg.height * RASTER_SCALE],
       );
-      assert.deepEqual(at(64, 64), [255, 255, 255, 255], 'the margin is white');
-      assert.deepEqual(at(150, 100), [0, 0, 0, 255], 'the stroke is black');
+      assert.deepEqual(
+        unit(64, 64),
+        [255, 255, 255, 255],
+        'the margin is white',
+      );
+      assert.deepEqual(unit(150, 100), [0, 0, 0, 255], 'the stroke is black');
+    });
+
+    test('a JPEG is the same size, on white, and as crisp as the PNG', async function (assert) {
+      // Fine and medium strokes in every color, where blurring shows most.
+      const svg = exportSvg(
+        COLORS.map(({ stroke }, index) =>
+          pathOf(`M100 ${100 + index * 20}L300 ${110 + index * 20}`, {
+            strokeColor: stroke,
+            strokeWidth: index % 2 ? 4 : 2,
+          }),
+        ),
+        COLORS_BY_CLASS,
+      );
+      const jpeg = await rasterize(svg, 'image/jpeg');
+      const png = await pixels(await rasterize(svg));
+      const { width, height, at } = await pixels(jpeg);
+      let worst = 0;
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          const ours = at(x, y);
+          const lossless = png.at(x, y);
+          for (let channel = 0; channel < 3; channel++) {
+            worst = Math.max(
+              worst,
+              Math.abs((ours[channel] ?? 0) - (lossless[channel] ?? 0)),
+            );
+          }
+        }
+      }
+
+      assert.strictEqual(jpeg.type, 'image/jpeg');
+      assert.deepEqual([width, height], [png.width, png.height]);
+      assert.deepEqual(at(0, 0), [255, 255, 255, 255], 'the margin is white');
+      // Below quality 1, colors smear by about 50.
+      assert.true(worst <= 8, `no channel strays by more than 8; ${worst} did`);
     });
   });
 });
