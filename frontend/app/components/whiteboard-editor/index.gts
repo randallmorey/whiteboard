@@ -1792,17 +1792,96 @@ export default class WhiteboardEditor extends Component<Signature> {
       <div
         role="toolbar"
         aria-label="Drawing tools"
-        class="flex items-center divide-x divide-default-200 border-b border-default-200 p-3"
+        class="overflow-clip border-b border-default-200 p-3"
       >
-        <div class="flex gap-1.5 px-3 first:pl-0">
-          {{#each TOOLS as |tool|}}
+        {{! On a narrow screen the groups wrap.  Each starts with a divider
+            and a padding, the first's and the export menu's clear.  The
+            groups' row starts that far before the clipped toolbar's padding,
+            so the group that starts each line hides its divider and lines up
+            with the rest.  It ends a padding past the toolbar's, so the group
+            that ends each line takes no more room than its controls, and
+            the export menu ends at the toolbar's padding. }}
+        <div
+          class="-ms-[calc(--spacing(3)+1px)] -me-3 flex flex-wrap items-center gap-y-3"
+        >
+          <div class="flex gap-1.5 border-s border-transparent px-3">
+            {{#each TOOLS as |tool|}}
+              <button
+                type="button"
+                aria-label={{tool.label}}
+                title={{tool.label}}
+                aria-pressed={{pressed tool.id this.tool}}
+                class="flex h-12 w-12 cursor-pointer items-center justify-center rounded-md text-default-500 transition-colors hover:bg-default-100 hover:text-primary-600 active:bg-primary-50 active:text-primary-700 aria-pressed:bg-primary-50 aria-pressed:text-primary-700"
+                {{on "click" (fn this.selectTool tool.id)}}
+              >
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  aria-hidden="true"
+                  class="h-7.5 w-7.5"
+                >
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    d={{tool.iconPath}}
+                  />
+                </svg>
+              </button>
+            {{/each}}
+          </div>
+
+          <div class="flex gap-1.5 border-s border-default-200 px-3">
+            {{! A customizable select's button only shows the chosen option; it
+              isn't a second control. }}
+            {{! template-lint-disable no-nested-interactive }}
+            <select
+              class="drawing-select"
+              aria-label="Color"
+              title="Color"
+              {{on "change" this.onColorChange}}
+              {{chooseValue this.color}}
+            >
+              <button type="button"><selectedcontent></selectedcontent></button>
+              {{#each COLORS as |color|}}
+                <option value={{color.stroke}}>
+                  <span class="block size-6 rounded-sm {{color.swatch}}"></span>
+                  <span class="sr-only">{{color.label}}</span>
+                </option>
+              {{/each}}
+            </select>
+
+            <select
+              class="drawing-select"
+              aria-label="Size"
+              title="Size"
+              {{on "change" this.onSizeChange}}
+              {{chooseValue this.size}}
+            >
+              <button type="button"><selectedcontent></selectedcontent></button>
+              {{#each SIZES as |size|}}
+                <option value={{size.width}}>
+                  <span class="flex size-6 items-center justify-center">
+                    <span
+                      class="block rounded-full bg-current {{size.dot}}"
+                    ></span>
+                  </span>
+                  <span class="sr-only">{{size.label}}</span>
+                </option>
+              {{/each}}
+            </select>
+          </div>
+
+          <div class="flex gap-1.5 border-s border-default-200 px-3">
             <button
               type="button"
-              aria-label={{tool.label}}
-              title={{tool.label}}
-              aria-pressed={{pressed tool.id this.tool}}
-              class="flex h-12 w-12 cursor-pointer items-center justify-center rounded-md text-default-500 transition-colors hover:bg-default-100 hover:text-primary-600 active:bg-primary-50 active:text-primary-700 aria-pressed:bg-primary-50 aria-pressed:text-primary-700"
-              {{on "click" (fn this.selectTool tool.id)}}
+              aria-label="Delete selected paths"
+              title="Delete selected paths"
+              disabled={{this.nothingSelected}}
+              class="flex h-12 w-12 cursor-pointer items-center justify-center rounded-md text-default-500 transition-colors hover:bg-default-100 hover:text-danger-600 active:bg-danger-50 active:text-danger-700 disabled:cursor-default disabled:bg-transparent disabled:text-default-300"
+              {{on "click" this.deleteSelection}}
             >
               <svg
                 xmlns="http://www.w3.org/2000/svg"
@@ -1816,203 +1895,135 @@ export default class WhiteboardEditor extends Component<Signature> {
                 <path
                   stroke-linecap="round"
                   stroke-linejoin="round"
-                  d={{tool.iconPath}}
+                  d={{DELETE_ICON_PATH}}
                 />
               </svg>
             </button>
-          {{/each}}
-        </div>
+          </div>
 
-        <div class="flex gap-1.5 px-3">
-          {{! A customizable select's button only shows the chosen option; it
-              isn't a second control. }}
-          {{! template-lint-disable no-nested-interactive }}
-          <select
-            class="drawing-select"
-            aria-label="Color"
-            title="Color"
-            {{on "change" this.onColorChange}}
-            {{chooseValue this.color}}
-          >
-            <button type="button"><selectedcontent></selectedcontent></button>
-            {{#each COLORS as |color|}}
-              <option value={{color.stroke}}>
-                <span class="block size-6 rounded-sm {{color.swatch}}"></span>
-                <span class="sr-only">{{color.label}}</span>
-              </option>
-            {{/each}}
-          </select>
-
-          <select
-            class="drawing-select"
-            aria-label="Size"
-            title="Size"
-            {{on "change" this.onSizeChange}}
-            {{chooseValue this.size}}
-          >
-            <button type="button"><selectedcontent></selectedcontent></button>
-            {{#each SIZES as |size|}}
-              <option value={{size.width}}>
-                <span class="flex size-6 items-center justify-center">
-                  <span
-                    class="block rounded-full bg-current {{size.dot}}"
-                  ></span>
-                </span>
-                <span class="sr-only">{{size.label}}</span>
-              </option>
-            {{/each}}
-          </select>
-        </div>
-
-        <div class="flex gap-1.5 px-3">
-          <button
-            type="button"
-            aria-label="Delete selected paths"
-            title="Delete selected paths"
-            disabled={{this.nothingSelected}}
-            class="flex h-12 w-12 cursor-pointer items-center justify-center rounded-md text-default-500 transition-colors hover:bg-default-100 hover:text-danger-600 active:bg-danger-50 active:text-danger-700 disabled:cursor-default disabled:bg-transparent disabled:text-default-300"
-            {{on "click" this.deleteSelection}}
-          >
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.5"
-              aria-hidden="true"
-              class="h-7.5 w-7.5"
+          <div class="flex gap-1.5 border-s border-default-200 px-3">
+            <button
+              type="button"
+              aria-label="Undo"
+              title="Undo"
+              aria-keyshortcuts={{UNDO_KEYS}}
+              disabled={{this.cannotUndo}}
+              class="flex h-12 w-12 cursor-pointer items-center justify-center rounded-md text-default-500 transition-colors hover:bg-default-100 hover:text-primary-600 active:bg-primary-50 active:text-primary-700 disabled:cursor-default disabled:bg-transparent disabled:text-default-300"
+              {{on "click" this.undo}}
             >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                d={{DELETE_ICON_PATH}}
-              />
-            </svg>
-          </button>
-        </div>
-
-        {{! No divider after, as the export menu is apart, on the right. }}
-        <div class="flex gap-1.5 border-e-0 px-3">
-          <button
-            type="button"
-            aria-label="Undo"
-            title="Undo"
-            aria-keyshortcuts={{UNDO_KEYS}}
-            disabled={{this.cannotUndo}}
-            class="flex h-12 w-12 cursor-pointer items-center justify-center rounded-md text-default-500 transition-colors hover:bg-default-100 hover:text-primary-600 active:bg-primary-50 active:text-primary-700 disabled:cursor-default disabled:bg-transparent disabled:text-default-300"
-            {{on "click" this.undo}}
-          >
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.5"
-              aria-hidden="true"
-              class="h-7.5 w-7.5"
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.5"
+                aria-hidden="true"
+                class="h-7.5 w-7.5"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  d={{UNDO_ICON_PATH}}
+                />
+              </svg>
+            </button>
+            <button
+              type="button"
+              aria-label="Redo"
+              title="Redo"
+              aria-keyshortcuts={{REDO_KEYS}}
+              disabled={{this.cannotRedo}}
+              class="flex h-12 w-12 cursor-pointer items-center justify-center rounded-md text-default-500 transition-colors hover:bg-default-100 hover:text-primary-600 active:bg-primary-50 active:text-primary-700 disabled:cursor-default disabled:bg-transparent disabled:text-default-300"
+              {{on "click" this.redo}}
             >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                d={{UNDO_ICON_PATH}}
-              />
-            </svg>
-          </button>
-          <button
-            type="button"
-            aria-label="Redo"
-            title="Redo"
-            aria-keyshortcuts={{REDO_KEYS}}
-            disabled={{this.cannotRedo}}
-            class="flex h-12 w-12 cursor-pointer items-center justify-center rounded-md text-default-500 transition-colors hover:bg-default-100 hover:text-primary-600 active:bg-primary-50 active:text-primary-700 disabled:cursor-default disabled:bg-transparent disabled:text-default-300"
-            {{on "click" this.redo}}
-          >
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.5"
-              aria-hidden="true"
-              class="h-7.5 w-7.5"
-            >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                d={{REDO_ICON_PATH}}
-              />
-            </svg>
-          </button>
-        </div>
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.5"
+                aria-hidden="true"
+                class="h-7.5 w-7.5"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  d={{REDO_ICON_PATH}}
+                />
+              </svg>
+            </button>
+          </div>
 
-        {{! A button and a popover rather than a select, as choosing a format
+          {{! A button and a popover rather than a select, as choosing a format
             acts at once and leaves nothing chosen.  Each item closes the
             popover as it exports. }}
-        {{#let (uniqueId) as |menuId|}}
-          <div class="ml-auto flex px-3">
-            <button
-              type="button"
-              class="drawing-menu-button"
-              popovertarget={{menuId}}
-              disabled={{this.cannotExport}}
-            >
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.5"
-                aria-hidden="true"
-                class="h-7.5 w-7.5"
+          {{#let (uniqueId) as |menuId|}}
+            {{! No divider, as it's apart, on the right. }}
+            <div class="ml-auto flex border-s border-transparent px-3">
+              <button
+                type="button"
+                class="drawing-menu-button"
+                popovertarget={{menuId}}
+                disabled={{this.cannotExport}}
               >
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  d={{EXPORT_ICON_PATH}}
-                />
-              </svg>
-              Export…
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.5"
-                aria-hidden="true"
-                class="drawing-menu-chevron h-6 w-6"
-              >
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  d={{CHEVRON_ICON_PATH}}
-                />
-              </svg>
-            </button>
-            <div id={{menuId}} popover class="drawing-menu">
-              <button
-                type="button"
-                popovertarget={{menuId}}
-                popovertargetaction="hide"
-                disabled={{this.cannotExport}}
-                {{on "click" (fn this.exportAs "svg")}}
-              >SVG</button>
-              <button
-                type="button"
-                popovertarget={{menuId}}
-                popovertargetaction="hide"
-                disabled={{this.cannotExport}}
-                {{on "click" (fn this.exportAs "png")}}
-              >PNG</button>
-              <button
-                type="button"
-                popovertarget={{menuId}}
-                popovertargetaction="hide"
-                disabled={{this.cannotExport}}
-                {{on "click" (fn this.exportAs "jpeg")}}
-              >JPEG</button>
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  aria-hidden="true"
+                  class="h-7.5 w-7.5"
+                >
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    d={{EXPORT_ICON_PATH}}
+                  />
+                </svg>
+                Export
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  aria-hidden="true"
+                  class="drawing-menu-chevron h-6 w-6"
+                >
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    d={{CHEVRON_ICON_PATH}}
+                  />
+                </svg>
+              </button>
+              <div id={{menuId}} popover class="drawing-menu">
+                <button
+                  type="button"
+                  popovertarget={{menuId}}
+                  popovertargetaction="hide"
+                  disabled={{this.cannotExport}}
+                  {{on "click" (fn this.exportAs "svg")}}
+                >SVG</button>
+                <button
+                  type="button"
+                  popovertarget={{menuId}}
+                  popovertargetaction="hide"
+                  disabled={{this.cannotExport}}
+                  {{on "click" (fn this.exportAs "png")}}
+                >PNG</button>
+                <button
+                  type="button"
+                  popovertarget={{menuId}}
+                  popovertargetaction="hide"
+                  disabled={{this.cannotExport}}
+                  {{on "click" (fn this.exportAs "jpeg")}}
+                >JPEG</button>
+              </div>
             </div>
-          </div>
-        {{/let}}
+          {{/let}}
+        </div>
       </div>
 
       {{! touch-none keeps touch drags drawing, not scrolling.  An application,
