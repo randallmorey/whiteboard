@@ -28,12 +28,11 @@ export const RASTER_SCALE = 2;
 export type RasterType = 'image/png' | 'image/jpeg';
 
 /**
- * From 0 to 1:  the most, as only it keeps colored strokes crisp.  Below 1,
- * Chrome's encoder also halves the color's resolution, which smears every
- * colored stroke into the white beside it, however high the quality:
- * measured on fine strokes, a channel strays by about 50 of 255 at any
- * quality from 0.8 to 0.98, and by 3 at 1.  Line art is mostly white, so even
- * at 1 the file stays small, if about twice the size it is at 0.95.
+ * From 0 to 1, trading crisp color for size.  Below 1, Chrome's encoder also
+ * halves the color's resolution, which smears colored strokes into the white
+ * beside them, however high the quality:  measured on fine strokes, a channel
+ * strays by up to about 130 of 255 at 0.7, 85 at 0.95, and 3 at 1.  But 1
+ * made files too large, about four times what they are at 0.7.
  */
 export const JPEG_QUALITY = 0.7;
 
