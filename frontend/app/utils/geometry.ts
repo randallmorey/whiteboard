@@ -66,16 +66,19 @@ export function segmentIntersectsRect(a: Point, b: Point, rect: Rect): boolean {
 }
 
 /**
- * Edges count as inside.  A lone point counts, as it renders as a dot.
+ * Edges count as inside, so rectangles that only touch, or one with no area,
+ * still intersect.
  *
- * @param points - in order
- * @param rect - the rectangle
+ * @param a - a rectangle
+ * @param b - another
  * @returns whether they share any point
  */
-export function polylineIntersectsRect(points: Point[], rect: Rect): boolean {
-  // The first point pairs with itself, so a lone point counts.
-  return points.some((point, index) =>
-    segmentIntersectsRect(points[index - 1] ?? point, point, rect),
+export function rectsIntersect(a: Rect, b: Rect): boolean {
+  return (
+    a.x <= b.x + b.width &&
+    b.x <= a.x + a.width &&
+    a.y <= b.y + b.height &&
+    b.y <= a.y + a.height
   );
 }
 

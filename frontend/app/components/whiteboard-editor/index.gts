@@ -30,11 +30,14 @@ import {
   type Point,
   type Shape,
 } from 'whiteboard-frontend/utils/path-data';
-import { pathBounds } from 'whiteboard-frontend/components/whiteboard-editor/utils/path-geometry';
+import {
+  pathBounds,
+  shapeIntersectsRect,
+} from 'whiteboard-frontend/components/whiteboard-editor/utils/path-geometry';
 import { smoothPath } from 'whiteboard-frontend/components/whiteboard-editor/utils/smooth-path';
 import {
-  polylineIntersectsRect,
   rectFromPoints,
+  rectsIntersect,
   rotationAbout,
   translation,
   unionRects,
@@ -86,11 +89,12 @@ type Tool = 'select' | 'pan' | 'marker';
 const SIMPLIFY_TOLERANCE_PX = 6;
 
 /**
- * Screen px between the samples a path is tested against the marquee by,
- * so it's selected by its stroke, not its bounds, without curve math.  At 2px
- * a curve can't visibly stray from them.
+ * Screen px a curve may be off by when tested against the marquee
+ * (see `cubicIntersectsRect`), which tests a path by its stroke,
+ * not its bounds.  A quarter pixel is past seeing, and costs little,
+ * as curves are only halved near the marquee's edges.
  */
-const MARQUEE_SAMPLE_PX = 2;
+const MARQUEE_TOLERANCE_PX = 0.25;
 
 /**
  * Screen px the select tool's press must travel to become a drag.  A click
@@ -282,12 +286,22 @@ interface TransformItem {
 }
 
 /**
- * Points sample the stroke, found once, when the marquee starts:
- * nothing moves them meanwhile, and finding them on every move would be slow.
+ * A path's shape and bounds, for testing it against a marquee.
+ */
+interface MarqueeGeometry {
+  shape: Shape;
+  bounds: Rect;
+}
+
+/**
+ * A path a marquee may select.  `geometry` is found from its data the first
+ * time a move tests it, not as the marquee starts, so a press stays quick
+ * however long the strokes.  It's kept from then on, as nothing changes it
+ * meanwhile (see `touchesMarquee`).
  */
 interface MarqueeCandidate {
   selection: Selection;
-  points: Point[];
+  geometry?: MarqueeGeometry;
 }
 
 /**
@@ -562,23 +576,32 @@ function movedItems(items: TransformItem[]): TransformItem[] {
 }
 
 /**
- * The end is always included, so a short path or a dot can still be selected.
+ * Works from the path's data, not the DOM, which would measure its
+ * stroke synchronously.  Paths are drawn in drawing coordinates, with no
+ * `transform`, so the data meets the marquee as it is.  Bounds go first,
+ * so on most moves most paths cost one comparison; only those whose bounds
+ * the marquee meets are tested by their stroke (see `shapeIntersectsRect`).
  *
- * @param path - a rendered path
- * @param pxPerUnit - screen px per drawing unit
- * @returns a polyline sampled every `MARQUEE_SAMPLE_PX` on screen,
- *          in drawing coordinates
+ * @param candidate - a path a marquee may select, which keeps its
+ *                    geometry once found
+ * @param marquee - in drawing coordinates
+ * @param tolerance - drawing units a curve may be off by
+ * @returns whether its stroke touches the marquee
  */
-function samplePath(path: SVGPathElement, pxPerUnit: number): Point[] {
-  const step = MARQUEE_SAMPLE_PX / pxPerUnit;
-  const length = path.getTotalLength();
-  const lengths: number[] = [];
-  for (let at = 0; at < length; at += step) lengths.push(at);
-  lengths.push(length);
-  return lengths.map((at) => {
-    const { x, y } = path.getPointAtLength(at);
-    return { x, y };
-  });
+function touchesMarquee(
+  candidate: MarqueeCandidate,
+  marquee: Rect,
+  tolerance: number,
+): boolean {
+  if (!candidate.geometry) {
+    const shape = parseShape(candidate.selection.d);
+    candidate.geometry = { shape, bounds: pathBounds(shape) };
+  }
+  const { shape, bounds } = candidate.geometry;
+  return (
+    rectsIntersect(bounds, marquee) &&
+    shapeIntersectsRect(shape, marquee, tolerance)
+  );
 }
 
 /**
@@ -1522,18 +1545,15 @@ export default class WhiteboardEditor extends Component<Signature> {
   private startMarquee(event: PointerEvent, svg: SVGSVGElement): void {
     const base = event.shiftKey ? this.selections : [];
     this.selections = base;
-    const matrix = screenMatrix(svg);
-    // Base paths aren't sampled, as they stay selected anyway.
+    // Base paths aren't candidates, as they stay selected anyway.  Nothing is
+    // measured yet (see `MarqueeCandidate`).
     const candidates = [...svg.querySelectorAll('path')]
       .filter((path) => !base.some((selection) => selection.path === path))
-      .map((path) => ({
-        selection: selectPath(path),
-        points: samplePath(path, matrix.a),
-      }));
+      .map((path) => ({ selection: selectPath(path) }));
     this.gesture = {
       tool: 'marquee',
       press: pressAt(event),
-      origin: toDrawing(event, matrix.inverse()),
+      origin: toDrawing(event, screenMatrix(svg).inverse()),
       candidates,
       base,
     };
@@ -1666,13 +1686,15 @@ export default class WhiteboardEditor extends Component<Signature> {
       this.rotateTo(gesture, event, event.shiftKey);
     } else {
       const { base, candidates, origin } = gesture;
-      const point = toDrawing(event, screenMatrix(this.drawing).inverse());
+      const matrix = screenMatrix(this.drawing);
+      const point = toDrawing(event, matrix.inverse());
       const marquee = rectFromPoints(origin, point);
+      const tolerance = MARQUEE_TOLERANCE_PX / matrix.a;
       this.marquee = marquee;
       this.selections = [
         ...base,
         ...candidates
-          .filter(({ points }) => polylineIntersectsRect(points, marquee))
+          .filter((candidate) => touchesMarquee(candidate, marquee, tolerance))
           .map(({ selection }) => selection),
       ];
     }

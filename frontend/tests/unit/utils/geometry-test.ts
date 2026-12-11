@@ -4,8 +4,8 @@ import {
   boundsOfPoints,
   distanceToSegment,
   multiplyMatrices,
-  polylineIntersectsRect,
   rectFromPoints,
+  rectsIntersect,
   rotationAbout,
   scalingAbout,
   segmentIntersectsRect,
@@ -102,37 +102,30 @@ module('Unit | Utility | geometry', function () {
     });
   });
 
-  module('polylineIntersectsRect', function () {
-    test('an empty polyline does not intersect', function (assert) {
-      assert.false(polylineIntersectsRect([], RECT));
+  module('rectsIntersect', function () {
+    test('overlapping or nested rectangles intersect', function (assert) {
+      assert.true(
+        rectsIntersect(RECT, { x: 15, y: 15, width: 10, height: 10 }),
+      );
+      assert.true(rectsIntersect(RECT, { x: 12, y: 12, width: 2, height: 2 }));
+      assert.true(rectsIntersect({ x: 0, y: 0, width: 30, height: 30 }, RECT));
     });
 
-    test('a single point intersects only inside', function (assert) {
-      assert.true(polylineIntersectsRect([{ x: 15, y: 15 }], RECT));
-      assert.false(polylineIntersectsRect([{ x: 5, y: 15 }], RECT));
+    test('rectangles touching at an edge or corner intersect', function (assert) {
+      assert.true(rectsIntersect(RECT, { x: 20, y: 12, width: 5, height: 5 }));
+      assert.true(rectsIntersect(RECT, { x: 0, y: 0, width: 10, height: 10 }));
     });
 
-    test('a polyline intersects if any segment does', function (assert) {
-      // A U around the square's left, bottom, and right.
-      const around = [
-        { x: 5, y: 5 },
-        { x: 5, y: 25 },
-        { x: 25, y: 25 },
-        { x: 25, y: 5 },
-      ];
+    test('a rectangle with no area intersects only where it touches', function (assert) {
+      assert.true(rectsIntersect(RECT, { x: 15, y: 15, width: 0, height: 0 }));
+      assert.true(rectsIntersect(RECT, { x: 15, y: 0, width: 0, height: 30 }));
+      assert.false(rectsIntersect(RECT, { x: 5, y: 15, width: 0, height: 0 }));
+    });
 
-      assert.false(polylineIntersectsRect(around, RECT), 'around it');
-      assert.true(
-        polylineIntersectsRect([...around, { x: 15, y: 15 }], RECT),
-        'with a last segment crossing it',
-      );
-      assert.true(
-        polylineIntersectsRect(
-          [{ x: 0, y: 15 }, { x: 30, y: 15 }, ...around],
-          RECT,
-        ),
-        'with a first segment crossing it',
-      );
+    test('rectangles apart along either axis do not intersect', function (assert) {
+      assert.false(rectsIntersect(RECT, { x: 21, y: 10, width: 5, height: 5 }));
+      assert.false(rectsIntersect(RECT, { x: 10, y: 0, width: 5, height: 9 }));
+      assert.false(rectsIntersect({ x: 0, y: 0, width: 9, height: 30 }, RECT));
     });
   });
 
