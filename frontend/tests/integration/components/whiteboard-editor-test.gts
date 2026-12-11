@@ -44,6 +44,11 @@ import {
   type Path,
   type PathChanges,
 } from 'whiteboard-frontend/utils/drawing';
+import {
+  PNG_SCALE,
+  lightColors,
+} from 'whiteboard-frontend/components/whiteboard-editor/utils/export';
+import DownloadsService from 'whiteboard-frontend/services/downloads';
 
 const DRAWING = 'svg[data-drawing]';
 const OVERLAY = 'svg[data-overlay]';
@@ -2974,6 +2979,288 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       await settled();
 
       assert.dom('[aria-label="Undo"]').isDisabled();
+    });
+  });
+
+  module('exporting', function (hooks) {
+    /**
+     * Keeps what would be downloaded, and downloads nothing.
+     */
+    class TestDownloadsService extends DownloadsService {
+      /**
+       * Every file, in order.
+       */
+      started: { blob: Blob; filename: string }[] = [];
+
+      /**
+       * @param blob - the file's contents
+       * @param filename - what it would be saved as
+       */
+      start(blob: Blob, filename: string): void {
+        this.started.push({ blob, filename });
+      }
+    }
+
+    /**
+     * The current test's.
+     */
+    let downloads: TestDownloadsService;
+
+    hooks.beforeEach(function () {
+      this.owner.register('service:downloads', TestDownloadsService);
+      downloads = this.owner.lookup(
+        'service:downloads',
+      ) as TestDownloadsService;
+    });
+
+    hooks.afterEach(function () {
+      document.documentElement.classList.remove('dark');
+    });
+
+    /**
+     * @returns the button that opens the export menu
+     */
+    function exportButton(): HTMLButtonElement {
+      return present(
+        findAll('[role="toolbar"] button').find(
+          (button) => button.textContent.trim() === 'Export…',
+        ),
+        'the export button',
+      ) as HTMLButtonElement;
+    }
+
+    /**
+     * @returns the export menu
+     */
+    function menu(): HTMLElement {
+      const id = exportButton().getAttribute('popovertarget') ?? '';
+      return present(document.getElementById(id), 'the export menu');
+    }
+
+    /**
+     * @param format - its label
+     * @returns the menu's item
+     */
+    function item(format: 'SVG' | 'PNG'): HTMLButtonElement {
+      return present(
+        [...menu().querySelectorAll('button')].find(
+          (button) => button.textContent.trim() === format,
+        ),
+        `the ${format} item`,
+      );
+    }
+
+    /**
+     * Opens the menu, and chooses the format.
+     *
+     * @param format - its label
+     */
+    async function exportAs(format: 'SVG' | 'PNG'): Promise<void> {
+      await click(exportButton());
+      await click(item(format));
+    }
+
+    /**
+     * @returns the last SVG exported, parsed
+     */
+    async function exportedSvg(): Promise<Element> {
+      const { blob } = present(downloads.started.at(-1), 'an export');
+      return new DOMParser().parseFromString(await blob.text(), 'image/svg+xml')
+        .documentElement;
+    }
+
+    /**
+     * @param svg - an exported SVG
+     * @returns each path's data, stroke and width
+     */
+    function strokes(svg: Element): (string | null)[][] {
+      return [...svg.querySelectorAll('path')].map((element) =>
+        ['d', 'stroke', 'stroke-width'].map((name) =>
+          element.getAttribute(name),
+        ),
+      );
+    }
+
+    test('the export button ends the toolbar, with an icon, its name and a chevron', async function (assert) {
+      await setup(TWO_PATHS);
+      const button = exportButton();
+      const icons = [...button.querySelectorAll('svg')];
+
+      assert.dom(button).hasText('Export…');
+      assert.dom(button).hasAttribute('type', 'button');
+      assert.dom(button).hasClass('drawing-menu-button');
+      assert.true(
+        find('[role="toolbar"]')?.lastElementChild?.contains(button),
+        'it is in the last group',
+      );
+      assert.strictEqual(icons.length, 2);
+      for (const icon of icons) assert.dom(icon).hasAria('hidden', 'true');
+      assert
+        .dom(icons[0]?.querySelector('path'))
+        .hasAttribute(
+          'd',
+          'M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5M16.5 12 12 16.5m0 0L7.5 12m4.5 4.5V3',
+        );
+      assert.dom(menu()).hasAttribute('popover');
+      assert.notStrictEqual(button.getAttribute('popovertarget'), '');
+    });
+
+    test('it opens a menu of SVG and PNG, under the button', async function (assert) {
+      await setup(TWO_PATHS);
+      assert.false(menu().matches(':popover-open'));
+
+      await click(exportButton());
+      assert.true(menu().matches(':popover-open'));
+      assert.deepEqual(
+        [...menu().querySelectorAll('button')].map((button) =>
+          button.textContent.trim(),
+        ),
+        ['SVG', 'PNG'],
+      );
+      const below = exportButton().getBoundingClientRect();
+      const shown = menu().getBoundingClientRect();
+      assert.true(shown.top >= below.bottom, 'below it');
+      assert.strictEqual(
+        Math.round(shown.right),
+        Math.round(below.right),
+        'its right edge on the button’s',
+      );
+
+      await click(exportButton());
+      assert.false(menu().matches(':popover-open'), 'the button closes it');
+      assert.deepEqual(downloads.started, [], 'opening exports nothing');
+    });
+
+    test('it is disabled with nothing drawn, and follows edits', async function (assert) {
+      await setup();
+      assert.dom(exportButton()).isDisabled('a new board');
+
+      await drag(...lShape());
+      assert.dom(exportButton()).isEnabled('a stroke');
+      await click('[aria-label="Undo"]');
+      assert.dom(exportButton()).isDisabled('undone');
+      await click('[aria-label="Redo"]');
+      assert.dom(exportButton()).isEnabled('redone');
+
+      await click('[aria-label="Select"]');
+      await drag(path(0), [200, 100]);
+      await click('[aria-label="Delete selected paths"]');
+      assert.dom(exportButton()).isDisabled('deleted');
+    });
+
+    test('it follows other paths passed, and changes made elsewhere', async function (assert) {
+      const state = await setupState(TWO_PATHS);
+      assert.dom(exportButton()).isEnabled();
+      state.paths = [];
+      await settled();
+      assert.dom(exportButton()).isDisabled('other paths');
+
+      const noPaths: Path[] = [];
+      let remote: RemotePaths | undefined;
+      /**
+       * @param handle - draws changes made elsewhere
+       */
+      const onReady = (handle: RemotePaths): void => {
+        remote = handle;
+      };
+      await render(
+        <template>
+          <WhiteboardEditor
+            class="h-240 w-400"
+            @paths={{noPaths}}
+            @onCreate={{onCreate}}
+            @onUpdate={{onUpdate}}
+            @onDelete={{onDelete}}
+            @onReady={{onReady}}
+          />
+        </template>,
+      );
+      const handle = present(remote, 'the handle');
+      assert.dom(exportButton()).isDisabled();
+      handle.put(TWO_PATHS[0] as Path);
+      await settled();
+      assert.dom(exportButton()).isEnabled('a path put');
+      handle.remove('p0');
+      await settled();
+      assert.dom(exportButton()).isDisabled('a path removed');
+      handle.sync(TWO_PATHS);
+      await settled();
+      assert.dom(exportButton()).isEnabled('paths synced');
+    });
+
+    test('SVG exports the whole drawing, framed, in explicit colors', async function (assert) {
+      await setup(THREE_PATHS, 'Select');
+      await drag(path(0), [150, 100]);
+
+      await exportAs('SVG');
+      assert.false(menu().matches(':popover-open'), 'choosing closes it');
+      const [started] = downloads.started;
+      assert.strictEqual(downloads.started.length, 1);
+      assert.strictEqual(started?.filename, 'whiteboard.svg');
+      assert.strictEqual(started?.blob.type, 'image/svg+xml');
+
+      const svg = await exportedSvg();
+      // Strokes reach x 96 to 204 and y 96 to 301, with 32 more all round.
+      assert.strictEqual(svg.getAttribute('viewBox'), '64 64 172 269');
+      assert.strictEqual(svg.getAttribute('width'), '172');
+      assert.strictEqual(svg.getAttribute('height'), '269');
+      const colors = lightColors();
+      assert.deepEqual(strokes(svg), [
+        ['M100 100L200 100', colors['text-danger-500'], '8'],
+        ['M100 200L200 200', colors['text-danger-500'], '2'],
+        ['M100 300L200 300', colors['text-success-500'], '2'],
+      ]);
+      assert.deepEqual(edits, [], 'exporting is no edit');
+    });
+
+    test('the default color exports black, even in dark mode', async function (assert) {
+      document.documentElement.classList.add('dark');
+      await setup(drawingOf('M100 100L200 100'));
+      assert.strictEqual(
+        getComputedStyle(path(0)).color,
+        'rgb(255, 255, 255)',
+        'the board draws it white',
+      );
+
+      await exportAs('SVG');
+      assert.deepEqual(strokes(await exportedSvg()), [
+        ['M100 100L200 100', '#000000', '4'],
+      ]);
+    });
+
+    test('panning and choosing a tool change nothing exported', async function (assert) {
+      await setup(TWO_PATHS);
+      await exportAs('SVG');
+      const before = await present(
+        downloads.started[0],
+        'an export',
+      ).blob.text();
+
+      await click('[aria-label="Pan"]');
+      await drag([600, 350], [800, 450]);
+      await exportAs('SVG');
+      const after = await present(
+        downloads.started[1],
+        'an export',
+      ).blob.text();
+
+      assert.strictEqual(after, before);
+    });
+
+    test('PNG exports the drawing at twice its size', async function (assert) {
+      await setup(TWO_PATHS);
+
+      await exportAs('PNG');
+      assert.false(menu().matches(':popover-open'), 'choosing closes it');
+      const [started] = downloads.started;
+      assert.strictEqual(downloads.started.length, 1);
+      assert.strictEqual(started?.filename, 'whiteboard.png');
+      assert.strictEqual(started?.blob.type, 'image/png');
+      const bitmap = await createImageBitmap(present(started, 'a PNG').blob);
+      // The SVG would be 172 by 270, as strokes reach x 96 to 204 and
+      // y 96 to 302.
+      assert.strictEqual(PNG_SCALE, 2);
+      assert.deepEqual([bitmap.width, bitmap.height], [344, 540]);
     });
   });
 });

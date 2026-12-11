@@ -2,8 +2,13 @@
  * The drawing editor's color and size pickers are customizable selects, so
  * their options can be swatches and dots rather than text. They're styled to
  * match the toolbar's buttons, with a picker that follows the theme.
+ *
+ * The export menu is a button and a popover, as choosing a format acts and
+ * leaves nothing chosen, but it looks like the selects: the same button,
+ * a chevron for the picker icon, and the same panel and items.
  */
-.drawing-select {
+.drawing-select,
+.drawing-menu-button {
   display: flex;
   align-items: center;
   gap: calc(var(--spacing) * 1);
@@ -14,11 +19,31 @@
   padding-inline: calc(var(--spacing) * 2);
   height: calc(var(--spacing) * 8);
   color: var(--color-default-500);
-  appearance: base-select;
 
   &:hover {
     background-color: var(--color-default-100);
   }
+}
+
+.drawing-select option,
+.drawing-menu button {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  padding: calc(var(--spacing) * 2);
+  color: var(--color-default-500);
+
+  &:hover,
+  &:focus-visible {
+    outline: none;
+    background-color: var(--color-default-100);
+  }
+}
+
+.drawing-select {
+  appearance: base-select;
 
   &:open {
     background-color: var(--color-primary-50);
@@ -44,22 +69,6 @@
     appearance: base-select;
   }
 
-  option {
-    display: flex;
-    justify-content: center;
-    align-items: center;
-    border-radius: var(--radius-sm);
-    cursor: pointer;
-    padding: calc(var(--spacing) * 2);
-    color: var(--color-default-500);
-  }
-
-  option:hover,
-  option:focus-visible {
-    outline: none;
-    background-color: var(--color-default-100);
-  }
-
   option:checked {
     background-color: var(--color-primary-50);
     color: var(--color-primary-700);
@@ -68,5 +77,62 @@
   /* The highlighted background already marks the chosen option. */
   option::checkmark {
     display: none;
+  }
+}
+
+.drawing-menu-button {
+  anchor-name: --drawing-menu;
+
+  /* Its menu follows it in the markup. */
+  &:has(+ :popover-open) {
+    background-color: var(--color-primary-50);
+    color: var(--color-primary-700);
+  }
+
+  &:disabled {
+    background-color: transparent;
+    cursor: default;
+    color: var(--color-default-300);
+  }
+}
+
+.drawing-menu-chevron {
+  transition: rotate 0.15s ease-out;
+  color: var(--color-default-400);
+
+  .drawing-menu-button:has(+ :popover-open) & {
+    rotate: 180deg;
+  }
+
+  .drawing-menu-button:disabled & {
+    color: inherit;
+  }
+}
+
+/* Under the button, its right edge on the button's, as it ends the toolbar;
+   above it if there's no room below. */
+.drawing-menu {
+  position-anchor: --drawing-menu;
+  position-area: block-end span-inline-start;
+  position-try-fallbacks: flip-block;
+  inset: auto;
+  margin: 0;
+  margin-block: calc(var(--spacing) * 1);
+  box-shadow: var(--shadow-md);
+  border: 1px solid var(--color-default-200);
+  border-radius: var(--radius-md);
+  background-color: var(--color-background);
+  padding: calc(var(--spacing) * 1);
+  min-width: anchor-size(width);
+
+  button {
+    width: 100%;
+  }
+
+  /* Should the last path go while it's open. */
+  button:disabled {
+    background-color: transparent;
+    cursor: default;
+    color: var(--color-default-300);
   }
 }

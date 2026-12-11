@@ -2,8 +2,10 @@ import Component from '@glimmer/component';
 import { cached, tracked } from '@glimmer/tracking';
 import { action } from '@ember/object';
 import { on } from '@ember/modifier';
-import { fn } from '@ember/helper';
+import { fn, uniqueId } from '@ember/helper';
 import { assert } from '@ember/debug';
+import { service } from '@ember/service';
+import { waitForPromise } from '@ember/test-waiters';
 import { modifier } from 'ember-modifier';
 import pointerDrag from 'whiteboard-frontend/modifiers/pointer-drag';
 import chooseValue from 'whiteboard-frontend/modifiers/choose-value';
@@ -61,7 +63,13 @@ import {
   type TransformKind,
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/cursors';
 import { samePaths } from 'whiteboard-frontend/components/whiteboard-editor/utils/selection';
+import {
+  exportSvg,
+  lightColors,
+  rasterize,
+} from 'whiteboard-frontend/components/whiteboard-editor/utils/export';
 import { randomUuid } from 'whiteboard-frontend/utils/uuid';
+import type DownloadsService from 'whiteboard-frontend/services/downloads';
 
 /**
  * What dragging on the canvas does.
@@ -140,6 +148,22 @@ const UNDO_ICON_PATH = 'M9 15 3 9m0 0 6-6M3 9h12a6 6 0 0 1 0 12h-3';
  * Heroicons' arrow-uturn-right, for redo.
  */
 const REDO_ICON_PATH = 'm15 15 6-6m0 0-6-6m6 6H9a6 6 0 0 0 0 12h3';
+
+/**
+ * Heroicons' `arrow-down-tray`, for export.
+ */
+const EXPORT_ICON_PATH =
+  'M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5M16.5 12 12 16.5m0 0L7.5 12m4.5 4.5V3';
+
+/**
+ * Heroicons' `chevron-down`, so the export menu's button reads as a select.
+ */
+const CHEVRON_ICON_PATH = 'm19.5 8.25-7.5 7.5-7.5-7.5';
+
+/**
+ * What a drawing exports as.
+ */
+type ExportFormat = 'svg' | 'png';
 
 /**
  * How many edits undo reaches back, as in ProseMirror's history.
@@ -683,6 +707,9 @@ interface Signature {
  * the selection changes, and its angle is never saved.  Both rewrite path
  * data (see `mapNodes`), leaving stroke widths alone.
  *
+ * The export menu downloads the whole drawing as an SVG or a PNG, framed by
+ * its paths, in light mode's colors (see `exportAs`).
+ *
  * The live SVG element is the source of truth, edited in place so strokes
  * needn't re-render on every move; tracked state is only for the UI around it.
  */
@@ -755,6 +782,33 @@ export default class WhiteboardEditor extends Component<Signature> {
   private svg?: SVGSVGElement;
 
   /**
+   * Saves exports.
+   */
+  @service declare downloads: DownloadsService;
+
+  /**
+   * How many paths are drawn, recounted wherever they're added or removed
+   * (see `countPaths`), as the live drawing isn't tracked.
+   */
+  @tracked private pathCount = 0;
+
+  /**
+   * @returns whether there's nothing to export
+   */
+  get cannotExport(): boolean {
+    return this.pathCount === 0;
+  }
+
+  /**
+   * Wherever paths are added or removed:  as the drawing mounts, as a stroke
+   * ends, as paths are deleted, undone or redone, and as changes made
+   * elsewhere are drawn.
+   */
+  private countPaths(): void {
+    this.pathCount = this.drawing.querySelectorAll('path').length;
+  }
+
+  /**
    * Replaced whole on every change, so the overlay follows a move.
    *
    * @returns the selection
@@ -825,6 +879,7 @@ export default class WhiteboardEditor extends Component<Signature> {
     this.done = [];
     this.undone = [];
     svg.replaceChildren(...paths.map(createPath));
+    this.countPaths();
   });
 
   /**
@@ -846,6 +901,7 @@ export default class WhiteboardEditor extends Component<Signature> {
      */
     put: (path) => {
       this.draw(path, this.drawnPaths());
+      this.countPaths();
       this.refreshSelection();
     },
     /**
@@ -853,6 +909,7 @@ export default class WhiteboardEditor extends Component<Signature> {
      */
     remove: (id) => {
       this.drawnPaths().get(id)?.remove();
+      this.countPaths();
       this.refreshSelection();
     },
     /**
@@ -871,6 +928,7 @@ export default class WhiteboardEditor extends Component<Signature> {
       for (const element of drawn.values()) {
         if (!kept.has(element)) element.remove();
       }
+      this.countPaths();
       this.refreshSelection();
     },
   };
@@ -1046,7 +1104,32 @@ export default class WhiteboardEditor extends Component<Signature> {
       this.args.onDelete(idOf(path));
     }
     this.selections = [];
+    this.countPaths();
     this.record(changes);
+  }
+
+  /**
+   * Downloads the whole drawing, whatever is selected or panned to, framed by
+   * its paths (see `exportSvg`), in light mode's colors (see `lightColors`).
+   * A PNG is drawn from the SVG (see `rasterize`).  Its menu item also
+   * closes the menu.
+   *
+   * @param format - what to export as
+   */
+  @action
+  async exportAs(format: ExportFormat): Promise<void> {
+    if (this.cannotExport) return;
+    const svg = exportSvg(
+      [...this.drawing.querySelectorAll('path')].map(pathOf),
+      lightColors(),
+    );
+    if (format === 'svg') {
+      const blob = new Blob([svg.markup], { type: 'image/svg+xml' });
+      this.downloads.start(blob, 'whiteboard.svg');
+    } else {
+      const png = await waitForPromise(rasterize(svg));
+      this.downloads.start(png, 'whiteboard.png');
+    }
   }
 
   /**
@@ -1112,6 +1195,7 @@ export default class WhiteboardEditor extends Component<Signature> {
         if (Object.keys(changes).length > 0) this.args.onUpdate(id, changes);
       }
     }
+    this.countPaths();
     const selections = this.selections
       .filter(({ path }) => path.isConnected)
       .map(({ path }) => selectPath(path));
@@ -1667,6 +1751,7 @@ export default class WhiteboardEditor extends Component<Signature> {
     );
     path.setAttribute('d', d);
     const created = { ...drawn, d };
+    this.countPaths();
     this.args.onCreate(created);
     this.record([{ id: created.id, before: null, after: created }]);
   }
@@ -1775,7 +1860,8 @@ export default class WhiteboardEditor extends Component<Signature> {
           </button>
         </div>
 
-        <div class="flex gap-1 px-2">
+        {{! No divider after, as the export menu is apart, on the right. }}
+        <div class="flex gap-1 border-e-0 px-2">
           <button
             type="button"
             aria-label="Undo"
@@ -1827,6 +1913,68 @@ export default class WhiteboardEditor extends Component<Signature> {
             </svg>
           </button>
         </div>
+
+        {{! A button and a popover rather than a select, as choosing a format
+            acts at once and leaves nothing chosen.  Each item closes the
+            popover as it exports. }}
+        {{#let (uniqueId) as |menuId|}}
+          <div class="ml-auto flex px-2">
+            <button
+              type="button"
+              class="drawing-menu-button"
+              popovertarget={{menuId}}
+              disabled={{this.cannotExport}}
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.5"
+                aria-hidden="true"
+                class="h-5 w-5"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  d={{EXPORT_ICON_PATH}}
+                />
+              </svg>
+              Export…
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.5"
+                aria-hidden="true"
+                class="drawing-menu-chevron h-4 w-4"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  d={{CHEVRON_ICON_PATH}}
+                />
+              </svg>
+            </button>
+            <div id={{menuId}} popover class="drawing-menu">
+              <button
+                type="button"
+                popovertarget={{menuId}}
+                popovertargetaction="hide"
+                disabled={{this.cannotExport}}
+                {{on "click" (fn this.exportAs "svg")}}
+              >SVG</button>
+              <button
+                type="button"
+                popovertarget={{menuId}}
+                popovertargetaction="hide"
+                disabled={{this.cannotExport}}
+                {{on "click" (fn this.exportAs "png")}}
+              >PNG</button>
+            </div>
+          </div>
+        {{/let}}
       </div>
 
       {{! touch-none keeps touch drags drawing, not scrolling.  An application,

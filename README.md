@@ -18,6 +18,8 @@ view, edit and delete it.
 - Select strokes, by clicking or by dragging a box, then move, scale, rotate or delete
   them, or change their color or width.
 - Undo and redo.
+- Export the board as an SVG or a PNG, cropped to the drawing with a margin.
+  The default color exports as black, even in dark mode.
 - See other people's changes as they make them. If your connection drops,
   changes wait in a queue and are sent once it's back.
 
