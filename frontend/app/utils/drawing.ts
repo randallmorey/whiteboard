@@ -57,10 +57,10 @@ export type StrokeColor = (typeof COLORS)[number]['stroke'];
  * matching but not equal.
  */
 export const SIZES = [
-  { label: 'Fine', width: 2, dot: 'size-1' },
-  { label: 'Medium', width: 4, dot: 'size-2' },
-  { label: 'Bold', width: 8, dot: 'size-3' },
-  { label: 'Extra bold', width: 16, dot: 'size-4' },
+  { label: 'Fine', width: 2, dot: 'size-1.5' },
+  { label: 'Medium', width: 4, dot: 'size-3' },
+  { label: 'Bold', width: 8, dot: 'size-4.5' },
+  { label: 'Extra bold', width: 16, dot: 'size-6' },
 ] as const;
 
 /**

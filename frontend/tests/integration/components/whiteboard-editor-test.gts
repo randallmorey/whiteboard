@@ -329,7 +329,7 @@ async function setupState(
   await render(
     <template>
       <WhiteboardEditor
-        class="h-240 w-400"
+        class="h-250 w-400"
         @paths={{state.paths}}
         @onCreate={{onCreate}}
         @onUpdate={{onUpdate}}
@@ -703,6 +703,86 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
     );
   });
 
+  /**
+   * @returns the toolbar's groups, each with its controls, as laid out
+   */
+  function toolbarGroups(): { group: Element; controls: DOMRect[] }[] {
+    const row = present(find('[role="toolbar"]')?.firstElementChild, 'a row');
+    return [...row.children].map((group) => ({
+      group,
+      controls: [
+        ...group.querySelectorAll(':scope > button, :scope > select'),
+      ].map((control) => control.getBoundingClientRect()),
+    }));
+  }
+
+  test('the toolbar fits on one line on a wide screen', async function (assert) {
+    await setup();
+
+    const groups = toolbarGroups();
+    assert.strictEqual(groups.length, 5);
+    assert.strictEqual(
+      new Set(groups.map(({ group }) => group.getBoundingClientRect().top))
+        .size,
+      1,
+      'its groups share a line',
+    );
+  });
+
+  test('the toolbar wraps to two lines on a phone, each flush and without a leading divider', async function (assert) {
+    const paths: readonly Path[] = [];
+    // An iPhone 15's width.
+    const size = 'width: 393px; height: 800px';
+    await render(
+      <template>
+        <WhiteboardEditor
+          style={{size}}
+          @paths={{paths}}
+          @onCreate={{onCreate}}
+          @onUpdate={{onUpdate}}
+          @onDelete={{onDelete}}
+          @onDragChange={{onDragChange}}
+        />
+      </template>,
+    );
+    const toolbar = find('[role="toolbar"]') as HTMLElement;
+    const box = toolbar.getBoundingClientRect();
+    // The test container scales what it renders.
+    const scale = box.width / toolbar.offsetWidth;
+    const padding = parseFloat(getComputedStyle(toolbar).paddingLeft) * scale;
+    const groups = toolbarGroups();
+
+    for (const rect of groups.flatMap(({ controls }) => controls)) {
+      assert.true(
+        rect.left >= box.left + padding - 0.01,
+        'every control is within the toolbar, on the left',
+      );
+      assert.true(rect.right <= box.right - padding + 0.01, 'and on the right');
+    }
+    const tops = groups.map(({ group }) => group.getBoundingClientRect().top);
+    assert.strictEqual(new Set(tops).size, 2, 'it wraps to two lines');
+
+    const starts = groups.filter((_, i) => i === 0 || tops[i] !== tops[i - 1]);
+    for (const { group, controls } of starts) {
+      const border =
+        parseFloat(getComputedStyle(group).borderInlineStartWidth) * scale;
+      assert.true(
+        group.getBoundingClientRect().left + border <= box.left + 0.01,
+        'the line hides its leading divider',
+      );
+      assert.strictEqual(
+        Math.round((controls[0]?.left ?? NaN) * 100),
+        Math.round((box.left + padding) * 100),
+        'the line starts at the toolbar’s padding',
+      );
+    }
+    assert.strictEqual(
+      Math.round((groups.at(-1)?.controls[0]?.right ?? NaN) * 100),
+      Math.round((box.right - padding) * 100),
+      'the export button ends at the toolbar’s padding',
+    );
+  });
+
   test('the tool buttons choose the tool and cursor', async function (assert) {
     await setup();
 
@@ -740,7 +820,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       .dom('[aria-label="Color"] selectedcontent .bg-danger-500')
       .exists('the select shows the chosen swatch');
     assert
-      .dom('[aria-label="Size"] selectedcontent .size-4')
+      .dom('[aria-label="Size"] selectedcontent .rounded-full.size-6')
       .exists('the select shows the chosen dot');
     assert.deepEqual(edits, [], 'with nothing selected, nothing is edited');
 
@@ -860,7 +940,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
     assert.dom('[aria-label="Size"]').hasValue('4');
     assert.dom('[aria-label="Size"] option:checked').hasValue('4');
     assert
-      .dom('[aria-label="Size"] selectedcontent .size-2')
+      .dom('[aria-label="Size"] selectedcontent .size-3')
       .exists('the size select shows the Medium dot');
   });
 
@@ -875,9 +955,9 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       .dom('[aria-label="Color"] selectedcontent .bg-foreground')
       .doesNotExist();
     assert
-      .dom('[aria-label="Size"] selectedcontent .size-3')
+      .dom('[aria-label="Size"] selectedcontent .size-4\\.5')
       .exists("the size select shows the path's dot");
-    assert.dom('[aria-label="Size"] selectedcontent .size-2').doesNotExist();
+    assert.dom('[aria-label="Size"] selectedcontent .size-3').doesNotExist();
   });
 
   test('the delete button is disabled until a path is selected', async function (assert) {
@@ -2786,7 +2866,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       await render(
         <template>
           <WhiteboardEditor
-            class="h-240 w-400"
+            class="h-250 w-400"
             @paths={{given}}
             @onCreate={{onCreate}}
             @onUpdate={{onUpdate}}
@@ -3023,7 +3103,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
     function exportButton(): HTMLButtonElement {
       return present(
         findAll('[role="toolbar"] button').find(
-          (button) => button.textContent.trim() === 'Export…',
+          (button) => button.textContent.trim() === 'Export',
         ),
         'the export button',
       ) as HTMLButtonElement;
@@ -3086,7 +3166,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       const button = exportButton();
       const icons = [...button.querySelectorAll('svg')];
 
-      assert.dom(button).hasText('Export…');
+      assert.dom(button).hasText('Export');
       assert.dom(button).hasAttribute('type', 'button');
       assert.dom(button).hasClass('drawing-menu-button');
       assert.true(
@@ -3166,7 +3246,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       await render(
         <template>
           <WhiteboardEditor
-            class="h-240 w-400"
+            class="h-250 w-400"
             @paths={{noPaths}}
             @onCreate={{onCreate}}
             @onUpdate={{onUpdate}}
