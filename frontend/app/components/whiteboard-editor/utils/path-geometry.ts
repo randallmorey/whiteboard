@@ -1,4 +1,10 @@
-import { boundsOfPoints, type Rect } from 'whiteboard-frontend/utils/geometry';
+import {
+  boundsOfPoints,
+  distanceToSegment,
+  rectsIntersect,
+  segmentIntersectsRect,
+  type Rect,
+} from 'whiteboard-frontend/utils/geometry';
 import {
   allNodes,
   segments,
@@ -92,4 +98,113 @@ export function pathBounds(shape: Shape): Rect {
     if (controls) points.push(...cubicExtrema(start, controls, end));
   }
   return boundsOfPoints(points);
+}
+
+/**
+ * Halvings a curve may take before it's taken as its chord.  A guard, as each
+ * halving brings the handles about four times nearer the chord, so no curve
+ * short of a hundred trillion tolerances across needs this many.
+ */
+const MAX_HALVINGS = 24;
+
+/**
+ * @param a - one point
+ * @param b - another
+ * @returns the point halfway between
+ */
+function midpoint(a: Point, b: Point): Point {
+  return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+}
+
+/**
+ * De Casteljau's construction at `t = ½`, which is exact.
+ *
+ * @param start - the curve's start
+ * @param controls - its handles
+ * @param end - its end
+ * @returns each half's start, handles and end
+ */
+function halveCubic(
+  start: Point,
+  controls: [Point, Point],
+  end: Point,
+): [Point, [Point, Point], Point][] {
+  const [c1, c2] = controls;
+  const a = midpoint(start, c1);
+  const b = midpoint(c1, c2);
+  const c = midpoint(c2, end);
+  const ab = midpoint(a, b);
+  const bc = midpoint(b, c);
+  const middle = midpoint(ab, bc);
+  return [
+    [start, [a, ab], middle],
+    [middle, [bc, c], end],
+  ];
+}
+
+/**
+ * A cubic lies within its start, handles and end, so it's rejected by their
+ * bounds, and halved only where those meet the rectangle:  away from its
+ * edges this takes a test or two, however long the curve.  A half whose
+ * handles are within `tolerance` of its chord is tested as that chord,
+ * as the curve then lies within `tolerance` of it.  Edges count as inside.
+ *
+ * @param start - the curve's start
+ * @param controls - its handles
+ * @param end - its end
+ * @param rect - the rectangle
+ * @param tolerance - how far off the curve the answer may be, above zero
+ * @param halvings - how many times it's been halved already
+ * @returns whether they share any point, to within `tolerance`
+ */
+export function cubicIntersectsRect(
+  start: Point,
+  controls: [Point, Point],
+  end: Point,
+  rect: Rect,
+  tolerance: number,
+  halvings = 0,
+): boolean {
+  if (!rectsIntersect(boundsOfPoints([start, ...controls, end]), rect)) {
+    return false;
+  }
+  const flat = controls.every(
+    (control) => distanceToSegment(control, start, end) <= tolerance,
+  );
+  if (flat || halvings >= MAX_HALVINGS) {
+    return segmentIntersectsRect(start, end, rect);
+  }
+  return halveCubic(start, controls, end).some((half) =>
+    cubicIntersectsRect(...half, rect, tolerance, halvings + 1),
+  );
+}
+
+/**
+ * Tests the shape itself, not its bounds, so a curve's inside doesn't count.
+ * Lines are exact; curves are to within `tolerance`
+ * (see `cubicIntersectsRect`).  A lone move counts, as it may be a dot.
+ * Stroke width is left out, as with `pathBounds`.  Edges count as inside.
+ *
+ * @param shape - in the rectangle's coordinates
+ * @param rect - the rectangle
+ * @param tolerance - how far off a curve the answer may be, above zero
+ * @returns whether they share any point
+ */
+export function shapeIntersectsRect(
+  shape: Shape,
+  rect: Rect,
+  tolerance: number,
+): boolean {
+  // An anchor is a zero-length segment, which counts only inside.
+  const anchorInside = allNodes(shape).some(({ point }) =>
+    segmentIntersectsRect(point, point, rect),
+  );
+  return (
+    anchorInside ||
+    segments(shape).some(({ start, controls, end }) =>
+      controls
+        ? cubicIntersectsRect(start, controls, end, rect, tolerance)
+        : segmentIntersectsRect(start, end, rect),
+    )
+  );
 }
