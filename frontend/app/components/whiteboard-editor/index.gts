@@ -1792,16 +1792,16 @@ export default class WhiteboardEditor extends Component<Signature> {
       <div
         role="toolbar"
         aria-label="Drawing tools"
-        class="flex items-center divide-x divide-default-200 border-b border-default-200 p-2"
+        class="flex items-center divide-x divide-default-200 border-b border-default-200 p-3"
       >
-        <div class="flex gap-1 px-2 first:pl-0">
+        <div class="flex gap-1.5 px-3 first:pl-0">
           {{#each TOOLS as |tool|}}
             <button
               type="button"
               aria-label={{tool.label}}
               title={{tool.label}}
               aria-pressed={{pressed tool.id this.tool}}
-              class="flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-default-500 transition-colors hover:bg-default-100 hover:text-primary-600 active:bg-primary-50 active:text-primary-700 aria-pressed:bg-primary-50 aria-pressed:text-primary-700"
+              class="flex h-12 w-12 cursor-pointer items-center justify-center rounded-md text-default-500 transition-colors hover:bg-default-100 hover:text-primary-600 active:bg-primary-50 active:text-primary-700 aria-pressed:bg-primary-50 aria-pressed:text-primary-700"
               {{on "click" (fn this.selectTool tool.id)}}
             >
               <svg
@@ -1811,7 +1811,7 @@ export default class WhiteboardEditor extends Component<Signature> {
                 stroke="currentColor"
                 stroke-width="1.5"
                 aria-hidden="true"
-                class="h-5 w-5"
+                class="h-7.5 w-7.5"
               >
                 <path
                   stroke-linecap="round"
@@ -1823,7 +1823,7 @@ export default class WhiteboardEditor extends Component<Signature> {
           {{/each}}
         </div>
 
-        <div class="flex gap-1 px-2">
+        <div class="flex gap-1.5 px-3">
           {{! A customizable select's button only shows the chosen option; it
               isn't a second control. }}
           {{! template-lint-disable no-nested-interactive }}
@@ -1837,7 +1837,7 @@ export default class WhiteboardEditor extends Component<Signature> {
             <button type="button"><selectedcontent></selectedcontent></button>
             {{#each COLORS as |color|}}
               <option value={{color.stroke}}>
-                <span class="block size-4 rounded-sm {{color.swatch}}"></span>
+                <span class="block size-6 rounded-sm {{color.swatch}}"></span>
                 <span class="sr-only">{{color.label}}</span>
               </option>
             {{/each}}
@@ -1853,7 +1853,7 @@ export default class WhiteboardEditor extends Component<Signature> {
             <button type="button"><selectedcontent></selectedcontent></button>
             {{#each SIZES as |size|}}
               <option value={{size.width}}>
-                <span class="flex size-4 items-center justify-center">
+                <span class="flex size-6 items-center justify-center">
                   <span
                     class="block rounded-full bg-current {{size.dot}}"
                   ></span>
@@ -1864,13 +1864,13 @@ export default class WhiteboardEditor extends Component<Signature> {
           </select>
         </div>
 
-        <div class="flex gap-1 px-2">
+        <div class="flex gap-1.5 px-3">
           <button
             type="button"
             aria-label="Delete selected paths"
             title="Delete selected paths"
             disabled={{this.nothingSelected}}
-            class="flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-default-500 transition-colors hover:bg-default-100 hover:text-danger-600 active:bg-danger-50 active:text-danger-700 disabled:cursor-default disabled:bg-transparent disabled:text-default-300"
+            class="flex h-12 w-12 cursor-pointer items-center justify-center rounded-md text-default-500 transition-colors hover:bg-default-100 hover:text-danger-600 active:bg-danger-50 active:text-danger-700 disabled:cursor-default disabled:bg-transparent disabled:text-default-300"
             {{on "click" this.deleteSelection}}
           >
             <svg
@@ -1880,7 +1880,7 @@ export default class WhiteboardEditor extends Component<Signature> {
               stroke="currentColor"
               stroke-width="1.5"
               aria-hidden="true"
-              class="h-5 w-5"
+              class="h-7.5 w-7.5"
             >
               <path
                 stroke-linecap="round"
@@ -1892,14 +1892,14 @@ export default class WhiteboardEditor extends Component<Signature> {
         </div>
 
         {{! No divider after, as the export menu is apart, on the right. }}
-        <div class="flex gap-1 border-e-0 px-2">
+        <div class="flex gap-1.5 border-e-0 px-3">
           <button
             type="button"
             aria-label="Undo"
             title="Undo"
             aria-keyshortcuts={{UNDO_KEYS}}
             disabled={{this.cannotUndo}}
-            class="flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-default-500 transition-colors hover:bg-default-100 hover:text-primary-600 active:bg-primary-50 active:text-primary-700 disabled:cursor-default disabled:bg-transparent disabled:text-default-300"
+            class="flex h-12 w-12 cursor-pointer items-center justify-center rounded-md text-default-500 transition-colors hover:bg-default-100 hover:text-primary-600 active:bg-primary-50 active:text-primary-700 disabled:cursor-default disabled:bg-transparent disabled:text-default-300"
             {{on "click" this.undo}}
           >
             <svg
@@ -1909,7 +1909,7 @@ export default class WhiteboardEditor extends Component<Signature> {
               stroke="currentColor"
               stroke-width="1.5"
               aria-hidden="true"
-              class="h-5 w-5"
+              class="h-7.5 w-7.5"
             >
               <path
                 stroke-linecap="round"
@@ -1924,7 +1924,7 @@ export default class WhiteboardEditor extends Component<Signature> {
             title="Redo"
             aria-keyshortcuts={{REDO_KEYS}}
             disabled={{this.cannotRedo}}
-            class="flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-default-500 transition-colors hover:bg-default-100 hover:text-primary-600 active:bg-primary-50 active:text-primary-700 disabled:cursor-default disabled:bg-transparent disabled:text-default-300"
+            class="flex h-12 w-12 cursor-pointer items-center justify-center rounded-md text-default-500 transition-colors hover:bg-default-100 hover:text-primary-600 active:bg-primary-50 active:text-primary-700 disabled:cursor-default disabled:bg-transparent disabled:text-default-300"
             {{on "click" this.redo}}
           >
             <svg
@@ -1934,7 +1934,7 @@ export default class WhiteboardEditor extends Component<Signature> {
               stroke="currentColor"
               stroke-width="1.5"
               aria-hidden="true"
-              class="h-5 w-5"
+              class="h-7.5 w-7.5"
             >
               <path
                 stroke-linecap="round"
@@ -1949,7 +1949,7 @@ export default class WhiteboardEditor extends Component<Signature> {
             acts at once and leaves nothing chosen.  Each item closes the
             popover as it exports. }}
         {{#let (uniqueId) as |menuId|}}
-          <div class="ml-auto flex px-2">
+          <div class="ml-auto flex px-3">
             <button
               type="button"
               class="drawing-menu-button"
@@ -1963,7 +1963,7 @@ export default class WhiteboardEditor extends Component<Signature> {
                 stroke="currentColor"
                 stroke-width="1.5"
                 aria-hidden="true"
-                class="h-5 w-5"
+                class="h-7.5 w-7.5"
               >
                 <path
                   stroke-linecap="round"
@@ -1979,7 +1979,7 @@ export default class WhiteboardEditor extends Component<Signature> {
                 stroke="currentColor"
                 stroke-width="1.5"
                 aria-hidden="true"
-                class="drawing-menu-chevron h-4 w-4"
+                class="drawing-menu-chevron h-6 w-6"
               >
                 <path
                   stroke-linecap="round"

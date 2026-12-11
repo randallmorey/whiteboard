@@ -329,7 +329,7 @@ async function setupState(
   await render(
     <template>
       <WhiteboardEditor
-        class="h-240 w-400"
+        class="h-250 w-400"
         @paths={{state.paths}}
         @onCreate={{onCreate}}
         @onUpdate={{onUpdate}}
@@ -740,7 +740,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       .dom('[aria-label="Color"] selectedcontent .bg-danger-500')
       .exists('the select shows the chosen swatch');
     assert
-      .dom('[aria-label="Size"] selectedcontent .size-4')
+      .dom('[aria-label="Size"] selectedcontent .rounded-full.size-6')
       .exists('the select shows the chosen dot');
     assert.deepEqual(edits, [], 'with nothing selected, nothing is edited');
 
@@ -860,7 +860,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
     assert.dom('[aria-label="Size"]').hasValue('4');
     assert.dom('[aria-label="Size"] option:checked').hasValue('4');
     assert
-      .dom('[aria-label="Size"] selectedcontent .size-2')
+      .dom('[aria-label="Size"] selectedcontent .size-3')
       .exists('the size select shows the Medium dot');
   });
 
@@ -875,9 +875,9 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       .dom('[aria-label="Color"] selectedcontent .bg-foreground')
       .doesNotExist();
     assert
-      .dom('[aria-label="Size"] selectedcontent .size-3')
+      .dom('[aria-label="Size"] selectedcontent .size-4\\.5')
       .exists("the size select shows the path's dot");
-    assert.dom('[aria-label="Size"] selectedcontent .size-2').doesNotExist();
+    assert.dom('[aria-label="Size"] selectedcontent .size-3').doesNotExist();
   });
 
   test('the delete button is disabled until a path is selected', async function (assert) {
@@ -2786,7 +2786,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       await render(
         <template>
           <WhiteboardEditor
-            class="h-240 w-400"
+            class="h-250 w-400"
             @paths={{given}}
             @onCreate={{onCreate}}
             @onUpdate={{onUpdate}}
@@ -3166,7 +3166,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       await render(
         <template>
           <WhiteboardEditor
-            class="h-240 w-400"
+            class="h-250 w-400"
             @paths={{noPaths}}
             @onCreate={{onCreate}}
             @onUpdate={{onUpdate}}
