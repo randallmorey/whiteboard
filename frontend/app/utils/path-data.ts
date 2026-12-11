@@ -152,7 +152,7 @@ function controlsOf(from: Node, to: Node): [Point, Point] | undefined {
  * @param value - the number
  * @returns it rounded to `PRECISION` places, in its shortest form
  */
-function formatNumber(value: number): string {
+export function formatNumber(value: number): string {
   const scale = 10 ** PRECISION;
   return String(Math.round(value * scale) / scale);
 }
