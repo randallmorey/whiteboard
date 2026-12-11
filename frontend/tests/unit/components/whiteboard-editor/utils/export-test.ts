@@ -2,6 +2,7 @@ import { module, test } from 'qunit';
 import { COLORS, type Path } from 'whiteboard-frontend/utils/drawing';
 import {
   EXPORT_MARGIN,
+  JPEG_QUALITY,
   RASTER_SCALE,
   exportBounds,
   exportSvg,
@@ -281,8 +282,8 @@ module('Unit | Utility | export', function () {
       assert.deepEqual(unit(150, 100), [0, 0, 0, 255], 'the stroke is black');
     });
 
-    test('a JPEG is the same size, on white, and as crisp as the PNG', async function (assert) {
-      // Fine and medium strokes in every color, where blurring shows most.
+    test(`a JPEG is the PNG's picture, at quality ${JPEG_QUALITY}`, async function (assert) {
+      // Fine and medium strokes in every color, where the quality shows most.
       const svg = exportSvg(
         COLORS.map(({ stroke }, index) =>
           pathOf(`M100 ${100 + index * 20}L300 ${110 + index * 20}`, {
@@ -293,27 +294,27 @@ module('Unit | Utility | export', function () {
         COLORS_BY_CLASS,
       );
       const jpeg = await rasterize(svg, 'image/jpeg');
-      const png = await pixels(await rasterize(svg));
+      const png = await rasterize(svg);
+      // The PNG is lossless, so encoding its pixels at `JPEG_QUALITY` is what
+      // the JPEG should be, however the encoder treats them.
+      const bitmap = await createImageBitmap(png);
+      const canvas = document.createElement('canvas');
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      canvas.getContext('2d')?.drawImage(bitmap, 0, 0);
+      const expected = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob(resolve, 'image/jpeg', JPEG_QUALITY),
+      );
       const { width, height, at } = await pixels(jpeg);
-      let worst = 0;
-      for (let y = 0; y < height; y++) {
-        for (let x = 0; x < width; x++) {
-          const ours = at(x, y);
-          const lossless = png.at(x, y);
-          for (let channel = 0; channel < 3; channel++) {
-            worst = Math.max(
-              worst,
-              Math.abs((ours[channel] ?? 0) - (lossless[channel] ?? 0)),
-            );
-          }
-        }
-      }
 
       assert.strictEqual(jpeg.type, 'image/jpeg');
-      assert.deepEqual([width, height], [png.width, png.height]);
+      assert.deepEqual([width, height], [bitmap.width, bitmap.height]);
       assert.deepEqual(at(0, 0), [255, 255, 255, 255], 'the margin is white');
-      // Below quality 1, colors smear by about 50.
-      assert.true(worst <= 8, `no channel strays by more than 8; ${worst} did`);
+      assert.deepEqual(
+        new Uint8Array(await jpeg.arrayBuffer()),
+        new Uint8Array((await expected?.arrayBuffer()) ?? new ArrayBuffer(0)),
+        `it's encoded at quality ${JPEG_QUALITY}`,
+      );
     });
   });
 });
