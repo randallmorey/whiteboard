@@ -2,6 +2,8 @@ import { module, test } from 'qunit';
 import {
   formatPath,
   formatShape,
+  isPathData,
+  MAX_PATH_DATA_LENGTH,
   mapNodes,
   parseShape,
   PRECISION,
@@ -170,5 +172,44 @@ module('Unit | Utility | path-data', function () {
     mapNodes(shape, translation(1, 1));
 
     assert.deepEqual(shape, before);
+  });
+
+  module('isPathData', function () {
+    test('it takes what the API documents as valid', function (assert) {
+      for (const d of [
+        'M10 20L10 20',
+        'M-5 -3L4.25 8',
+        'M0 0L9 0L9 9Z',
+        'M0 0L1 1M5 5L6 6',
+        'M10 20C1.5 2 3 4 5 6L7 8',
+        'M1 1Z',
+      ]) {
+        assert.true(isPathData(d), d);
+      }
+    });
+
+    test('it rejects what the API documents as invalid, and what isn’t text', function (assert) {
+      for (const d of [
+        '',
+        'M1 1',
+        'm1 1l2 2',
+        'M1,1L2 2',
+        'M1 1L2 2.123',
+        'M1 1L1e21 2',
+        'M1 1L12345678 2',
+        ' M1 1L2 2',
+        null,
+        42,
+      ]) {
+        assert.false(isPathData(d), String(d));
+      }
+    });
+
+    test(`it takes at most ${MAX_PATH_DATA_LENGTH} characters`, function (assert) {
+      const longest = `M0 0${'L1 1'.repeat((MAX_PATH_DATA_LENGTH - 4) / 4)}`;
+      assert.strictEqual(longest.length, MAX_PATH_DATA_LENGTH);
+      assert.true(isPathData(longest));
+      assert.false(isPathData(`${longest}Z`));
+    });
   });
 });

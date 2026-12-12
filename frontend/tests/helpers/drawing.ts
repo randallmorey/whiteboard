@@ -1,4 +1,9 @@
-import { find, triggerEvent, triggerKeyEvent } from '@ember/test-helpers';
+import {
+  find,
+  settled,
+  triggerEvent,
+  triggerKeyEvent,
+} from '@ember/test-helpers';
 import { present } from 'whiteboard-frontend/tests/helpers';
 
 // Pointer helpers for drawing on a drawing editor's `svg[data-drawing]`.
@@ -385,4 +390,58 @@ export async function pressAndMove(
     await triggerEvent(svg, 'pointermove', pointer(point));
   }
   await lift(svg, pointer(coords.at(-1) ?? start));
+}
+
+/**
+ * What a clipboard event left:  whether it was default-prevented, and its
+ * clipboard, with whatever was copied to it.
+ */
+export interface ClipboardResult {
+  prevented: boolean;
+  data: DataTransfer;
+}
+
+/**
+ * Dispatches a real, cancelable clipboard event at `target` (by default,
+ * the body, where a browser sends one with no text selected), as a shortcut
+ * or the Edit menu would, then waits for everything to settle.  Its clipboard
+ * starts with `data` (format to value), as a paste's holds what was copied.
+ * As in ember-notes.
+ *
+ * @param type - the event's type
+ * @param data - what the clipboard holds, by format
+ * @param target - where it's sent
+ * @returns what it left
+ */
+export async function clipboardEvent(
+  type: 'copy' | 'cut' | 'paste',
+  data: Record<string, string> = {},
+  target: EventTarget = document.body,
+): Promise<ClipboardResult> {
+  const clipboardData = new DataTransfer();
+  for (const [format, value] of Object.entries(data)) {
+    clipboardData.setData(format, value);
+  }
+  const event = new ClipboardEvent(type, {
+    clipboardData,
+    bubbles: true,
+    cancelable: true,
+  });
+  target.dispatchEvent(event);
+  await settled();
+  return { prevented: event.defaultPrevented, data: clipboardData };
+}
+
+/**
+ * Copies with a clipboard event, then pastes what it copied with another,
+ * both at the body.
+ *
+ * @returns what the paste left
+ */
+export async function copyAndPaste(): Promise<ClipboardResult> {
+  const { data } = await clipboardEvent('copy');
+  return clipboardEvent('paste', {
+    'text/plain': data.getData('text/plain'),
+    'text/html': data.getData('text/html'),
+  });
 }

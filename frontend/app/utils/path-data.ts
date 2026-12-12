@@ -85,6 +85,44 @@ function lastNode(subpath: Subpath): Node {
 const COMMAND = /([MLCZ])([^MLCZ]*)/g;
 
 /**
+ * The most characters the API stores in a path's data (docs/api.md §2).
+ */
+export const MAX_PATH_DATA_LENGTH = 100_000;
+
+/**
+ * A number as the API takes it (docs/api.md §2).
+ */
+const NUMBER = String.raw`-?\d{1,7}(?:\.\d{1,2})?`;
+
+/**
+ * Two numbers, a point's x and y.
+ */
+const PAIR = `${NUMBER} ${NUMBER}`;
+
+/**
+ * Path data as the API takes it, copied from docs/api.md §2.
+ */
+const PATH_DATA = new RegExp(
+  `^(?:M${PAIR}(?:(?:L${PAIR}|C${PAIR} ${PAIR} ${PAIR})+Z?|Z))+$`,
+);
+
+/**
+ * For data from outside the app, such as a clipboard, before `parseShape`,
+ * which assumes it, and for data made from it, which may have left the API's
+ * range:  whether the API would store it.
+ *
+ * @param value - anything
+ * @returns whether it's path data the API takes
+ */
+export function isPathData(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length <= MAX_PATH_DATA_LENGTH &&
+    PATH_DATA.test(value)
+  );
+}
+
+/**
  * A segment back to the start just before `Z` is folded into the closing
  * segment, so the start isn't two anchors on one point.
  *
