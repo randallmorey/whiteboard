@@ -3,6 +3,7 @@ import {
   click,
   find,
   findAll,
+  focus,
   render,
   select,
   settled,
@@ -13,6 +14,8 @@ import { tracked } from '@glimmer/tracking';
 import { present, setupRenderingTest } from 'whiteboard-frontend/tests/helpers';
 import {
   client,
+  clipboardEvent,
+  copyAndPaste,
   drag,
   dragNow,
   hover,
@@ -36,6 +39,7 @@ import WhiteboardEditor, {
   DRAG_THRESHOLD_PX,
   HISTORY_DEPTH,
   IS_APPLE,
+  PASTE_OFFSET,
   type RemotePaths,
 } from 'whiteboard-frontend/components/whiteboard-editor';
 import {
@@ -49,6 +53,11 @@ import {
   lightColors,
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/export';
 import DownloadsService from 'whiteboard-frontend/services/downloads';
+import {
+  clipboardMarkup,
+  parseClipboard,
+  type CopiedPath,
+} from 'whiteboard-frontend/components/whiteboard-editor/utils/clipboard';
 
 const DRAWING = 'svg[data-drawing]';
 const OVERLAY = 'svg[data-overlay]';
@@ -308,6 +317,16 @@ class State {
    * Passed as `@paths`.
    */
   @tracked paths: readonly Path[] = [];
+}
+
+/**
+ * Whether the editor is shown, so a test can take it away.
+ */
+class Shown {
+  /**
+   * Whether it's shown.
+   */
+  @tracked value = true;
 }
 
 /**
@@ -3354,6 +3373,657 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       assert.strictEqual(started?.blob.type, 'image/jpeg');
       const bitmap = await createImageBitmap(present(started, 'a JPEG').blob);
       assert.deepEqual([bitmap.width, bitmap.height], [344, 540]);
+    });
+  });
+
+  module('cut, copy, and paste', function () {
+    /**
+     * Checks that the clipboard's text and HTML are the same, then reads them.
+     *
+     * @param assert - QUnit's
+     * @param data - a clipboard
+     * @returns the paths on it, as a paste reads them
+     */
+    function copied(assert: Assert, data: DataTransfer): CopiedPath[] {
+      const html = data.getData('text/html');
+      assert.strictEqual(data.getData('text/plain'), html, 'text and HTML');
+      return present(parseClipboard(html), 'the copied paths');
+    }
+
+    /**
+     * @param paths - what to put on the clipboard
+     * @returns it pasted, as copied from this app
+     */
+    const pastePaths = (...paths: CopiedPath[]) =>
+      clipboardEvent('paste', { 'text/plain': clipboardMarkup(paths) });
+
+    /**
+     * @returns each drawn path's ID
+     */
+    const ids = () => paths().map((element) => element.dataset['id']);
+
+    /**
+     * @param element - a drawn path
+     * @returns what it draws
+     */
+    const pathOf = (element: SVGPathElement): Path => ({
+      id: present(element.dataset['id'], 'its ID'),
+      strokeColor: element.getAttribute('class') as Path['strokeColor'],
+      strokeWidth: Number(
+        element.getAttribute('stroke-width'),
+      ) as Path['strokeWidth'],
+      d: present(element.getAttribute('d'), 'its data'),
+    });
+
+    test('copying writes the selected paths as this app’s SVG, as text and HTML', async function (assert) {
+      await setup(TWO_PATHS, 'Select');
+      await drag(path(0), [150, 100]);
+      const before = drawing().outerHTML;
+
+      const { prevented, data } = await clipboardEvent('copy');
+
+      assert.true(prevented, 'the copy is default-prevented');
+      assert.deepEqual(copied(assert, data), [
+        {
+          strokeColor: 'text-success-500',
+          strokeWidth: 8,
+          d: 'M100 100L200 100',
+        },
+      ]);
+      const svg = present(
+        new DOMParser()
+          .parseFromString(data.getData('text/plain'), 'image/svg+xml')
+          .querySelector('svg'),
+        'the copied SVG',
+      );
+      assert.strictEqual(svg.getAttribute('data-whiteboard-paths'), '1');
+      assert.strictEqual(
+        svg.getAttribute('viewBox'),
+        '64 64 172 72',
+        'framed as an export',
+      );
+      assert.notOk(
+        data.getData('text/plain').includes('p0'),
+        'without the path’s ID',
+      );
+      assert.strictEqual(drawing().outerHTML, before, 'nothing changes');
+      assert.deepEqual(outlined(), ['M100 100L200 100'], 'it stays selected');
+      assert.dom('[aria-label="Undo"]').isDisabled('it isn’t an edit');
+      assert.deepEqual(edits, []);
+    });
+
+    test('copying several paths copies them bottom to top', async function (assert) {
+      await setup(THREE_PATHS, 'Select');
+      await drag(path(2), [150, 300]);
+      await drag(path(0), SHIFT, [150, 100]);
+
+      const { data } = await clipboardEvent('copy');
+
+      assert.deepEqual(
+        copied(assert, data).map(({ d }) => d),
+        ['M100 100L200 100', 'M100 300L200 300'],
+      );
+    });
+
+    test('copying works wherever focus is, but text fields', async function (assert) {
+      await setup(TWO_PATHS, 'Select');
+      await drag(path(1), [150, 300]);
+      await focus('[aria-label="Color"]');
+
+      const { prevented, data } = await clipboardEvent('copy');
+
+      assert.true(prevented);
+      assert.deepEqual(
+        copied(assert, data).map(({ d }) => d),
+        ['M100 300L200 300'],
+      );
+    });
+
+    test('with nothing selected, copy and cut are left alone', async function (assert) {
+      await setup(TWO_PATHS);
+
+      for (const type of ['copy', 'cut'] as const) {
+        const { prevented, data } = await clipboardEvent(type);
+        assert.false(prevented, `the ${type} is not default-prevented`);
+        assert.deepEqual([...data.types], [], 'nothing is copied');
+      }
+      assert.strictEqual(paths().length, 2);
+      await settledWithNoEdits(assert);
+    });
+
+    test('a copy pastes back as new paths, offset, on top and selected', async function (assert) {
+      await setup(TWO_PATHS, 'Select');
+      await drag([50, 50], [250, 350]);
+      edits = [];
+      const paste = await copyAndPaste();
+
+      assert.true(paste.prevented, 'the paste is default-prevented');
+      const created = paths().slice(2);
+      assert.deepEqual(ids().slice(0, 2), ['p0', 'p1'], 'the originals stay');
+      assert.deepEqual(
+        created.map((element) => element.getAttribute('d')),
+        ['M124 124L224 124', 'M124 324L224 324'],
+        `${PASTE_OFFSET} right and down, in the same order`,
+      );
+      for (const element of created) {
+        const id = present(element.dataset['id'], 'an ID');
+        assert.true(UUID.test(id), `${id} is a new ID`);
+      }
+      assert.deepEqual(
+        created
+          .map(pathOf)
+          .map(({ strokeColor, strokeWidth }) => [strokeColor, strokeWidth]),
+        [
+          ['text-success-500', 8],
+          ['text-foreground', 4],
+        ],
+        'in their own styles',
+      );
+      assert.deepEqual(
+        edits,
+        created.map((element) => ['create', pathOf(element)]),
+        'reported as created',
+      );
+      assert.deepEqual(
+        outlined(),
+        ['M124 124L224 124', 'M124 324L224 324'],
+        'they replace the selection',
+      );
+    });
+
+    test('pasting selects the pasted paths with the select tool, and shows their style', async function (assert) {
+      await setup();
+      assert.dom('[aria-label="Marker"]').hasAria('pressed', 'true');
+
+      await pastePaths({
+        strokeColor: 'text-primary-500',
+        strokeWidth: 16,
+        d: 'M100 100L200 100',
+      });
+
+      assert.dom('[aria-label="Select"]').hasAria('pressed', 'true');
+      assert.deepEqual(outlined(), ['M100 100L200 100'], 'in place');
+      assert.dom('[aria-label="Color"]').hasValue('text-primary-500');
+      assert.dom('[aria-label="Size"]').hasValue('16');
+      assert.dom(path(0)).hasClass('text-primary-500');
+      assert.dom(path(0)).hasAttribute('stroke-width', '16');
+      assert.dom(path(0)).hasAttribute('stroke', 'currentColor');
+      assert.dom('[aria-label="Delete selected paths"]').isEnabled();
+    });
+
+    test('pasting again steps clear of every earlier paste', async function (assert) {
+      await setup(TWO_PATHS, 'Select');
+      await drag(path(0), [150, 100]);
+      const { data } = await clipboardEvent('copy');
+      const clipboard = { 'text/html': data.getData('text/html') };
+
+      await clipboardEvent('paste', clipboard);
+      await clipboardEvent('paste', clipboard);
+      await clipboardEvent('paste', clipboard);
+
+      assert.deepEqual(
+        paths()
+          .slice(2)
+          .map((element) => element.getAttribute('d')),
+        ['M124 124L224 124', 'M148 148L248 148', 'M172 172L272 172'],
+      );
+      assert.deepEqual(outlined(), ['M172 172L272 172'], 'the last selected');
+      assert.strictEqual(edits.length, 3);
+    });
+
+    test('a paste steps clear of a drawn path even if its data is written otherwise', async function (assert) {
+      await setup(drawingOf('M100.50 100L200 100'));
+
+      await pastePaths({
+        strokeColor: 'text-foreground',
+        strokeWidth: 4,
+        d: 'M100.5 100L200 100',
+      });
+
+      assert.dom(path(1)).hasAttribute('d', 'M124.5 124L224 124');
+    });
+
+    test('a paste out of view is centred in view, panned or not', async function (assert) {
+      await setup([], 'Pan');
+      const far = {
+        strokeColor: 'text-foreground',
+        strokeWidth: 4,
+        d: 'M5000 5000L5100 5000',
+      } as const;
+
+      await pastePaths(far);
+      assert.dom(path(0)).hasAttribute('d', 'M750 450L850 450');
+
+      await click('[aria-label="Pan"]');
+      await drag([800, 450], [700, 400]);
+      assert.dom(DRAWING).hasAttribute('viewBox', '100 50 1600 900');
+      await pastePaths(far);
+      assert.dom(path(1)).hasAttribute('d', 'M850 500L950 500');
+    });
+
+    test('a paste partly in view stays where it was copied from', async function (assert) {
+      await setup();
+
+      await pastePaths({
+        strokeColor: 'text-foreground',
+        strokeWidth: 4,
+        d: 'M-100 -100L100 100',
+      });
+
+      assert.dom(path(0)).hasAttribute('d', 'M-100 -100L100 100');
+    });
+
+    test('a paste is one step:  undo deletes it and redo pastes it again, on top', async function (assert) {
+      await setup(TWO_PATHS, 'Select');
+      await drag([50, 50], [250, 350]);
+      await copyAndPaste();
+      const pasted = paths().slice(2).map(pathOf);
+      edits = [];
+
+      assert.true(await undoKey(), 'Mod-z');
+      assert.deepEqual(ids(), ['p0', 'p1']);
+      assert.deepEqual(
+        edits,
+        pasted.map(({ id }) => ['delete', id]),
+      );
+      assert.dom(OUTLINE).doesNotExist('nothing is selected');
+      assert.dom('[aria-label="Undo"]').isDisabled('one step');
+
+      edits = [];
+      assert.true(await redoKey(), 'Shift-Mod-z');
+      assert.deepEqual(ids(), ['p0', 'p1', ...pasted.map(({ id }) => id)]);
+      assert.deepEqual(
+        edits,
+        pasted.map((created) => ['create', created]),
+      );
+    });
+
+    test('cutting copies and deletes the selection, as one step', async function (assert) {
+      await setup(THREE_PATHS, 'Select');
+      await drag(path(2), [150, 300]);
+      await drag(path(0), SHIFT, [150, 100]);
+
+      const { prevented, data } = await clipboardEvent('cut');
+
+      assert.true(prevented, 'the cut is default-prevented');
+      assert.deepEqual(
+        copied(assert, data).map(({ d }) => d),
+        ['M100 100L200 100', 'M100 300L200 300'],
+      );
+      assert.deepEqual(ids(), ['p1']);
+      assert.dom(OUTLINE).doesNotExist('nothing is selected');
+      assert.deepEqual(
+        edits,
+        [
+          ['delete', 'p2'],
+          ['delete', 'p0'],
+        ],
+        'as the delete button reports them',
+      );
+
+      edits = [];
+      await undoKey();
+      assert.deepEqual(ids(), ['p1', 'p0', 'p2'], 'back on top, in order');
+      assert.deepEqual(edits, [
+        ['create', present(THREE_PATHS[0], 'p0')],
+        ['create', present(THREE_PATHS[2], 'p2')],
+      ]);
+      assert.dom('[aria-label="Undo"]').isDisabled('one step');
+
+      edits = [];
+      await redoKey();
+      assert.deepEqual(ids(), ['p1']);
+      assert.deepEqual(edits, [
+        ['delete', 'p0'],
+        ['delete', 'p2'],
+      ]);
+    });
+
+    test('a cut pastes back in place, with new IDs, and each undoes alone', async function (assert) {
+      await setup(TWO_PATHS, 'Select');
+      await drag(path(0), [150, 100]);
+      const { data } = await clipboardEvent('cut');
+
+      await clipboardEvent('paste', { 'text/html': data.getData('text/html') });
+
+      assert.strictEqual(paths().length, 2);
+      assert.dom(path(1)).hasAttribute('d', 'M100 100L200 100');
+      assert.notStrictEqual(ids()[1], 'p0');
+      assert.dom(path(1)).hasClass('text-success-500');
+
+      await undoKey();
+      assert.deepEqual(ids(), ['p1'], 'the paste is undone');
+      await undoKey();
+      assert.deepEqual(ids(), ['p1', 'p0'], 'then the cut');
+    });
+
+    test('the clipboard is left to text fields', async function (assert) {
+      await setup(TWO_PATHS, 'Select');
+      await drag(path(0), [150, 100]);
+      const { data } = await clipboardEvent('copy');
+      const input = document.createElement('input');
+      canvas().after(input);
+      input.focus();
+
+      try {
+        for (const type of ['copy', 'cut'] as const) {
+          const result = await clipboardEvent(type, {}, input);
+          assert.false(
+            result.prevented,
+            `the ${type} is not default-prevented`,
+          );
+          assert.deepEqual([...result.data.types], [], 'nothing is copied');
+        }
+        const paste = await clipboardEvent(
+          'paste',
+          { 'text/plain': data.getData('text/plain') },
+          input,
+        );
+        assert.false(paste.prevented, 'the paste is not default-prevented');
+        const before = await clipboardEvent('copy', {}, document.body);
+        assert.false(before.prevented, 'even sent elsewhere');
+      } finally {
+        input.remove();
+      }
+
+      assert.deepEqual(ids(), ['p0', 'p1']);
+      assert.deepEqual(outlined(), ['M100 100L200 100'], 'still selected');
+      await settledWithNoEdits(assert);
+    });
+
+    test('with text selected on the page, copy and cut are left to it', async function (assert) {
+      await setup(TWO_PATHS, 'Select');
+      await drag(path(0), [150, 100]);
+      const text = document.createElement('p');
+      text.textContent = 'Some text';
+      canvas().after(text);
+      const selection = present(document.getSelection(), 'the selection');
+
+      try {
+        selection.selectAllChildren(text);
+        for (const type of ['copy', 'cut'] as const) {
+          const { prevented } = await clipboardEvent(type);
+          assert.false(prevented, `the ${type} is not default-prevented`);
+        }
+      } finally {
+        selection.removeAllRanges();
+        text.remove();
+      }
+
+      assert.strictEqual(paths().length, 2);
+      await settledWithNoEdits(assert);
+    });
+
+    test('pasting anything but this app’s copy does nothing', async function (assert) {
+      await setup(TWO_PATHS);
+      const before = drawing().outerHTML;
+
+      /**
+       * @param inner - the SVG's content
+       * @param attributes - the SVG's attributes
+       * @returns an SVG document
+       */
+      const svg = (inner: string, attributes = 'data-whiteboard-paths="1"') =>
+        `<svg xmlns="http://www.w3.org/2000/svg" ${attributes}>${inner}</svg>`;
+      /**
+       * @param attributes - the path's attributes
+       * @returns this app's SVG of one path
+       */
+      const one = (attributes: string) => svg(`<path ${attributes}/>`);
+      const good = 'class="text-foreground" stroke-width="4"';
+
+      const clipboards: [string, Record<string, string>][] = [
+        ['nothing', {}],
+        [
+          'text',
+          { 'text/plain': 'Some text', 'text/html': '<p>Some text</p>' },
+        ],
+        [
+          'another app’s SVG',
+          { 'text/plain': svg(`<path ${good} d="M0 0L1 1"/>`, '') },
+        ],
+        [
+          'another version',
+          {
+            'text/plain': svg(
+              `<path ${good} d="M0 0L1 1"/>`,
+              'data-whiteboard-paths="2"',
+            ),
+          },
+        ],
+        ['no paths', { 'text/plain': svg('') }],
+        [
+          'another color',
+          {
+            'text/plain': one(
+              'class="text-pink-500" stroke-width="4" d="M0 0L1 1"',
+            ),
+          },
+        ],
+        [
+          'two colors',
+          {
+            'text/plain': one(
+              'class="text-foreground text-danger-500" stroke-width="4" d="M0 0L1 1"',
+            ),
+          },
+        ],
+        [
+          'another width',
+          {
+            'text/plain': one(
+              'class="text-foreground" stroke-width="5" d="M0 0L1 1"',
+            ),
+          },
+        ],
+        [
+          'a width written otherwise',
+          {
+            'text/plain': one(
+              'class="text-foreground" stroke-width="4.0" d="M0 0L1 1"',
+            ),
+          },
+        ],
+        [
+          'no width',
+          { 'text/plain': one('class="text-foreground" d="M0 0L1 1"') },
+        ],
+        ['relative data', { 'text/plain': one(`${good} d="m0 0l1 1"`) }],
+        ['a lone move', { 'text/plain': one(`${good} d="M1 1"`) }],
+        ['too precise', { 'text/plain': one(`${good} d="M1 1L2 2.123"`) }],
+        ['out of range', { 'text/plain': one(`${good} d="M1 1L1e21 2"`) }],
+        [
+          'too long',
+          { 'text/plain': one(`${good} d="M0 0${'L1 1'.repeat(25_000)}"`) },
+        ],
+        ['no data', { 'text/plain': one(good) }],
+        [
+          'another element',
+          { 'text/plain': svg(`<path ${good} d="M0 0L1 1"/><circle r="5"/>`) },
+        ],
+        [
+          'a group',
+          { 'text/plain': svg(`<g><path ${good} d="M0 0L1 1"/></g>`) },
+        ],
+        [
+          'a path with content',
+          {
+            'text/plain': svg(
+              `<path ${good} d="M0 0L1 1"><title>Line</title></path>`,
+            ),
+          },
+        ],
+        [
+          'a script',
+          {
+            'text/plain': svg(
+              `<path ${good} d="M0 0L1 1"/><script>alert(1)</script>`,
+            ),
+          },
+        ],
+        [
+          'more than the SVG',
+          { 'text/html': `<p>Hi</p>${one(`${good} d="M0 0L1 1"`)}` },
+        ],
+        ['two SVGs', { 'text/plain': one(`${good} d="M0 0L1 1"`).repeat(2) }],
+      ];
+      for (const [name, data] of clipboards) {
+        const { prevented } = await clipboardEvent('paste', data);
+        assert.false(prevented, `${name}: not default-prevented`);
+      }
+
+      assert.strictEqual(drawing().outerHTML, before);
+      assert.dom('[aria-label="Undo"]').isDisabled();
+      await settledWithNoEdits(assert);
+    });
+
+    test('a paste takes the HTML, else the text', async function (assert) {
+      await setup();
+      /**
+       * @param d - its data
+       * @returns this app's copy of a line
+       */
+      const line = (d: string) =>
+        clipboardMarkup([
+          { strokeColor: 'text-foreground', strokeWidth: 4, d },
+        ]);
+
+      await clipboardEvent('paste', {
+        'text/plain': line('M0 0L10 0'),
+        'text/html': `<meta charset="utf-8">${line('M0 0L20 0')}`,
+      });
+      assert.dom(path(0)).hasAttribute('d', 'M0 0L20 0', 'the HTML');
+
+      await clipboardEvent('paste', {
+        'text/plain': line('M0 0L10 0'),
+        'text/html': '<p>Not a drawing</p>',
+      });
+      assert.dom(path(1)).hasAttribute('d', 'M0 0L10 0', 'the text');
+    });
+
+    test('a paste that would leave the API’s range does nothing', async function (assert) {
+      // It spans the view, so it's pasted where it was, and steps off itself.
+      const wide = 'M-9999999 100L9999999 100';
+      await setup(drawingOf(wide), 'Select');
+      await drag(path(0), [150, 100]);
+
+      const { prevented } = await copyAndPaste();
+
+      assert.false(prevented);
+      assert.deepEqual(ids(), ['p0']);
+      await settledWithNoEdits(assert);
+    });
+
+    test('mid-drag, the clipboard is left alone', async function (assert) {
+      await setup(TWO_PATHS, 'Select');
+      await drag(path(0), [150, 100]);
+      const { data } = await clipboardEvent('copy');
+      const p = await press(path(0), [150, 100]);
+
+      const copy = await clipboardEvent('copy');
+      const cut = await clipboardEvent('cut');
+      const paste = await clipboardEvent('paste', {
+        'text/html': data.getData('text/html'),
+      });
+      await p.up();
+
+      assert.false(copy.prevented, 'the copy is not default-prevented');
+      assert.deepEqual([...copy.data.types], []);
+      assert.false(cut.prevented, 'the cut is not default-prevented');
+      assert.false(paste.prevented, 'the paste is not default-prevented');
+      assert.deepEqual(ids(), ['p0', 'p1'], 'nothing is cut or pasted');
+      await settledWithNoEdits(assert);
+    });
+
+    test('a clipboard event without a clipboard does nothing', async function (assert) {
+      await setup(TWO_PATHS, 'Select');
+      await drag(path(0), [150, 100]);
+
+      /**
+       * @param type - the event's type
+       * @returns whether it was default-prevented
+       */
+      const dispatch = (type: string) => {
+        const event = new ClipboardEvent(type, {
+          bubbles: true,
+          cancelable: true,
+        });
+        document.body.dispatchEvent(event);
+        return event.defaultPrevented;
+      };
+
+      assert.false(dispatch('cut'), 'a cut is not default-prevented');
+      assert.false(dispatch('paste'), 'nor a paste');
+      assert.strictEqual(paths().length, 2);
+      await settledWithNoEdits(assert);
+    });
+
+    test('Safari’s before events are claimed when the editor would take the clipboard', async function (assert) {
+      await setup(TWO_PATHS);
+
+      /**
+       * @param type - the event's type
+       * @param target - where it's sent
+       * @returns whether it was default-prevented
+       */
+      const prevented = (type: string, target: Element) => {
+        const event = new Event(type, { bubbles: true, cancelable: true });
+        target.dispatchEvent(event);
+        return event.defaultPrevented;
+      };
+      /**
+       * @param target - where they're sent
+       * @returns whether each was default-prevented
+       */
+      const all = (target: Element = document.body) =>
+        ['beforecopy', 'beforecut', 'beforepaste'].map((type) =>
+          prevented(type, target),
+        );
+
+      assert.deepEqual(all(), [false, false, true], 'with nothing selected');
+
+      await click('[aria-label="Select"]');
+      await drag(path(0), [150, 100]);
+      assert.deepEqual(all(), [true, true, true], 'with a path selected');
+
+      const input = document.createElement('input');
+      canvas().after(input);
+      input.focus();
+      try {
+        assert.deepEqual(all(input), [false, false, false], 'in a text field');
+      } finally {
+        input.remove();
+      }
+    });
+
+    test('once the editor is gone, the clipboard is left alone', async function (assert) {
+      const state = new State();
+      state.paths = TWO_PATHS;
+      const shown = new Shown();
+      await render(
+        <template>
+          {{#if shown.value}}
+            <WhiteboardEditor
+              @paths={{state.paths}}
+              @onCreate={{onCreate}}
+              @onUpdate={{onUpdate}}
+              @onDelete={{onDelete}}
+            />
+          {{/if}}
+        </template>,
+      );
+      const markup = clipboardMarkup([
+        { strokeColor: 'text-foreground', strokeWidth: 4, d: 'M0 0L1 1' },
+      ]);
+
+      shown.value = false;
+      await settled();
+      const { prevented } = await clipboardEvent('paste', {
+        'text/plain': markup,
+      });
+
+      assert.false(prevented);
+      await settledWithNoEdits(assert);
     });
   });
 });

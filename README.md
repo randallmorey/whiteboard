@@ -18,6 +18,8 @@ view, edit and delete it.
 - Select strokes, by clicking or by dragging a box, then move, scale, rotate or delete
   them, or change their color or width.
 - Undo and redo.
+- Cut, copy and paste strokes, within a board or between boards. A pasted copy
+  lands just beside what it copies, and is selected.
 - Export the board as an SVG, a PNG or a JPEG, cropped to the drawing with a
   margin.
   The default color exports as black, even in dark mode.

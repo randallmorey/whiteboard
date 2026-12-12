@@ -82,3 +82,23 @@ export interface Path {
  * An edit to a path:  the fields it changes.
  */
 export type PathChanges = Partial<Omit<Path, 'id'>>;
+
+/**
+ * For values from outside the app, such as a clipboard.
+ *
+ * @param value - anything
+ * @returns whether it's a color class from `COLORS`
+ */
+export function isStrokeColor(value: unknown): value is StrokeColor {
+  return COLORS.some(({ stroke }) => stroke === value);
+}
+
+/**
+ * For values from outside the app, such as a clipboard.
+ *
+ * @param value - anything
+ * @returns whether it's a width from `SIZES`
+ */
+export function isStrokeWidth(value: unknown): value is StrokeWidth {
+  return SIZES.some(({ width }) => width === value);
+}

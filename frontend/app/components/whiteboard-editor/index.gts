@@ -25,6 +25,7 @@ import {
   allNodes,
   formatPath,
   formatShape,
+  isPathData,
   mapNodes,
   parseShape,
   type Point,
@@ -66,6 +67,10 @@ import {
   type TransformKind,
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/cursors';
 import { samePaths } from 'whiteboard-frontend/components/whiteboard-editor/utils/selection';
+import {
+  clipboardMarkup,
+  parseClipboard,
+} from 'whiteboard-frontend/components/whiteboard-editor/utils/clipboard';
 import {
   exportSvg,
   lightColors,
@@ -176,6 +181,13 @@ const RASTERS = {
   png: { type: 'image/png', filename: 'whiteboard.png' },
   jpeg: { type: 'image/jpeg', filename: 'whiteboard.jpg' },
 } as const;
+
+/**
+ * Drawing units a paste steps right and down, each way, off drawn paths it
+ * would hide exactly (see `pasteOffset`):  clear at any width the toolbar
+ * offers, yet near enough to read as a copy of what it's beside.
+ */
+export const PASTE_OFFSET = 24;
 
 /**
  * How many edits undo reaches back, as in ProseMirror's history.
@@ -532,6 +544,17 @@ function editsText(target: EventTarget | null): boolean {
 }
 
 /**
+ * A copy or cut of the page's own text mustn't be taken for the selection's.
+ * The canvas is `select-none`, so text selected is never the editor's.
+ *
+ * @returns whether any text is selected on the page
+ */
+function hasTextSelection(): boolean {
+  const selection = document.getSelection();
+  return selection !== null && !selection.isCollapsed;
+}
+
+/**
  * @param path - a drawn path
  * @returns it, selected
  */
@@ -716,8 +739,8 @@ interface Signature {
  * Shift-click toggles, and a Shift-marquee adds.  Delete and Backspace delete
  * the selection.
  *
- * Every edit (stroke, move, scale, rotate, restyle, delete) is reported at
- * once, path by path.  Selecting isn't an edit.
+ * Every edit (stroke, move, scale, rotate, restyle, delete, cut, paste) is
+ * reported at once, path by path.  Selecting isn't an edit.
  *
  * Each edit is one step of the undo history (see `undo` and `redo`), as in
  * ember-notes:  Mod-z undoes, Shift-Mod-z and Mod-y redo, wherever focus is
@@ -737,6 +760,13 @@ interface Signature {
  * a corner, in 45° steps with Shift.  The box turns with its paths until
  * the selection changes, and its angle is never saved.  Both rewrite path
  * data (see `mapNodes`), leaving stroke widths alone.
+ *
+ * Copy, cut and paste use the system clipboard, as in ember-notes
+ * (see `clipboard`), so paths paste between boards.  Copies are this app's
+ * own SVG (see `copy`), and a paste takes nothing else:  new paths on top,
+ * where they were copied from or in view, off any drawn paths they'd hide
+ * exactly, and selected (see `paste`).  A cut and a paste are each one step
+ * of the history.
  *
  * The export menu downloads the whole drawing as an SVG, a PNG or a JPEG,
  * framed by its paths, in light mode's colors (see `exportAs`).
@@ -832,7 +862,7 @@ export default class WhiteboardEditor extends Component<Signature> {
 
   /**
    * Wherever paths are added or removed:  as the drawing mounts, as a stroke
-   * ends, as paths are deleted, undone or redone, and as changes made
+   * ends, as paths are deleted, pasted, undone or redone, and as changes made
    * elsewhere are drawn.
    */
   private countPaths(): void {
@@ -895,6 +925,59 @@ export default class WhiteboardEditor extends Component<Signature> {
   historyKeys = modifier(() => {
     document.addEventListener('keydown', this.onHistoryKey);
     return () => document.removeEventListener('keydown', this.onHistoryKey);
+  });
+
+  /**
+   * Takes copy, cut and paste for as long as the editor is shown.
+   *
+   * Uses clipboard events, not keys, as ember-notes does, so every platform's
+   * shortcuts and the Edit menu work, the system clipboard carries paths
+   * between boards and tabs, and reading it needs no permission.
+   * Like the history shortcuts, and unlike ember-notes, whose notes hold
+   * several editors, they're taken wherever focus is, as a board has one
+   * editor and the marker never focuses the canvas.  Focus in text leaves
+   * them to it (see `takesClipboard`).  An event taken is default-prevented,
+   * so the browser doesn't also act; one that isn't is left alone.
+   *
+   * Safari only fires copy, cut or paste outside editable content and without
+   * a text selection if `beforecopy`, `beforecut` or `beforepaste` is
+   * default-prevented, so each is whenever its event would be taken.
+   */
+  clipboard = modifier(() => {
+    /**
+     * @param event - a `copy`, `cut` or `paste` anywhere in the document
+     */
+    const onClipboard = (event: ClipboardEvent) => {
+      const data = event.clipboardData;
+      if (!data || !this.takesClipboard(event)) return;
+      if (event.type === 'paste') {
+        if (this.paste(data)) event.preventDefault();
+      } else {
+        this.copy(data);
+        event.preventDefault();
+        if (event.type === 'cut') this.deleteSelection();
+      }
+    };
+
+    /**
+     * Lets Safari fire the events this editor takes (see above).
+     *
+     * @param event - a `beforecopy`, `beforecut` or `beforepaste`
+     */
+    const onBefore = (event: Event) => {
+      if (this.takesClipboard(event)) event.preventDefault();
+    };
+
+    const types = ['copy', 'cut', 'paste'] as const;
+    const befores = ['beforecopy', 'beforecut', 'beforepaste'];
+    for (const type of types) document.addEventListener(type, onClipboard);
+    for (const type of befores) document.addEventListener(type, onBefore);
+    return () => {
+      for (const type of types) {
+        document.removeEventListener(type, onClipboard);
+      }
+      for (const type of befores) document.removeEventListener(type, onBefore);
+    };
   });
 
   /**
@@ -1137,6 +1220,131 @@ export default class WhiteboardEditor extends Component<Signature> {
     this.selections = [];
     this.countPaths();
     this.record(changes);
+  }
+
+  /**
+   * Leaves the clipboard to text being edited, which has its own, as undo
+   * does (see `onHistoryKey`), and to a drag, which it would fight.  Copy and
+   * cut need a selection, or they'd empty the clipboard, and no text selected
+   * on the page, which they'd copy (see `hasTextSelection`).
+   * Paste needs neither.
+   *
+   * @param event - a clipboard event, or the `before` event Safari sends
+   *                ahead of one
+   * @returns whether the editor takes it
+   */
+  private takesClipboard(event: Event): boolean {
+    if (this.gesture) return false;
+    if (editsText(event.target) || editsText(document.activeElement)) {
+      return false;
+    }
+    if (event.type === 'paste' || event.type === 'beforepaste') return true;
+    return !this.nothingSelected && !hasTextSelection();
+  }
+
+  /**
+   * Copies the selected paths, bottom to top, so they paste in the same order,
+   * as this app's own SVG (see `clipboardMarkup`).  Written as text and as
+   * HTML, as ember-notes writes a drawing, for whatever it's pasted into.
+   * Changes nothing, so it isn't an edit; a cut deletes what it copied after
+   * (see `clipboard`).
+   *
+   * @param data - the event's clipboard
+   */
+  private copy(data: DataTransfer): void {
+    assert('Something must be selected to copy it', !this.nothingSelected);
+    const markup = clipboardMarkup(
+      this.selections
+        .map(({ path }) => path)
+        .sort(byDrawingOrder)
+        .map(pathOf),
+    );
+    data.setData('text/plain', markup);
+    data.setData('text/html', markup);
+  }
+
+  /**
+   * One edit.  Takes this app's copy as HTML, else as text, as ember-notes
+   * does, and nothing else (see `parseClipboard`).  Each path is drawn anew,
+   * with a new ID, on top, in the order copied, and reported as created,
+   * so it's saved like a stroke.  The pasted paths become the selection,
+   * switching to the select tool, which is the only one that keeps one.
+   * Placed by `pasteOffset`; if that would take a path out of the API's range
+   * (see `isPathData`), nothing is pasted.
+   *
+   * @param data - the paste event's clipboard
+   * @returns whether anything was pasted
+   */
+  private paste(data: DataTransfer): boolean {
+    const copied = ['text/html', 'text/plain']
+      .map((type) => parseClipboard(data.getData(type)))
+      .find((paths) => paths !== undefined);
+    if (!copied) return false;
+    const shapes = copied.map(({ d }) => parseShape(d));
+    const offset = this.pasteOffset(shapes);
+    const created: Path[] = copied.map((path, index) => {
+      const shape = shapes[index];
+      assert('Each copied path has a shape', shape);
+      const d = formatShape(mapNodes(shape, offset));
+      return { ...path, id: randomUuid(), d };
+    });
+    if (!created.every(({ d }) => isPathData(d))) return false;
+    const drawing = this.drawing;
+    const pasted = created.map((path) => {
+      const element = createPath(path);
+      drawing.append(element);
+      this.args.onCreate(path);
+      return element;
+    });
+    this.countPaths();
+    this.record(
+      created.map((path) => ({ id: path.id, before: null, after: path })),
+    );
+    this.tool = 'select';
+    this.selections = pasted.map(selectPath);
+    this.showStyleOf(this.selections);
+    return true;
+  }
+
+  /**
+   * Where a paste goes:  where it was copied from, if any of it is in view,
+   * so a copy stays beside what it copies and a cut pastes back in place;
+   * else centred in view, as ember-notes places every paste, so it's
+   * always seen.  From there it steps `PASTE_OFFSET` right and down until
+   * none of its paths would sit exactly on a drawn one, so a copy never hides
+   * what it copies, and each paste of it lands clear of the last.
+   *
+   * @param shapes - the pasted paths', as copied
+   * @returns the matrix to move them by, in drawing coordinates
+   */
+  private pasteOffset(shapes: Shape[]): AffineMatrix {
+    const bounds = unionRects(shapes.map(pathBounds));
+    const view = this.viewBox;
+    let dx = 0;
+    let dy = 0;
+    if (!rectsIntersect(bounds, view)) {
+      dx = view.x + view.width / 2 - (bounds.x + bounds.width / 2);
+      dy = view.y + view.height / 2 - (bounds.y + bounds.height / 2);
+    }
+    // As written here, as stored data needn't match (see `TransformItem`).
+    const drawn = new Set(
+      [...this.drawing.querySelectorAll('path')].map((path) =>
+        formatShape(parseShape(dataOf(path))),
+      ),
+    );
+    /**
+     * @param step - how many `PASTE_OFFSET`s off
+     * @returns the matrix
+     */
+    const at = (step: number) =>
+      translation(dx + step * PASTE_OFFSET, dy + step * PASTE_OFFSET);
+    let step = 0;
+    while (
+      shapes.some((shape) => drawn.has(formatShape(mapNodes(shape, at(step)))))
+    ) {
+      step++;
+    }
+    return at(step);
   }
 
   /**
@@ -1788,7 +1996,12 @@ export default class WhiteboardEditor extends Component<Signature> {
   }
 
   <template>
-    <div class="flex flex-col" ...attributes {{this.historyKeys}}>
+    <div
+      class="flex flex-col"
+      ...attributes
+      {{this.historyKeys}}
+      {{this.clipboard}}
+    >
       <div
         role="toolbar"
         aria-label="Drawing tools"

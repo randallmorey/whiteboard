@@ -58,7 +58,9 @@ export interface ExportedSvg {
  * @param paths - with at least one
  * @returns the area they draw on, plus `EXPORT_MARGIN` on every side
  */
-export function exportBounds(paths: readonly Path[]): Rect {
+export function exportBounds(
+  paths: readonly Pick<Path, 'd' | 'strokeWidth'>[],
+): Rect {
   assert('Only a drawing with paths can be exported', paths.length > 0);
   const { x, y, width, height } = unionRects(
     paths.map(({ d, strokeWidth }) => {
