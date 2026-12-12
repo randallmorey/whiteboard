@@ -70,6 +70,7 @@ import { samePaths } from 'whiteboard-frontend/components/whiteboard-editor/util
 import {
   clipboardMarkup,
   parseClipboard,
+  type CopiedPath,
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/clipboard';
 import {
   exportSvg,
@@ -190,6 +191,30 @@ const RASTERS = {
 export const PASTE_OFFSET = 24;
 
 /**
+ * Drawing units an arrow key nudges the selection, and with Shift.
+ * Units, not screen px as the handles' sizes are, so a nudge moves paths by
+ * the same whole amount however wide the window, keeping their coordinates
+ * round, as Illustrator's keyboard increment does.  Shift moves ten times as
+ * far, as in most drawing apps.
+ */
+export const NUDGE = 1;
+
+/**
+ * See `NUDGE`.
+ */
+export const SHIFT_NUDGE = 10;
+
+/**
+ * Each arrow key's direction, in drawing coordinates (y runs down).
+ */
+const ARROWS: Record<string, Point> = {
+  ArrowLeft: { x: -1, y: 0 },
+  ArrowRight: { x: 1, y: 0 },
+  ArrowUp: { x: 0, y: -1 },
+  ArrowDown: { x: 0, y: 1 },
+};
+
+/**
  * How many edits undo reaches back, as in ProseMirror's history.
  */
 export const HISTORY_DEPTH = 100;
@@ -239,6 +264,47 @@ export function historyCommand(
   if (key === 'z') return event.shiftKey ? 'redo' : 'undo';
   if (key === 'y' && !event.shiftKey) return 'redo';
   return undefined;
+}
+
+/**
+ * Reads the editing shortcuts as `historyCommand` reads its own, and as
+ * ember-notes reads its group shortcut:  Mod-d duplicates and Mod-a selects
+ * every path, where Mod is ⌘ on Apple platforms and Ctrl elsewhere.
+ * Shift, Alt or the other platform's modifier makes it another shortcut.
+ * Shift may uppercase the key, so case doesn't matter.
+ *
+ * @param event - a `keydown`
+ * @param apple - whether ⌘ is the modifier
+ * @returns what the keys do, if they're an editing shortcut
+ */
+export function editCommand(
+  event: ShortcutKeys,
+  apple = IS_APPLE,
+): 'duplicate' | 'selectAll' | undefined {
+  const mod = apple ? event.metaKey : event.ctrlKey;
+  const other = apple ? event.ctrlKey : event.metaKey;
+  if (!mod || other || event.altKey || event.shiftKey) return undefined;
+  const key = event.key.toLowerCase();
+  if (key === 'd') return 'duplicate';
+  if (key === 'a') return 'selectAll';
+  return undefined;
+}
+
+/**
+ * Only Shift may be held, which nudges further; any other modifier makes it
+ * another shortcut (⌘-arrows move a text caret, Alt-arrows a word).
+ *
+ * @param event - a `keydown`
+ * @returns which way an arrow key nudges, in steps of `NUDGE` or
+ *          `SHIFT_NUDGE`, if it's one
+ */
+export function nudgeOf(event: ShortcutKeys): Point | undefined {
+  const direction = ARROWS[event.key];
+  if (!direction || event.altKey || event.ctrlKey || event.metaKey) {
+    return undefined;
+  }
+  const step = event.shiftKey ? SHIFT_NUDGE : NUDGE;
+  return { x: direction.x * step, y: direction.y * step };
 }
 
 /**
@@ -368,6 +434,28 @@ interface StrokeDrag {
 }
 
 /**
+ * A move of the selection.  Alt held as it's pressed drags copies instead,
+ * leaving the selected paths where they are, as in Illustrator.
+ */
+interface MoveDrag {
+  tool: 'move';
+  press: Press;
+  origin: Point;
+  inverse: DOMMatrix;
+  items: TransformItem[];
+  /**
+   * Whether Alt was held as it was pressed.  The copies are made once
+   * the press becomes a drag (see `startCopies`), so an Alt-click
+   * copies nothing.
+   */
+  copy: boolean;
+  /**
+   * Once the copies are made, the paths they copy, which stay put.
+   */
+  originals?: SVGPathElement[];
+}
+
+/**
  * The drag in progress, and what it needs.  A pan keeps its start's screen
  * matrix, as panning changes it.  A move only counts as an edit if something
  * ends up elsewhere.  A marquee's `base` is what was selected before
@@ -381,13 +469,7 @@ interface StrokeDrag {
 type Gesture =
   | StrokeDrag
   | { tool: 'pan'; origin: Point; start: ViewBox; inverse: DOMMatrix }
-  | {
-      tool: 'move';
-      press: Press;
-      origin: Point;
-      inverse: DOMMatrix;
-      items: TransformItem[];
-    }
+  | MoveDrag
   | {
       tool: 'marquee';
       press: Press;
@@ -736,11 +818,13 @@ interface Signature {
  * drawn, as they're the same whiteboard.
  *
  * Shift extends the selection on every platform, as in most drawing apps:
- * Shift-click toggles, and a Shift-marquee adds.  Delete and Backspace delete
- * the selection.
+ * Shift-click toggles, and a Shift-marquee adds.  Mod-a selects every path
+ * (see `selectAll`).  Delete and Backspace delete the selection,
+ * and the arrow keys nudge it (see `nudge`).
  *
- * Every edit (stroke, move, scale, rotate, restyle, delete, cut, paste) is
- * reported at once, path by path.  Selecting isn't an edit.
+ * Every edit (stroke, move, nudge, scale, rotate, restyle, delete, cut,
+ * paste, duplicate) is reported at once, path by path.
+ * Selecting isn't an edit.
  *
  * Each edit is one step of the undo history (see `undo` and `redo`), as in
  * ember-notes:  Mod-z undoes, Shift-Mod-z and Mod-y redo, wherever focus is
@@ -766,7 +850,9 @@ interface Signature {
  * own SVG (see `copy`), and a paste takes nothing else:  new paths on top,
  * where they were copied from or in view, off any drawn paths they'd hide
  * exactly, and selected (see `paste`).  A cut and a paste are each one step
- * of the history.
+ * of the history.  Mod-d duplicates the selection the same way,
+ * without the clipboard (see `duplicate`), and so does an Alt-drag,
+ * where the drag leaves the copies (see `MoveDrag`).
  *
  * The export menu downloads the whole drawing as an SVG, a PNG or a JPEG,
  * framed by its paths, in light mode's colors (see `exportAs`).
@@ -906,6 +992,13 @@ export default class WhiteboardEditor extends Component<Signature> {
   @tracked private undone: readonly HistoryStep[] = [];
 
   /**
+   * The step the last nudge recorded or extended, which the next nudge
+   * extends while it's still the last edit (see `nudge`).  Undo and
+   * redo clear it.
+   */
+  private nudged?: HistoryStep;
+
+  /**
    * @returns whether there's nothing to undo
    */
   get cannotUndo(): boolean {
@@ -920,11 +1013,16 @@ export default class WhiteboardEditor extends Component<Signature> {
   }
 
   /**
-   * Binds the history shortcuts for as long as the editor is shown.
+   * Binds the history and editing shortcuts for as long as
+   * the editor is shown.
    */
   historyKeys = modifier(() => {
     document.addEventListener('keydown', this.onHistoryKey);
-    return () => document.removeEventListener('keydown', this.onHistoryKey);
+    document.addEventListener('keydown', this.onEditKey);
+    return () => {
+      document.removeEventListener('keydown', this.onHistoryKey);
+      document.removeEventListener('keydown', this.onEditKey);
+    };
   });
 
   /**
@@ -1264,13 +1362,8 @@ export default class WhiteboardEditor extends Component<Signature> {
   }
 
   /**
-   * One edit.  Takes this app's copy as HTML, else as text, as ember-notes
-   * does, and nothing else (see `parseClipboard`).  Each path is drawn anew,
-   * with a new ID, on top, in the order copied, and reported as created,
-   * so it's saved like a stroke.  The pasted paths become the selection,
-   * switching to the select tool, which is the only one that keeps one.
-   * Placed by `pasteOffset`; if that would take a path out of the API's range
-   * (see `isPathData`), nothing is pasted.
+   * Takes this app's copy as HTML, else as text, as ember-notes does,
+   * and nothing else (see `parseClipboard`), and adds it (see `addCopies`).
    *
    * @param data - the paste event's clipboard
    * @returns whether anything was pasted
@@ -1279,7 +1372,37 @@ export default class WhiteboardEditor extends Component<Signature> {
     const copied = ['text/html', 'text/plain']
       .map((type) => parseClipboard(data.getData(type)))
       .find((paths) => paths !== undefined);
-    if (!copied) return false;
+    return copied ? this.addCopies(copied) : false;
+  }
+
+  /**
+   * Pastes the selection without the clipboard (see `addCopies`),
+   * so the copies land just beside it.  Mid-drag it does nothing, like undo.
+   */
+  @action
+  duplicate(): void {
+    if (this.gesture || this.nothingSelected) return;
+    this.addCopies(
+      this.selections
+        .map(({ path }) => path)
+        .sort(byDrawingOrder)
+        .map(pathOf),
+    );
+  }
+
+  /**
+   * One edit, for a paste and a duplicate.  Each path is drawn anew,
+   * with a new ID, on top, in the order given, and reported as created,
+   * so it's saved like a stroke.  They become the selection, switching to
+   * the select tool, which is the only one that keeps one, and focusing
+   * the canvas, so Delete and the arrow keys act on them at once
+   * (see `focusCanvas`).  Placed by `pasteOffset`; if that would take a path
+   * out of the API's range (see `isPathData`), nothing is added.
+   *
+   * @param copied - the paths, bottom to top
+   * @returns whether anything was added
+   */
+  private addCopies(copied: readonly CopiedPath[]): boolean {
     const shapes = copied.map(({ d }) => parseShape(d));
     const offset = this.pasteOffset(shapes);
     const created: Path[] = copied.map((path, index) => {
@@ -1290,7 +1413,7 @@ export default class WhiteboardEditor extends Component<Signature> {
     });
     if (!created.every(({ d }) => isPathData(d))) return false;
     const drawing = this.drawing;
-    const pasted = created.map((path) => {
+    const added = created.map((path) => {
       const element = createPath(path);
       drawing.append(element);
       this.args.onCreate(path);
@@ -1300,10 +1423,95 @@ export default class WhiteboardEditor extends Component<Signature> {
     this.record(
       created.map((path) => ({ id: path.id, before: null, after: path })),
     );
-    this.tool = 'select';
-    this.selections = pasted.map(selectPath);
-    this.showStyleOf(this.selections);
+    this.selectAs(added);
     return true;
+  }
+
+  /**
+   * Selects every path, as a marquee around them all would.  Mid-drag it does
+   * nothing, like undo.
+   */
+  @action
+  selectAll(): void {
+    if (this.gesture) return;
+    const all = [...this.drawing.querySelectorAll('path')];
+    if (all.length > 0) this.selectAs(all);
+  }
+
+  /**
+   * Selects the paths with the select tool, the only one that keeps
+   * a selection, shows their shared style in the selects, as a marquee does,
+   * and focuses the canvas (see `focusCanvas`).
+   *
+   * @param paths - at least one drawn path
+   */
+  private selectAs(paths: SVGPathElement[]): void {
+    this.tool = 'select';
+    this.selections = paths.map(selectPath);
+    this.showStyleOf(this.selections);
+    this.focusCanvas();
+  }
+
+  /**
+   * So the canvas's keys (Delete, Backspace and the arrows, see `onKeyDown`)
+   * act on a selection made by a shortcut, with no click first,
+   * without scrolling to it, as a press of the select tool focuses it.
+   */
+  private focusCanvas(): void {
+    const canvas = this.drawing.parentElement;
+    assert('The drawing is in the canvas', canvas);
+    canvas.focus({ preventScroll: true });
+  }
+
+  /**
+   * Moves the selection by whole drawing units (see `NUDGE`), reporting each
+   * path's data at once, as there's no end to wait for, as a drag has.
+   * Nudges in a row of the same paths are one step of the history, as a drag
+   * is however far it goes:  each extends the last, until any other edit,
+   * undo or redo, or another selection, ends the run (see `nudged`).  A nudge
+   * that would take a path out of the API's range (see `isPathData`)
+   * does nothing.  The box keeps its angle, as a move's does.
+   *
+   * @param by - how far, in drawing units
+   */
+  private nudge(by: Point): void {
+    const matrix = translation(by.x, by.y);
+    const items = transformItems(this.selections)
+      .map((item) => ({
+        ...item,
+        d: formatShape(mapNodes(item.shape, matrix)),
+      }))
+      .sort((a, b) => byDrawingOrder(a.path, b.path));
+    if (!items.every(({ d }) => isPathData(d))) return;
+    const changes = items.map(({ path, d, original }) => {
+      path.setAttribute('d', d);
+      const after = pathOf(path);
+      this.args.onUpdate(after.id, { d });
+      return { id: after.id, before: { ...after, d: original }, after };
+    });
+    this.selections = items.map(({ path }) => selectPath(path));
+    const last = this.done.at(-1);
+    const ids = new Set(changes.map(({ id }) => id));
+    if (
+      last &&
+      last === this.nudged &&
+      last.changes.length === ids.size &&
+      last.changes.every(({ id }) => ids.has(id))
+    ) {
+      const afters = new Map(changes.map(({ id, after }) => [id, after]));
+      const extended = {
+        ...last,
+        changes: last.changes.map((change) => ({
+          ...change,
+          after: afters.get(change.id) ?? change.after,
+        })),
+      };
+      this.done = [...this.done.slice(0, -1), extended];
+      this.nudged = extended;
+    } else {
+      this.record(changes, { before: this.boxAngle, after: this.boxAngle });
+      this.nudged = this.done.at(-1);
+    }
   }
 
   /**
@@ -1379,6 +1587,7 @@ export default class WhiteboardEditor extends Component<Signature> {
   undo(): void {
     const step = this.done.at(-1);
     if (!step || this.gesture) return;
+    this.nudged = undefined;
     this.done = this.done.slice(0, -1);
     this.undone = [...this.undone, step];
     this.replay(step, 'before');
@@ -1391,6 +1600,7 @@ export default class WhiteboardEditor extends Component<Signature> {
   redo(): void {
     const step = this.undone.at(-1);
     if (!step || this.gesture) return;
+    this.nudged = undefined;
     this.undone = this.undone.slice(0, -1);
     this.done = [...this.done, step];
     this.replay(step, 'after');
@@ -1530,6 +1740,28 @@ export default class WhiteboardEditor extends Component<Signature> {
     const command = historyCommand(event);
     if (!command || editsText(event.target)) return;
     if (command === 'undo' ? this.cannotUndo : this.cannotRedo) return;
+    event.preventDefault();
+    this[command]();
+  };
+
+  /**
+   * Duplicates or selects all on the editing shortcuts (see `editCommand`),
+   * wherever focus is, as undo does, unless it's in text, which has its own
+   * select all.  Unlike ember-notes' group shortcut, which only the focused
+   * canvas takes, as a note holds several editors and text around them.
+   *
+   * Select all is always default-prevented there, as the page's own would
+   * only highlight the toolbar.  Duplicate is only with a selection, so with
+   * none the browser's bookmark shortcut still works, as undo with nothing to
+   * undo leaves the browser's.  Mid-drag both do nothing (see `duplicate`
+   * and `selectAll`).
+   *
+   * @param event - a `keydown` anywhere in the document
+   */
+  private onEditKey = (event: KeyboardEvent): void => {
+    const command = editCommand(event);
+    if (!command || editsText(event.target)) return;
+    if (command === 'duplicate' && this.nothingSelected) return;
     event.preventDefault();
     this[command]();
   };
@@ -1738,7 +1970,58 @@ export default class WhiteboardEditor extends Component<Signature> {
       origin: toDrawing(event, inverse),
       inverse,
       items: transformItems(this.selections),
+      copy: event.altKey,
     };
+  }
+
+  /**
+   * For an Alt-drag (see `MoveDrag`), once it's a drag:  draws a copy of each
+   * path it moves, with a new ID, on top, bottom to top, and moves those
+   * instead, so the selection follows them.  Nothing is reported until
+   * the drag ends (see `endCopies`), as a stroke is only once it's drawn.
+   *
+   * @param gesture - the move
+   */
+  private startCopies(gesture: MoveDrag): void {
+    const items = [...gesture.items].sort((a, b) =>
+      byDrawingOrder(a.path, b.path),
+    );
+    const drawing = this.drawing;
+    gesture.originals = items.map(({ path }) => path);
+    gesture.items = items.map((item) => {
+      const copy = createPath({ ...pathOf(item.path), id: randomUuid() });
+      drawing.append(copy);
+      return { ...item, path: copy };
+    });
+    this.countPaths();
+    // The copies are other paths, but the box frames them as it did
+    // the originals, so it keeps its angle.
+    const angle = this.boxAngle;
+    this.selections = gesture.items.map(({ path }) => selectPath(path));
+    this.boxAngle = angle;
+  }
+
+  /**
+   * One edit:  the copies an Alt-drag moved, reported as created, where they
+   * ended up, as `addCopies` reports a paste's.  If none moved, they'd only
+   * hide what they copy, so they're taken off again, and the originals
+   * selected, as the drag began.
+   *
+   * @param gesture - the move, with its copies made
+   * @param originals - the paths they copy
+   */
+  private endCopies(gesture: MoveDrag, originals: SVGPathElement[]): void {
+    if (movedItems(gesture.items).length === 0) {
+      for (const { path } of gesture.items) path.remove();
+      this.countPaths();
+      this.selections = originals.map(selectPath);
+      return;
+    }
+    const created = gesture.items.map(({ path }) => pathOf(path));
+    for (const path of created) this.args.onCreate(path);
+    this.record(
+      created.map((path) => ({ id: path.id, before: null, after: path })),
+    );
   }
 
   /**
@@ -1769,14 +2052,24 @@ export default class WhiteboardEditor extends Component<Signature> {
 
   /**
    * The canvas holds only the drawing, so keys typed in the toolbar never
-   * reach it.  Delete and Backspace are default-prevented, so the browser
-   * doesn't also act, unless there's nothing to delete.
+   * reach it:  not text, nor the selects, which the arrows would change.
+   * Delete, Backspace and the arrow keys are default-prevented,
+   * so the browser doesn't also act (the arrows would scroll), unless there's
+   * nothing selected.  The arrows nudge the selection (see `nudgeOf`
+   * and `nudge`), but not mid-drag, which they'd fight.
    *
    * @param event - the canvas's `keydown`
    */
   @action
   onKeyDown(event: KeyboardEvent): void {
     this.reapplyShift(event);
+    const by = nudgeOf(event);
+    if (by) {
+      if (this.nothingSelected) return;
+      event.preventDefault();
+      if (!this.gesture) this.nudge(by);
+      return;
+    }
     if (event.key !== 'Delete' && event.key !== 'Backspace') return;
     if (this.nothingSelected) return;
     event.preventDefault();
@@ -1882,6 +2175,7 @@ export default class WhiteboardEditor extends Component<Signature> {
         y: start.y - (point.y - origin.y),
       };
     } else if (gesture.tool === 'move') {
+      if (gesture.copy && !gesture.originals) this.startCopies(gesture);
       const { inverse, items, origin } = gesture;
       const point = toDrawing(event, inverse);
       this.selections = transform(
@@ -1944,6 +2238,8 @@ export default class WhiteboardEditor extends Component<Signature> {
     } else if (gesture.tool === 'marquee') {
       this.marquee = null;
       this.showStyleOf(this.selections);
+    } else if (gesture.tool === 'move' && gesture.originals) {
+      this.endCopies(gesture, gesture.originals);
     } else if (gesture.tool !== 'pan') {
       const moved = movedItems(gesture.items);
       // A turn back to the start undoes the pointer's drift, too.

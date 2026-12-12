@@ -39,7 +39,9 @@ import WhiteboardEditor, {
   DRAG_THRESHOLD_PX,
   HISTORY_DEPTH,
   IS_APPLE,
+  NUDGE,
   PASTE_OFFSET,
+  SHIFT_NUDGE,
   type RemotePaths,
 } from 'whiteboard-frontend/components/whiteboard-editor';
 import {
@@ -2627,6 +2629,21 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
         assert.strictEqual(boxDirection(), 90);
       });
 
+      test('a nudge and an Alt-drag keep the box turned', async function (assert) {
+        await setup(drawingOf(ELL), 'Select');
+        await clickPath(0, 200, 100);
+        await rotateBy(90);
+
+        await pressShortcut('ArrowRight', {}, canvas());
+        assert.dom(path(0)).hasAttribute('d', 'M251 50L251 250L151 250');
+        assert.strictEqual(boxDirection(), 90, 'a nudge');
+
+        await drag(path(0), { altKey: true }, [251, 150], [301, 150]);
+        assert.strictEqual(paths().length, 2);
+        assert.deepEqual(outlined(), ['M301 50L301 250L201 250']);
+        assert.strictEqual(boxDirection(), 90, 'an Alt-drag');
+      });
+
       test('undo and redo turn the box back and forth with a rotate', async function (assert) {
         await setup(drawingOf(ELL), 'Select');
         await clickPath(0, 200, 100);
@@ -4024,6 +4041,575 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
 
       assert.false(prevented);
       await settledWithNoEdits(assert);
+    });
+  });
+
+  module('duplicate, select all, and nudge', function () {
+    /**
+     * @returns each drawn path's ID
+     */
+    const ids = () => paths().map((element) => element.dataset['id']);
+
+    /**
+     * @param element - a drawn path
+     * @returns what it draws
+     */
+    const pathOf = (element: SVGPathElement): Path => ({
+      id: present(element.dataset['id'], 'its ID'),
+      strokeColor: element.getAttribute('class') as Path['strokeColor'],
+      strokeWidth: Number(
+        element.getAttribute('stroke-width'),
+      ) as Path['strokeWidth'],
+      d: present(element.getAttribute('d'), 'its data'),
+    });
+
+    /**
+     * @returns each drawn path's data
+     */
+    const data = () => paths().map((element) => element.getAttribute('d'));
+
+    /**
+     * Duplicates with the platform's shortcut.
+     *
+     * @param target - where it's pressed
+     * @returns whether it was default-prevented
+     */
+    const duplicateKey = (target?: Element) => pressShortcut('d', MOD, target);
+
+    /**
+     * Selects all with the platform's shortcut.
+     *
+     * @param target - where it's pressed
+     * @returns whether it was default-prevented
+     */
+    const selectAllKey = (target?: Element) => pressShortcut('a', MOD, target);
+
+    /**
+     * Presses an arrow key on the canvas.
+     *
+     * @param key - which
+     * @param modifiers - the modifiers held
+     * @returns whether it was default-prevented
+     */
+    const arrow = (key: string, modifiers: Partial<KeyboardEventInit> = {}) =>
+      pressShortcut(key, modifiers, canvas());
+
+    /**
+     * Puts a text field after the canvas and focuses it, for `run`,
+     * then takes it away.
+     *
+     * @param run - what to do meanwhile
+     */
+    async function inTextField(
+      run: (input: HTMLInputElement) => Promise<void>,
+    ): Promise<void> {
+      const input = document.createElement('input');
+      canvas().after(input);
+      input.focus();
+      try {
+        await run(input);
+      } finally {
+        input.remove();
+      }
+    }
+
+    module('duplicate', function () {
+      test('Mod-d duplicates the selection beside it, on top and selected, without the clipboard', async function (assert) {
+        await setup(THREE_PATHS, 'Select');
+        await drag(path(2), [150, 300]);
+        await drag(path(0), SHIFT, [150, 100]);
+        let copies = 0;
+        /**
+         * Counts a clipboard event.
+         *
+         * @returns how many so far
+         */
+        const listener = () => copies++;
+        document.addEventListener('copy', listener);
+
+        try {
+          assert.true(await duplicateKey(), 'the bookmark is prevented');
+        } finally {
+          document.removeEventListener('copy', listener);
+        }
+
+        assert.strictEqual(copies, 0, 'the clipboard is left alone');
+        assert.deepEqual(ids().slice(0, 3), ['p0', 'p1', 'p2']);
+        const created = paths().slice(3);
+        assert.deepEqual(
+          created.map((element) => element.getAttribute('d')),
+          ['M124 124L224 124', 'M124 324L224 324'],
+          'bottom to top, beside them',
+        );
+        assert.deepEqual(
+          created.map((element) => [
+            element.getAttribute('class'),
+            element.getAttribute('stroke-width'),
+          ]),
+          [
+            ['text-danger-500', '8'],
+            ['text-success-500', '2'],
+          ],
+        );
+        for (const element of created) {
+          const id = present(element.dataset['id'], 'an ID');
+          assert.true(UUID.test(id), `${id} is a new ID`);
+        }
+        assert.deepEqual(
+          edits.map(([kind]) => kind),
+          ['create', 'create'],
+        );
+        assert.deepEqual(outlined(), ['M124 124L224 124', 'M124 324L224 324']);
+        assert.dom(canvas()).isFocused();
+      });
+
+      test('a duplicate is one step:  undo deletes it, and redo makes it again', async function (assert) {
+        await setup(TWO_PATHS, 'Select');
+        await drag([50, 50], [250, 350]);
+        await duplicateKey();
+        const created = paths()
+          .slice(2)
+          .map((element) => present(element.dataset['id'], 'an ID'));
+        edits = [];
+
+        await undoKey();
+        assert.deepEqual(ids(), ['p0', 'p1']);
+        assert.deepEqual(
+          edits,
+          created.map((id) => ['delete', id]),
+        );
+        assert.dom('[aria-label="Undo"]').isDisabled('one step');
+
+        edits = [];
+        await redoKey();
+        assert.deepEqual(ids(), ['p0', 'p1', ...created]);
+        assert.deepEqual(
+          edits.map(([kind, path]) => [kind, (path as Path).id]),
+          created.map((id) => ['create', id]),
+        );
+      });
+
+      test('duplicating a duplicate steps on again', async function (assert) {
+        await setup(TWO_PATHS, 'Select');
+        await drag(path(0), [150, 100]);
+
+        await duplicateKey();
+        await duplicateKey();
+
+        assert.deepEqual(data(), [
+          'M100 100L200 100',
+          'M100 300L200 300',
+          'M124 124L224 124',
+          'M148 148L248 148',
+        ]);
+        assert.deepEqual(outlined(), ['M148 148L248 148']);
+      });
+
+      test('with nothing selected, Mod-d is left to the browser', async function (assert) {
+        await setup(TWO_PATHS);
+
+        assert.false(await duplicateKey(), 'it bookmarks the page');
+        assert.strictEqual(paths().length, 2);
+        await settledWithNoEdits(assert);
+      });
+
+      test('other modifiers make it another shortcut', async function (assert) {
+        await setup(TWO_PATHS, 'Select');
+        await drag(path(0), [150, 100]);
+
+        for (const modifiers of [
+          {},
+          NOT_MOD,
+          { ...MOD, shiftKey: true },
+          { ...MOD, altKey: true },
+        ]) {
+          assert.false(
+            await pressShortcut('d', modifiers),
+            JSON.stringify(modifiers),
+          );
+        }
+        assert.strictEqual(paths().length, 2);
+        await settledWithNoEdits(assert);
+      });
+
+      test('Mod-d is left to text fields', async function (assert) {
+        await setup(TWO_PATHS, 'Select');
+        await drag(path(0), [150, 100]);
+
+        await inTextField(async (input) => {
+          assert.false(await duplicateKey(input));
+        });
+
+        assert.strictEqual(paths().length, 2);
+        await settledWithNoEdits(assert);
+      });
+
+      test('mid-drag, Mod-d does nothing', async function (assert) {
+        await setup(TWO_PATHS, 'Select');
+        await drag(path(0), [150, 100]);
+        const p = await press(path(0), [150, 100]);
+        await p.move(160, 100);
+
+        await duplicateKey();
+        await p.up();
+
+        assert.strictEqual(paths().length, 2);
+        assert.deepEqual(edits, [['update', 'p0', { d: 'M110 100L210 100' }]]);
+      });
+
+      test('the duplicate’s selection can be deleted at once', async function (assert) {
+        await setup(TWO_PATHS, 'Select');
+        await drag(path(0), [150, 100]);
+        await focus('[aria-label="Select"]');
+        await duplicateKey();
+        const [, , created] = ids();
+
+        await pressKey(present(document.activeElement, 'focus'), 'Delete');
+
+        assert.deepEqual(ids(), ['p0', 'p1']);
+        assert.deepEqual(edits.at(-1), [
+          'delete',
+          present(created, 'the copy'),
+        ]);
+      });
+    });
+
+    module('duplicating by Alt-drag', function () {
+      test('an Alt-drag moves copies, leaving the selection, as one step', async function (assert) {
+        await setup(TWO_PATHS, 'Select');
+        await drag([50, 50], [250, 350]);
+
+        await drag(path(0), { altKey: true }, [150, 100], [180, 140]);
+
+        assert.deepEqual(data(), [
+          'M100 100L200 100',
+          'M100 300L200 300',
+          'M130 140L230 140',
+          'M130 340L230 340',
+        ]);
+        const created = paths().slice(2).map(pathOf);
+        assert.deepEqual(
+          created.map(({ strokeColor, strokeWidth }) => [
+            strokeColor,
+            strokeWidth,
+          ]),
+          [
+            ['text-success-500', 8],
+            ['text-foreground', 4],
+          ],
+        );
+        assert.deepEqual(
+          edits,
+          created.map((path) => ['create', path]),
+          'created where they end up',
+        );
+        assert.deepEqual(outlined(), ['M130 140L230 140', 'M130 340L230 340']);
+
+        edits = [];
+        await undoKey();
+        assert.deepEqual(ids(), ['p0', 'p1']);
+        assert.deepEqual(
+          edits,
+          created.map(({ id }) => ['delete', id]),
+        );
+        assert.dom('[aria-label="Undo"]').isDisabled('one step');
+
+        edits = [];
+        await redoKey();
+        assert.deepEqual(
+          edits,
+          created.map((path) => ['create', path]),
+        );
+      });
+
+      test('an Alt-drag of an unselected path copies it alone', async function (assert) {
+        await setup(TWO_PATHS, 'Select');
+
+        await drag(path(1), { altKey: true }, [150, 300], [150, 350]);
+
+        assert.deepEqual(data(), [
+          'M100 100L200 100',
+          'M100 300L200 300',
+          'M100 350L200 350',
+        ]);
+        assert.strictEqual(edits.length, 1);
+      });
+
+      test('an Alt-click, or an Alt-drag back to the start, copies nothing', async function (assert) {
+        await setup(TWO_PATHS, 'Select');
+
+        await pressAndMove(path(0), { altKey: true }, [150, 100]);
+        assert.strictEqual(paths().length, 2, 'a click');
+        assert.deepEqual(outlined(), ['M100 100L200 100']);
+
+        await drag(
+          path(0),
+          { altKey: true },
+          [150, 100],
+          [200, 150],
+          [150, 100],
+        );
+        assert.deepEqual(ids(), ['p0', 'p1'], 'a drag back');
+        assert.deepEqual(
+          outlined(),
+          ['M100 100L200 100'],
+          'the original is selected',
+        );
+        assert.dom('[aria-label="Undo"]').isDisabled();
+        await settledWithNoEdits(assert);
+      });
+    });
+
+    module('select all', function () {
+      test('Mod-a selects every path with the select tool, showing their shared style', async function (assert) {
+        await setup(THREE_PATHS);
+        assert.dom('[aria-label="Marker"]').hasAria('pressed', 'true');
+
+        assert.true(await selectAllKey(), 'the page’s select all is prevented');
+
+        assert.dom('[aria-label="Select"]').hasAria('pressed', 'true');
+        assert.deepEqual(outlined(), [
+          'M100 100L200 100',
+          'M100 200L200 200',
+          'M100 300L200 300',
+        ]);
+        assert.dom('[aria-label="Color"]').hasValue('text-foreground', 'mixed');
+        assert.dom('[aria-label="Size"]').hasValue('4', 'mixed');
+        assert.dom(canvas()).isFocused();
+        assert.dom('[aria-label="Undo"]').isDisabled('it isn’t an edit');
+        await settledWithNoEdits(assert);
+      });
+
+      test('Mod-a shows the style when every path shares it', async function (assert) {
+        await setup(
+          drawingOf(
+            { d: 'M100 100L200 100', strokeColor: 'text-danger-500' },
+            { d: 'M100 200L200 200', strokeColor: 'text-danger-500' },
+          ),
+        );
+
+        await selectAllKey();
+
+        assert.dom('[aria-label="Color"]').hasValue('text-danger-500');
+      });
+
+      test('with no paths, Mod-a still keeps the page’s select all away', async function (assert) {
+        await setup();
+
+        assert.true(await selectAllKey());
+        assert.dom(OUTLINE).doesNotExist();
+        assert.dom('[aria-label="Marker"]').hasAria('pressed', 'true');
+      });
+
+      test('Mod-a is left to text fields, and does nothing mid-drag', async function (assert) {
+        await setup(TWO_PATHS, 'Select');
+
+        await inTextField(async (input) => {
+          assert.false(await selectAllKey(input), 'in a text field');
+        });
+        assert.dom(OUTLINE).doesNotExist();
+
+        const p = await press([50, 50]);
+        await p.move(250, 150);
+        await selectAllKey();
+        assert.deepEqual(outlined(), ['M100 100L200 100'], 'mid-drag');
+        await p.up();
+
+        assert.false(
+          await pressShortcut('a', { ...MOD, shiftKey: true }),
+          'Shift-Mod-a is another shortcut',
+        );
+      });
+
+      test('then Delete deletes every path at once', async function (assert) {
+        await setup(TWO_PATHS);
+
+        await selectAllKey();
+        await pressKey(present(document.activeElement, 'focus'), 'Delete');
+
+        assert.strictEqual(paths().length, 0);
+        assert.deepEqual(edits, [
+          ['delete', 'p0'],
+          ['delete', 'p1'],
+        ]);
+      });
+    });
+
+    module('nudge', function () {
+      test('the arrow keys nudge the selection a unit, and ten with Shift', async function (assert) {
+        await setup(TWO_PATHS, 'Select');
+        await drag(path(0), [150, 100]);
+
+        assert.deepEqual([NUDGE, SHIFT_NUDGE], [1, 10]);
+
+        assert.true(await arrow('ArrowRight'), 'default-prevented');
+        assert.dom(path(0)).hasAttribute('d', 'M101 100L201 100');
+        await arrow('ArrowDown');
+        await arrow('ArrowLeft', { shiftKey: true });
+        await arrow('ArrowUp', { shiftKey: true });
+
+        const d = 'M91 91L191 91';
+        assert.dom(path(0)).hasAttribute('d', d);
+        assert.dom(path(1)).hasAttribute('d', 'M100 300L200 300', 'unselected');
+        assert.deepEqual(outlined(), [d], 'still selected');
+        assert.deepEqual(
+          edits,
+          [
+            ['update', 'p0', { d: 'M101 100L201 100' }],
+            ['update', 'p0', { d: 'M101 101L201 101' }],
+            ['update', 'p0', { d: 'M91 101L191 101' }],
+            ['update', 'p0', { d: 'M91 91L191 91' }],
+          ],
+          'each press is reported at once',
+        );
+      });
+
+      test('a run of nudges is one step, undone to the stored data byte for byte', async function (assert) {
+        const d = 'M100.50 100L200 100';
+        await setup(drawingOf(d, 'M100 300L200 300'), 'Select');
+        await drag([50, 50], [250, 350]);
+        for (let i = 0; i < 3; i++) await arrow('ArrowRight');
+        edits = [];
+
+        await undoKey();
+        assert.deepEqual(data(), [d, 'M100 300L200 300']);
+        assert.deepEqual(edits, [
+          ['update', 'p0', { d }],
+          ['update', 'p1', { d: 'M100 300L200 300' }],
+        ]);
+        assert.dom('[aria-label="Undo"]').isDisabled('one step');
+        assert.strictEqual(outlined().length, 2, 'the selection survives');
+
+        edits = [];
+        await redoKey();
+        assert.deepEqual(data(), ['M103.5 100L203 100', 'M103 300L203 300']);
+        assert.deepEqual(edits, [
+          ['update', 'p0', { d: 'M103.5 100L203 100' }],
+          ['update', 'p1', { d: 'M103 300L203 300' }],
+        ]);
+      });
+
+      test('another edit, another selection, or undo ends a run', async function (assert) {
+        await setup(TWO_PATHS, 'Select');
+        await drag(path(0), [150, 100]);
+        await arrow('ArrowRight');
+        await select('[aria-label="Size"]', '16');
+        await arrow('ArrowRight');
+        await drag(path(1), [150, 300]);
+        await arrow('ArrowRight');
+        await arrow('ArrowRight');
+
+        await undoKey();
+        assert.dom(path(1)).hasAttribute('d', 'M100 300L200 300');
+        assert.dom(path(0)).hasAttribute('d', 'M102 100L202 100');
+        await undoKey();
+        assert.dom(path(0)).hasAttribute('d', 'M101 100L201 100');
+        assert.dom(path(0)).hasAttribute('stroke-width', '16');
+        await undoKey();
+        assert.dom(path(0)).hasAttribute('stroke-width', '8');
+        await undoKey();
+        assert.dom(path(0)).hasAttribute('d', 'M100 100L200 100');
+        assert.dom('[aria-label="Undo"]').isDisabled('four steps');
+      });
+
+      test('a nudge after an undo or a redo is a step of its own', async function (assert) {
+        await setup(TWO_PATHS, 'Select');
+        await drag(path(0), [150, 100]);
+        await arrow('ArrowRight');
+        await undoKey();
+        await redoKey();
+
+        await arrow('ArrowRight');
+        assert.dom(path(0)).hasAttribute('d', 'M102 100L202 100');
+        await undoKey();
+        assert.dom(path(0)).hasAttribute('d', 'M101 100L201 100');
+        await undoKey();
+        assert.dom(path(0)).hasAttribute('d', 'M100 100L200 100');
+
+        await arrow('ArrowDown');
+        await undoKey();
+        assert.dom(path(0)).hasAttribute('d', 'M100 100L200 100');
+        assert.dom('[aria-label="Undo"]').isDisabled();
+      });
+
+      test('arrows are left alone with nothing selected, or with other modifiers', async function (assert) {
+        await setup(TWO_PATHS, 'Select');
+        await focus(canvas());
+
+        assert.false(await arrow('ArrowRight'), 'nothing selected');
+        await drag(path(0), [150, 100]);
+        for (const modifiers of [
+          { altKey: true },
+          { metaKey: true },
+          { ctrlKey: true },
+        ]) {
+          assert.false(
+            await arrow('ArrowRight', modifiers),
+            JSON.stringify(modifiers),
+          );
+        }
+        assert.dom(path(0)).hasAttribute('d', 'M100 100L200 100');
+        await settledWithNoEdits(assert);
+      });
+
+      test('arrows only nudge from the canvas, not the toolbar or a text field', async function (assert) {
+        await setup(TWO_PATHS, 'Select');
+        await drag(path(0), [150, 100]);
+
+        await pressShortcut(
+          'ArrowRight',
+          {},
+          present(find('[aria-label="Size"]'), 'the size select'),
+        );
+        await inTextField(async (input) => {
+          assert.false(await pressShortcut('ArrowRight', {}, input));
+        });
+
+        assert.dom(path(0)).hasAttribute('d', 'M100 100L200 100');
+        await settledWithNoEdits(assert);
+      });
+
+      test('mid-drag, the arrows do nothing', async function (assert) {
+        await setup(TWO_PATHS, 'Select');
+        await drag(path(0), [150, 100]);
+        const p = await press(path(0), [150, 100]);
+        await p.move(160, 100);
+
+        await arrow('ArrowRight');
+        await p.up();
+
+        assert.dom(path(0)).hasAttribute('d', 'M110 100L210 100');
+        assert.strictEqual(edits.length, 1, 'just the move');
+      });
+
+      test('a nudge out of the API’s range does nothing', async function (assert) {
+        await setup(drawingOf('M9999990 100L9999999 100', 'M100 100L200 100'));
+        await selectAllKey();
+
+        await arrow('ArrowRight');
+
+        assert.deepEqual(data(), [
+          'M9999990 100L9999999 100',
+          'M100 100L200 100',
+        ]);
+        await settledWithNoEdits(assert);
+      });
+    });
+
+    test('a paste leaves its selection ready to delete at once', async function (assert) {
+      await setup(TWO_PATHS);
+      await focus('[aria-label="Marker"]');
+
+      await clipboardEvent('paste', {
+        'text/plain': clipboardMarkup([
+          { strokeColor: 'text-foreground', strokeWidth: 4, d: 'M0 0L10 0' },
+        ]),
+      });
+      assert.dom(canvas()).isFocused();
+      await pressKey(present(document.activeElement, 'focus'), 'Backspace');
+
+      assert.deepEqual(ids(), ['p0', 'p1']);
+      assert.strictEqual(edits.at(-1)?.[0], 'delete');
     });
   });
 });
