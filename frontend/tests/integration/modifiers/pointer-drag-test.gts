@@ -139,8 +139,23 @@ module('Integration | Modifier | pointer-drag', function (hooks) {
   test('non-primary buttons are ignored', async function (assert) {
     await triggerEvent(TARGET, 'pointerdown', { ...pointer(10), button: 2 });
     await triggerEvent(TARGET, 'pointermove', pointer(20));
+    await triggerEvent(TARGET, 'pointerdown', { ...pointer(10), button: 1 });
+    await triggerEvent(TARGET, 'pointermove', pointer(20));
 
-    assert.deepEqual(calls, []);
+    assert.deepEqual(calls, [], 'the middle one too, by default');
+  });
+
+  test('without `middle`, a middle press keeps its defaults', function (assert) {
+    const target = present(find(TARGET), 'the target');
+    for (const type of ['mousedown', 'auxclick']) {
+      const event = new MouseEvent(type, {
+        button: 1,
+        bubbles: true,
+        cancelable: true,
+      });
+      target.dispatchEvent(event);
+      assert.false(event.defaultPrevented, type);
+    }
   });
 
   test('pointercancel ends the drag', async function (assert) {
@@ -295,5 +310,84 @@ module('Integration | Modifier | pointer-drag | onHover', function (hooks) {
     });
 
     assert.deepEqual(calls, []);
+  });
+});
+
+module('Integration | Modifier | pointer-drag | middle', function (hooks) {
+  setupRenderingTest(hooks);
+
+  let calls: string[];
+  let events: Event[];
+
+  hooks.beforeEach(async function () {
+    calls = [];
+    events = [];
+    /**
+     * @param name - what to log
+     * @returns a callback that logs it, with its button
+     */
+    const log = (name: string) => (event: PointerEvent) => {
+      events.push(event);
+      calls.push(`${name} ${event.type} ${event.button}`);
+    };
+    const onStart = log('start');
+    const onMove = log('move');
+    const onEnd = log('end');
+
+    await render(
+      <template>
+        <div
+          data-test-target
+          {{pointerDrag onStart=onStart onMove=onMove onEnd=onEnd middle=true}}
+        >
+          Drag me with the middle button
+        </div>
+      </template>,
+    );
+  });
+
+  test('a middle press drags too, default-prevented', async function (assert) {
+    await triggerEvent(TARGET, 'pointerdown', { ...pointer(10), button: 1 });
+    await triggerEvent(TARGET, 'pointermove', pointer(20));
+    await triggerEvent(TARGET, 'pointerup', { ...pointer(20), button: 1 });
+
+    assert.deepEqual(calls, [
+      'start pointerdown 1',
+      'move pointermove 0',
+      'end pointerup 1',
+    ]);
+    assert.true(events[0]?.defaultPrevented);
+  });
+
+  test('the primary button drags as before, and others are still ignored', async function (assert) {
+    await triggerEvent(TARGET, 'pointerdown', { ...pointer(10), button: 2 });
+    await triggerEvent(TARGET, 'pointerdown', pointer(10));
+    await triggerEvent(TARGET, 'pointerdown', { ...pointer(10), button: 1 });
+    await triggerEvent(TARGET, 'pointerup', pointer(10));
+
+    assert.deepEqual(calls, ['start pointerdown 0', 'end pointerup 0']);
+  });
+
+  test('a middle press’s autoscroll and paste are prevented, but no other button’s', function (assert) {
+    const target = present(find(TARGET), 'the target');
+    for (const [type, button, prevented] of [
+      ['mousedown', 1, true],
+      ['auxclick', 1, true],
+      ['mousedown', 0, false],
+      ['mousedown', 2, false],
+      ['auxclick', 2, false],
+    ] as const) {
+      const event = new MouseEvent(type, {
+        button,
+        bubbles: true,
+        cancelable: true,
+      });
+      target.dispatchEvent(event);
+      assert.strictEqual(
+        event.defaultPrevented,
+        prevented,
+        `${type} ${button}`,
+      );
+    }
   });
 });

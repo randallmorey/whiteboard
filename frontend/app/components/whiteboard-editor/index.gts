@@ -83,7 +83,7 @@ import type DownloadsService from 'whiteboard-frontend/services/downloads';
 /**
  * What dragging on the canvas does.
  */
-type Tool = 'select' | 'pan' | 'marker';
+export type Tool = 'select' | 'pan' | 'marker';
 
 /**
  * Screen px a smoothed stroke may stray from the drawn one, so smoothing
@@ -115,6 +115,11 @@ export const DRAG_THRESHOLD_PX = 3;
 interface ToolButton {
   id: Tool;
   label: string;
+  /**
+   * The letter that chooses it (see `toolShortcut`), as `KeyboardEvent.key`
+   * has it with Caps Lock on, and as `aria-keyshortcuts` names it.
+   */
+  key: string;
   iconPath: string;
 }
 
@@ -126,12 +131,14 @@ const TOOLS: ToolButton[] = [
     // Heroicons has no plain pointer, so this is one in its style.
     id: 'select',
     label: 'Select',
+    key: 'V',
     iconPath: 'M6 3v16l4-4 2.75 6 2.25-1-2.75-5.75h5.25L6 3Z',
   },
   {
     // Heroicons' `hand-raised`, as in ember-notes.
     id: 'pan',
     label: 'Pan',
+    key: 'H',
     iconPath:
       'M10.05 4.575a1.575 1.575 0 1 0-3.15 0v3m3.15-3v-1.5a1.575 1.575 0 0 1 3.15 0v1.5m-3.15 0 .075 5.925m3.075.75V4.575m0 0a1.575 1.575 0 0 1 3.15 0V15M6.9 7.575a1.575 1.575 0 1 0-3.15 0v8.175a6.75 6.75 0 0 0 6.75 6.75h2.018a5.25 5.25 0 0 0 3.712-1.538l1.732-1.732a5.25 5.25 0 0 0 1.538-3.712l.003-2.024a.668.668 0 0 1 .198-.471 1.575 1.575 0 1 0-2.228-2.228 3.818 3.818 0 0 0-1.12 2.687M6.9 7.575V12m6.27 4.318A4.49 4.49 0 0 1 16.35 15m.002 0h-.002',
   },
@@ -139,6 +146,7 @@ const TOOLS: ToolButton[] = [
     // Heroicons has no felt-tip marker, so this is one in its style.
     id: 'marker',
     label: 'Marker',
+    key: 'M',
     iconPath:
       'M15.54 4.77L19.78 9.01L11.3 17.5L8.11 18.56L5.99 16.44L7.05 13.25ZM5.99 16.44L4.23 18.2L7.41 19.26L8.11 18.56M11.65 8.66L15.89 12.9',
   },
@@ -305,6 +313,35 @@ export function nudgeOf(event: ShortcutKeys): Point | undefined {
   }
   const step = event.shiftKey ? SHIFT_NUDGE : NUDGE;
   return { x: direction.x * step, y: direction.y * step };
+}
+
+/**
+ * Reads the tool keys:  V selects, H pans (the hand) and M draws, as in most
+ * drawing apps' V and H.  Plain letters, so any modifier makes it another
+ * shortcut, Shift included (Figma's Shift-letters are other tools), but Caps
+ * Lock, which only changes the case, doesn't.
+ *
+ * @param event - a `keydown`
+ * @returns the tool the key chooses, if it's a tool key
+ */
+export function toolShortcut(event: ShortcutKeys): Tool | undefined {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+    return undefined;
+  }
+  const key = event.key.toUpperCase();
+  return TOOLS.find((tool) => tool.key === key)?.id;
+}
+
+/**
+ * Space pans while held, with or without Shift, which only changes which way
+ * the page would scroll.  ⌘, Ctrl or Alt makes it another shortcut, such as
+ * the system's input source or Spotlight.
+ *
+ * @param event - a `keydown`
+ * @returns whether it's the pan key
+ */
+export function isPanKey(event: ShortcutKeys): boolean {
+  return event.key === ' ' && !event.altKey && !event.ctrlKey && !event.metaKey;
 }
 
 /**
@@ -637,6 +674,30 @@ function hasTextSelection(): boolean {
 }
 
 /**
+ * The tool keys, Space and Escape are left to these (see `toolKeys`).
+ *
+ * @param target - where a key was pressed
+ * @returns whether it has keys of its own:  text, which edits
+ *          (see `editsText`); a select, which picks an option by typing its
+ *          label (M for Medium), opens on Space and closes on Escape;
+ *          or an open popover's, such as the export menu, which Escape closes
+ */
+function hasOwnKeys(target: EventTarget | null): boolean {
+  return (
+    editsText(target) ||
+    (target instanceof Element && target.closest('select, [popover]') !== null)
+  );
+}
+
+/**
+ * @param tool - a toolbar button's
+ * @returns its tooltip, with its key, e.g. `Marker (M)`
+ */
+function toolTitle(tool: ToolButton): string {
+  return `${tool.label} (${tool.key})`;
+}
+
+/**
  * @param path - a drawn path
  * @returns it, selected
  */
@@ -813,6 +874,10 @@ interface Signature {
  * An SVG whiteboard editor:  marker, select and pan tools, with stroke
  * color and size.
  *
+ * V, H and M choose the tools (see `toolShortcut`).  Holding Space pans with
+ * any tool, as does dragging with the middle button (see `onDragStart`).
+ * Escape cancels a drag, else deselects (see `onEscape`).
+ *
  * Panning only moves the view (see `viewBox`), so it isn't an edit:
  * it's never reported, undo leaves it be, and it stays as other `@paths` are
  * drawn, as they're the same whiteboard.
@@ -886,6 +951,12 @@ export default class WhiteboardEditor extends Component<Signature> {
    * For the grabbing cursor.
    */
   @tracked isPanning = false;
+
+  /**
+   * While Space is held, a drag pans, whatever the tool (see `toolKeys`).
+   * The tool stays chosen, with its selection, for when Space is let go.
+   */
+  @tracked spaceHeld = false;
 
   /**
    * Backs `selections`.
@@ -1022,6 +1093,72 @@ export default class WhiteboardEditor extends Component<Signature> {
     return () => {
       document.removeEventListener('keydown', this.onHistoryKey);
       document.removeEventListener('keydown', this.onEditKey);
+    };
+  });
+
+  /**
+   * Binds the tool keys (see `toolShortcut`), Space to pan while held
+   * (see `spaceHeld`) and Escape (see `onEscape`) for as long as
+   * the editor is shown.
+   *
+   * Like undo, they're taken wherever focus is, as the marker never focuses
+   * the canvas, so after a stroke focus is wherever it was.  Unlike undo,
+   * they're also left to selects and the export menu, which have keys of
+   * their own (see `hasOwnKeys`).  The arrows, which the selects also use,
+   * stay the canvas's alone (see `onKeyDown`).
+   *
+   * Space is default-prevented on the way down and up, so it neither scrolls
+   * the page nor presses a focused button.  Pressed mid-drag, it's ignored,
+   * so a stroke or a move goes on as it was, though held on, its repeats take
+   * over once the drag ends.  Letting go of Space, or the window losing focus
+   * while it's held, which would hide its `keyup`, goes back to the tool.
+   * A `keyup` anywhere lets go, even in text, so it can't stick.  The tool
+   * keys are ignored mid-drag, like undo, so they can't end one.
+   */
+  toolKeys = modifier(() => {
+    /**
+     * @param event - a `keydown` anywhere in the document
+     */
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (hasOwnKeys(event.target)) return;
+      if (isPanKey(event)) {
+        event.preventDefault();
+        if (!this.gesture && !this.spaceHeld) this.spaceHeld = true;
+      } else if (event.key === 'Escape') {
+        if (!event.altKey && !event.ctrlKey && !event.metaKey) {
+          this.onEscape(event);
+        }
+      } else {
+        const tool = toolShortcut(event);
+        if (!tool || this.gesture) return;
+        event.preventDefault();
+        this.selectTool(tool);
+      }
+    };
+
+    /**
+     * @param event - a `keyup` anywhere in the document
+     */
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.key !== ' ') return;
+      if (!hasOwnKeys(event.target)) event.preventDefault();
+      if (this.spaceHeld) this.spaceHeld = false;
+    };
+
+    /**
+     * The window lost focus, so a held Space's `keyup` won't come here.
+     */
+    const onBlur = () => {
+      if (this.spaceHeld) this.spaceHeld = false;
+    };
+
+    document.addEventListener('keydown', onKeyDown);
+    document.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
     };
   });
 
@@ -1208,11 +1345,13 @@ export default class WhiteboardEditor extends Component<Signature> {
 
   /**
    * Mid-drag, the drag's own cursor wherever the pointer goes;
-   * otherwise the cursor for what a press at the hover would do.
+   * otherwise the cursor for what a press at the hover would do.  None while
+   * panning, or while Space is held, as a press would pan.
    *
    * @returns a CSS cursor, or `undefined` for the tool's usual one
    */
   get boxCursor(): string | undefined {
+    if (this.isPanning || this.spaceHeld) return undefined;
     let active = this.dragCursor;
     const { box, hover } = this;
     if (!active && box && hover) {
@@ -1233,10 +1372,10 @@ export default class WhiteboardEditor extends Component<Signature> {
    * @returns a Tailwind cursor class for what dragging does
    */
   get cursorClass(): string {
+    // A pan may be a middle drag, or under Space, with any tool.
+    if (this.isPanning) return 'cursor-grabbing';
+    if (this.tool === 'pan' || this.spaceHeld) return 'cursor-grab';
     if (this.tool === 'marker') return 'cursor-crosshair';
-    if (this.tool === 'pan') {
-      return this.isPanning ? 'cursor-grabbing' : 'cursor-grab';
-    }
     // A transform cursor is set on the canvas (see `cursor`), and must win
     // over paths too.
     return this.boxCursor
@@ -1254,6 +1393,64 @@ export default class WhiteboardEditor extends Component<Signature> {
     this.endGesture();
     this.tool = tool;
     if (tool !== 'select') this.selections = [];
+  }
+
+  /**
+   * Mid-drag, cancels the drag (see `cancelGesture`), as ember-notes' Escape
+   * puts back an erase, and nothing else, so a second Escape deselects.
+   * Otherwise it clears the selection.  Default-prevented only when it acts.
+   *
+   * @param event - Escape's `keydown`
+   */
+  private onEscape(event: KeyboardEvent): void {
+    if (this.gesture) {
+      event.preventDefault();
+      this.cancelGesture();
+    } else if (!this.nothingSelected) {
+      event.preventDefault();
+      this.selections = [];
+    }
+  }
+
+  /**
+   * Puts back what the drag did, reporting nothing, as nothing is reported
+   * until a drag ends:  a stroke is taken off, a pan goes back to its view,
+   * moved, scaled or rotated paths go back to their data, byte for byte,
+   * and the box to its angle, an Alt-drag's copies are taken off,
+   * reselecting the originals, and a marquee's selection goes back to
+   * its base.  What the press itself did stays, as with a click:  a path
+   * grabbed stays selected, and a marquee started without Shift
+   * has deselected.  The pointer may still be down; the rest of its drag does
+   * nothing, as with no gesture (see `onDragMove`).
+   */
+  private cancelGesture(): void {
+    const gesture = this.gesture;
+    if (!gesture) return;
+    this.gesture = undefined;
+    this.dragCursor = null;
+    this.isPanning = false;
+    if (gesture.tool === 'marker') {
+      gesture.path.remove();
+    } else if (gesture.tool === 'pan') {
+      this.viewBox = gesture.start;
+    } else if (gesture.tool === 'marquee') {
+      this.marquee = null;
+      this.selections = gesture.base;
+      this.showStyleOf(this.selections);
+    } else if (gesture.tool === 'move' && gesture.originals) {
+      // The box framed the copies as it did the originals (see `startCopies`).
+      const angle = this.boxAngle;
+      for (const { path } of gesture.items) path.remove();
+      this.countPaths();
+      this.selections = gesture.originals.map(selectPath);
+      this.boxAngle = angle;
+    } else {
+      for (const { path, original } of gesture.items) {
+        path.setAttribute('d', original);
+      }
+      this.selections = gesture.items.map(({ path }) => selectPath(path));
+      if ('box' in gesture) this.boxAngle = gesture.box.angle;
+    }
   }
 
   /**
@@ -2104,6 +2301,8 @@ export default class WhiteboardEditor extends Component<Signature> {
    * the canvas, so Delete and Backspace work, without scrolling to it:
    * `pointerDrag` prevents the `pointerdown` default, which would have
    * focused it (and lets a Shift-click extend the page's text selection).
+   * The pan tool pans, and so does any tool with Space held (see `spaceHeld`)
+   * or with the middle button, which leaves the tool and its selection be.
    *
    * @param event - the `pointerdown`, on the canvas
    */
@@ -2114,7 +2313,17 @@ export default class WhiteboardEditor extends Component<Signature> {
     // hover's.
     this.hover = null;
     const svg = this.drawing;
-    if (this.tool === 'marker') {
+    const pans = this.tool === 'pan' || this.spaceHeld || event.button === 1;
+    if (pans) {
+      const inverse = screenMatrix(svg).inverse();
+      this.gesture = {
+        tool: 'pan',
+        origin: toDrawing(event, inverse),
+        start: this.viewBox,
+        inverse,
+      };
+      this.isPanning = true;
+    } else if (this.tool === 'marker') {
       const point = toDrawing(event, screenMatrix(svg).inverse());
       const drawn: Path = {
         id: randomUuid(),
@@ -2128,15 +2337,6 @@ export default class WhiteboardEditor extends Component<Signature> {
       const path = createPath(drawn);
       svg.append(path);
       this.gesture = { tool: 'marker', path, drawn, points: [point] };
-    } else if (this.tool === 'pan') {
-      const inverse = screenMatrix(svg).inverse();
-      this.gesture = {
-        tool: 'pan',
-        origin: toDrawing(event, inverse),
-        start: this.viewBox,
-        inverse,
-      };
-      this.isPanning = true;
     } else {
       const canvas = event.currentTarget;
       assert('The drag is on the canvas', canvas instanceof HTMLElement);
@@ -2296,6 +2496,7 @@ export default class WhiteboardEditor extends Component<Signature> {
       class="flex flex-col"
       ...attributes
       {{this.historyKeys}}
+      {{this.toolKeys}}
       {{this.clipboard}}
     >
       <div
@@ -2318,7 +2519,8 @@ export default class WhiteboardEditor extends Component<Signature> {
               <button
                 type="button"
                 aria-label={{tool.label}}
-                title={{tool.label}}
+                title={{toolTitle tool}}
+                aria-keyshortcuts={{tool.key}}
                 aria-pressed={{pressed tool.id this.tool}}
                 class="flex h-12 w-12 cursor-pointer items-center justify-center rounded-md text-default-500 transition-colors hover:bg-default-100 hover:text-primary-600 active:bg-primary-50 active:text-primary-700 aria-pressed:bg-primary-50 aria-pressed:text-primary-700"
                 {{on "click" (fn this.selectTool tool.id)}}
@@ -2551,6 +2753,7 @@ export default class WhiteboardEditor extends Component<Signature> {
           onMove=this.onDragMove
           onEnd=this.onDragEnd
           onHover=this.onHover
+          middle=true
         }}
         {{cursor this.boxCursor}}
       >

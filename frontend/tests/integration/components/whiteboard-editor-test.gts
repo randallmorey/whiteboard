@@ -695,15 +695,14 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
         control.getAttribute('title'),
       ]),
       [
-        'Select',
-        'Pan',
-        'Marker',
-        'Color',
-        'Size',
-        'Delete selected paths',
-        'Undo',
-        'Redo',
-      ].map((label) => [label, label]),
+        ['Select', 'Select (V)'],
+        ['Pan', 'Pan (H)'],
+        ['Marker', 'Marker (M)'],
+        ...['Color', 'Size', 'Delete selected paths', 'Undo', 'Redo'].map(
+          (label) => [label, label],
+        ),
+      ],
+      'the tools’ tooltips show their keys',
     );
     for (const icon of findAll('[role="toolbar"] svg')) {
       assert.dom(icon).hasAria('hidden', 'true');
@@ -4610,6 +4609,536 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
 
       assert.deepEqual(ids(), ['p0', 'p1']);
       assert.strictEqual(edits.at(-1)?.[0], 'delete');
+    });
+  });
+
+  module('tool keys, Space and middle-button panning, and Escape', function () {
+    /**
+     * Dispatches a real, cancelable key event, and settles.
+     *
+     * @param type - `keydown` or `keyup`
+     * @param key - the key, as `KeyboardEvent.key` has it
+     * @param init - anything else, such as modifiers or `repeat`
+     * @param target - where it's pressed
+     * @returns whether it was default-prevented
+     */
+    async function key(
+      type: 'keydown' | 'keyup',
+      key: string,
+      init: Partial<KeyboardEventInit> = {},
+      target: Element | Document = document.body,
+    ): Promise<boolean> {
+      const event = new KeyboardEvent(type, {
+        key,
+        bubbles: true,
+        cancelable: true,
+        ...init,
+      });
+      target.dispatchEvent(event);
+      await settled();
+      return event.defaultPrevented;
+    }
+
+    /**
+     * Presses Space down, and holds it.
+     *
+     * @param init - anything else, such as `repeat`
+     * @param target - where it's pressed
+     * @returns whether it was default-prevented
+     */
+    const spaceDown = (
+      init: Partial<KeyboardEventInit> = {},
+      target?: Element,
+    ) => key('keydown', ' ', init, target);
+
+    /**
+     * Lets go of Space.
+     *
+     * @param target - where it's let go
+     * @returns whether it was default-prevented
+     */
+    const spaceUp = (target?: Element) => key('keyup', ' ', {}, target);
+
+    /**
+     * Presses Escape.
+     *
+     * @param init - modifiers
+     * @param target - where it's pressed
+     * @returns whether it was default-prevented
+     */
+    const escape = (init: Partial<KeyboardEventInit> = {}, target?: Element) =>
+      key('keydown', 'Escape', init, target);
+
+    /**
+     * Puts a text field after the canvas and focuses it, for `run`,
+     * then takes it away.
+     *
+     * @param run - what to do meanwhile
+     */
+    async function inTextField(
+      run: (input: HTMLInputElement) => Promise<void>,
+    ): Promise<void> {
+      const input = document.createElement('input');
+      canvas().after(input);
+      input.focus();
+      try {
+        await run(input);
+      } finally {
+        input.remove();
+      }
+    }
+
+    /**
+     * @returns which tool's button is pressed
+     */
+    const chosen = () =>
+      findAll('[role="toolbar"] [aria-pressed="true"]').map((button) =>
+        button.getAttribute('aria-label'),
+      );
+
+    module('tool keys', function () {
+      test('V, H and M choose the tools, which show their keys', async function (assert) {
+        await setup(TWO_PATHS);
+
+        for (const [letter, label] of [
+          ['v', 'Select'],
+          ['h', 'Pan'],
+          ['m', 'Marker'],
+        ] as const) {
+          assert.true(await key('keydown', letter), `${letter} is prevented`);
+          assert.deepEqual(chosen(), [label]);
+          const button = `[aria-label="${label}"]`;
+          assert
+            .dom(button)
+            .hasAttribute('title', `${label} (${letter.toUpperCase()})`);
+          assert.dom(button).hasAria('keyshortcuts', letter.toUpperCase());
+        }
+      });
+
+      test('Caps Lock still chooses a tool, but any modifier, Shift too, makes another shortcut', async function (assert) {
+        await setup(TWO_PATHS);
+
+        assert.true(await key('keydown', 'V'), 'Caps Lock');
+        assert.deepEqual(chosen(), ['Select']);
+
+        for (const modifiers of [
+          { shiftKey: true },
+          { altKey: true },
+          { ctrlKey: true },
+          { metaKey: true },
+        ]) {
+          assert.false(
+            await key('keydown', 'm', modifiers),
+            JSON.stringify(modifiers),
+          );
+        }
+        assert.deepEqual(chosen(), ['Select']);
+      });
+
+      test('the tool keys work as clicking the tools does, wherever focus is', async function (assert) {
+        await setup(TWO_PATHS, 'Select');
+        await drag(path(0), [150, 100]);
+
+        await key('keydown', 'v', {}, canvas());
+        assert.deepEqual(outlined(), ['M100 100L200 100'], 'V keeps it');
+
+        await focus('[aria-label="Marker"]');
+        await key(
+          'keydown',
+          'h',
+          {},
+          present(find('[aria-label="Marker"]'), 'the Marker button'),
+        );
+        assert.deepEqual(chosen(), ['Pan'], 'from a toolbar button');
+        assert.dom(OUTLINE).doesNotExist('H, like the Pan button, deselects');
+      });
+
+      test('the tool keys are left to text fields and selects', async function (assert) {
+        await setup(TWO_PATHS);
+
+        await inTextField(async (input) => {
+          assert.false(await key('keydown', 'v', {}, input));
+        });
+        const size = present(find('[aria-label="Size"]'), 'the size select');
+        await focus(size);
+        assert.false(
+          await key('keydown', 'v', {}, size),
+          'a select picks an option by its label',
+        );
+
+        assert.deepEqual(chosen(), ['Marker']);
+      });
+
+      test('mid-drag, the tool keys do nothing, and the stroke goes on', async function (assert) {
+        await setup();
+        const p = await press([100, 100]);
+        await p.move(200, 100);
+
+        assert.false(await key('keydown', 'v'));
+        await p.move(300, 100);
+        await p.up();
+
+        assert.deepEqual(chosen(), ['Marker']);
+        assert.strictEqual(paths().length, 1);
+        assert.deepEqual(
+          edits.map(([kind]) => kind),
+          ['create'],
+          'one stroke',
+        );
+        assert.strictEqual(
+          allNodes(parseShape(path(0).getAttribute('d') ?? '')).at(-1)?.point.x,
+          300,
+          'drawn to the end',
+        );
+      });
+    });
+
+    module('holding Space', function () {
+      test('a drag pans with any tool while Space is held, then the tool is back', async function (assert) {
+        await setup(TWO_PATHS);
+        assert.dom(canvas()).hasClass('cursor-crosshair');
+
+        assert.true(await spaceDown(), 'the page doesn’t scroll');
+        assert.dom(canvas()).hasClass('cursor-grab');
+        const p = await press([800, 450]);
+        assert.dom(canvas()).hasClass('cursor-grabbing');
+        await p.move(700, 400);
+        await p.up();
+        assert.dom(DRAWING).hasAttribute('viewBox', '100 50 1600 900');
+        assert.dom(canvas()).hasClass('cursor-grab', 'still held');
+        assert.deepEqual(chosen(), ['Marker'], 'the tool stays chosen');
+
+        assert.true(await spaceUp());
+        assert.dom(canvas()).hasClass('cursor-crosshair');
+        await drag([100, 500], [200, 500]);
+        assert.strictEqual(paths().length, 3, 'the marker draws again');
+        assert.strictEqual(edits.length, 1, 'only the stroke');
+      });
+
+      test('with the select tool, the selection stays as the view pans', async function (assert) {
+        await setup(TWO_PATHS, 'Select');
+        await drag(path(0), [150, 100]);
+
+        await spaceDown({}, canvas());
+        // On the selected path, which would otherwise move it.
+        await drag(path(0), [150, 100], [250, 100]);
+        await spaceUp(canvas());
+
+        assert.dom(DRAWING).hasAttribute('viewBox', '-100 0 1600 900');
+        assert.dom(path(0)).hasAttribute('d', 'M100 100L200 100');
+        assert.deepEqual(outlined(), ['M100 100L200 100']);
+        await settledWithNoEdits(assert);
+      });
+
+      test('key repeats keep it held, and one keyup lets go', async function (assert) {
+        await setup();
+
+        await spaceDown();
+        for (let i = 0; i < 3; i++) {
+          assert.true(await spaceDown({ repeat: true }), 'a repeat');
+        }
+        assert.dom(canvas()).hasClass('cursor-grab');
+        await spaceUp();
+        assert.dom(canvas()).hasClass('cursor-crosshair');
+      });
+
+      test('pressed mid-stroke, Space is ignored, and the stroke ends as drawn', async function (assert) {
+        await setup();
+        const p = await press([100, 100]);
+        await p.move(200, 100);
+
+        assert.true(await spaceDown(), 'the page still doesn’t scroll');
+        assert.dom(canvas()).hasClass('cursor-crosshair');
+        await p.move(300, 100);
+        await p.up();
+
+        assert.dom(DRAWING).hasAttribute('viewBox', '0 0 1600 900');
+        assert.deepEqual(
+          edits.map(([kind]) => kind),
+          ['create'],
+        );
+        assert.dom(canvas()).hasClass('cursor-crosshair', 'not held');
+
+        await spaceDown({ repeat: true });
+        assert.dom(canvas()).hasClass('cursor-grab', 'held on, it takes over');
+        await spaceUp();
+      });
+
+      test('pressed mid-move, Space is ignored, and the move ends as dragged', async function (assert) {
+        await setup(TWO_PATHS, 'Select');
+        const p = await press(path(0), [150, 100]);
+        await p.move(160, 100);
+
+        await spaceDown();
+        await p.move(170, 100);
+        await p.up();
+
+        assert.dom(path(0)).hasAttribute('d', 'M120 100L220 100');
+        assert.deepEqual(edits, [['update', 'p0', { d: 'M120 100L220 100' }]]);
+        await spaceUp();
+      });
+
+      test('let go mid-pan, the pan goes on until the pointer lifts', async function (assert) {
+        await setup();
+        await spaceDown();
+        const p = await press([800, 450]);
+        // Half a pixel a unit (see `setupState`).
+        await p.nudge(-25, 0);
+
+        await spaceUp();
+        await p.nudge(-50, 0);
+        assert.dom(canvas()).hasClass('cursor-grabbing');
+        await p.up();
+
+        assert.dom(DRAWING).hasAttribute('viewBox', '100 0 1600 900');
+        assert.dom(canvas()).hasClass('cursor-crosshair');
+        assert.strictEqual(paths().length, 0);
+      });
+
+      test('the window losing focus lets go, as its keyup won’t come', async function (assert) {
+        await setup();
+        await spaceDown();
+
+        window.dispatchEvent(new FocusEvent('blur'));
+        await settled();
+
+        assert.dom(canvas()).hasClass('cursor-crosshair');
+        await drag([100, 100], [200, 100]);
+        assert.strictEqual(paths().length, 1, 'the marker draws');
+      });
+
+      test('a keyup in a text field still lets go', async function (assert) {
+        await setup();
+        await spaceDown();
+
+        await inTextField(async (input) => {
+          assert.false(await spaceUp(input), 'the field types its space');
+        });
+
+        assert.dom(canvas()).hasClass('cursor-crosshair');
+      });
+
+      test('Space is left to text fields, selects, and with modifiers', async function (assert) {
+        await setup();
+
+        await inTextField(async (input) => {
+          assert.false(await spaceDown({}, input), 'a text field');
+        });
+        const size = present(find('[aria-label="Size"]'), 'the size select');
+        await focus(size);
+        assert.false(await spaceDown({}, size), 'a select, which it opens');
+        for (const modifiers of [
+          { altKey: true },
+          { ctrlKey: true },
+          { metaKey: true },
+        ]) {
+          assert.false(await spaceDown(modifiers), JSON.stringify(modifiers));
+        }
+        assert.dom(canvas()).hasClass('cursor-crosshair');
+
+        assert.true(await spaceDown({ shiftKey: true }), 'Shift');
+        await spaceUp();
+      });
+
+      test('Space doesn’t press a focused toolbar button', async function (assert) {
+        await setup();
+        const button = present(find('[aria-label="Select"]'), 'the button');
+        await focus(button);
+
+        assert.true(await spaceDown({}, button), 'keydown');
+        assert.true(await spaceUp(button), 'keyup');
+        assert.deepEqual(chosen(), ['Marker']);
+      });
+    });
+
+    module('middle-button panning', function () {
+      test('a middle drag pans with any tool, leaving it chosen', async function (assert) {
+        await setup(TWO_PATHS);
+
+        const p = await press({ button: 1 }, [800, 450]);
+        assert.dom(canvas()).hasClass('cursor-grabbing');
+        await p.move(700, 400);
+        await p.up();
+
+        assert.dom(DRAWING).hasAttribute('viewBox', '100 50 1600 900');
+        assert.strictEqual(paths().length, 2, 'no stroke');
+        assert.deepEqual(chosen(), ['Marker']);
+        assert.dom(canvas()).hasClass('cursor-crosshair');
+        await settledWithNoEdits(assert);
+      });
+
+      test('with the select tool, a middle drag on a selected path pans, keeping the selection', async function (assert) {
+        await setup(TWO_PATHS, 'Select');
+        await drag(path(0), [150, 100]);
+
+        await drag(path(0), { button: 1 }, [150, 100], [250, 100]);
+
+        assert.dom(DRAWING).hasAttribute('viewBox', '-100 0 1600 900');
+        assert.dom(path(0)).hasAttribute('d', 'M100 100L200 100');
+        assert.deepEqual(outlined(), ['M100 100L200 100']);
+        assert.deepEqual(chosen(), ['Select']);
+        await settledWithNoEdits(assert);
+      });
+
+      test('the browser’s middle-click autoscroll and paste are prevented on the canvas', async function (assert) {
+        await setup();
+
+        for (const type of ['mousedown', 'auxclick']) {
+          const event = new MouseEvent(type, {
+            button: 1,
+            bubbles: true,
+            cancelable: true,
+          });
+          drawing().dispatchEvent(event);
+          assert.true(event.defaultPrevented, type);
+        }
+        const right = new MouseEvent('mousedown', {
+          button: 2,
+          bubbles: true,
+          cancelable: true,
+        });
+        drawing().dispatchEvent(right);
+        assert.false(right.defaultPrevented, 'the right button is left alone');
+      });
+    });
+
+    module('Escape', function () {
+      test('Escape deselects, and with nothing selected is left alone', async function (assert) {
+        await setup(TWO_PATHS, 'Select');
+        await drag([50, 50], [250, 350]);
+
+        assert.true(await escape());
+        assert.dom(OUTLINE).doesNotExist();
+        assert.dom(BOX).doesNotExist();
+        assert.false(await escape(), 'nothing to deselect');
+        assert.deepEqual(chosen(), ['Select'], 'the tool stays');
+        await settledWithNoEdits(assert);
+      });
+
+      test('Escape is left to text fields, selects, and with modifiers', async function (assert) {
+        await setup(TWO_PATHS, 'Select');
+        await drag(path(0), [150, 100]);
+
+        await inTextField(async (input) => {
+          assert.false(await escape({}, input), 'a text field');
+        });
+        const size = present(find('[aria-label="Size"]'), 'the size select');
+        await focus(size);
+        assert.false(await escape({}, size), 'a select, which it closes');
+        for (const modifiers of [
+          { altKey: true },
+          { ctrlKey: true },
+          { metaKey: true },
+        ]) {
+          assert.false(await escape(modifiers), JSON.stringify(modifiers));
+        }
+
+        assert.deepEqual(outlined(), ['M100 100L200 100']);
+      });
+
+      test('mid-stroke, Escape takes the stroke off, and the rest of the drag does nothing', async function (assert) {
+        await setup(TWO_PATHS);
+        const p = await press([100, 500]);
+        await p.move(200, 500);
+
+        assert.true(await escape());
+        assert.strictEqual(paths().length, 2);
+        await p.move(300, 500);
+        await p.up();
+
+        assert.strictEqual(paths().length, 2);
+        assert.dom('[aria-label="Undo"]').isDisabled();
+        assert.deepEqual(drags, [
+          [true, 0],
+          [false, 0],
+        ]);
+        await settledWithNoEdits(assert);
+      });
+
+      test('mid-move, Escape puts the paths back byte for byte, keeping them selected; again, it deselects', async function (assert) {
+        const d = 'M100.50 100L200 100';
+        await setup(drawingOf(d, 'M100 300L200 300'), 'Select');
+        await drag([50, 50], [250, 350]);
+        const p = await press(path(0), [150, 100]);
+        await p.move(200, 150);
+
+        await escape();
+        assert.dom(path(0)).hasAttribute('d', d);
+        assert.dom(path(1)).hasAttribute('d', 'M100 300L200 300');
+        await p.move(250, 200);
+        await p.up();
+        assert.dom(path(0)).hasAttribute('d', d);
+        assert.deepEqual(outlined(), [d, 'M100 300L200 300']);
+        await settledWithNoEdits(assert);
+
+        await escape();
+        assert.dom(OUTLINE).doesNotExist();
+      });
+
+      test('mid-scale, Escape puts the paths back', async function (assert) {
+        await setup(TWO_PATHS, 'Select');
+        await drag([50, 50], [250, 350]);
+        // The bottom right handle.
+        const p = await press([200, 300]);
+        await p.move(300, 500);
+        assert.notStrictEqual(path(1).getAttribute('d'), 'M100 300L200 300');
+
+        await escape();
+        await p.up();
+
+        assert.dom(path(0)).hasAttribute('d', 'M100 100L200 100');
+        assert.dom(path(1)).hasAttribute('d', 'M100 300L200 300');
+        assert.strictEqual(
+          boxOutline(),
+          'M100 100L200 100L200 300L100 300Z',
+          'the box too',
+        );
+        await settledWithNoEdits(assert);
+      });
+
+      test('mid-marquee, Escape puts back the selection it added to', async function (assert) {
+        await setup(THREE_PATHS, 'Select');
+        await drag(path(0), [150, 100]);
+        const p = await press(SHIFT, [50, 150]);
+        await p.move(250, 350);
+        assert.strictEqual(outlined().length, 3);
+
+        await escape();
+        assert.dom(MARQUEE).doesNotExist();
+        await p.up();
+
+        assert.deepEqual(outlined(), ['M100 100L200 100']);
+      });
+
+      test('mid-Alt-drag, Escape takes the copies off, reselecting the originals', async function (assert) {
+        await setup(TWO_PATHS, 'Select');
+        await drag(path(0), [150, 100]);
+        const p = await press(path(0), { altKey: true }, [150, 100]);
+        await p.move(200, 150);
+        assert.strictEqual(paths().length, 3);
+
+        await escape();
+        await p.up();
+
+        assert.strictEqual(paths().length, 2);
+        assert.dom(path(0)).hasAttribute('d', 'M100 100L200 100');
+        assert.deepEqual(outlined(), ['M100 100L200 100']);
+        await settledWithNoEdits(assert);
+      });
+
+      test('mid-pan, Escape puts the view back', async function (assert) {
+        await setup([], 'Pan');
+        const p = await press([800, 450]);
+        await p.move(700, 400);
+
+        await escape();
+        assert.dom(DRAWING).hasAttribute('viewBox', '0 0 1600 900');
+        assert.dom(canvas()).hasClass('cursor-grab');
+        await p.move(600, 300);
+        await p.up();
+
+        assert.dom(DRAWING).hasAttribute('viewBox', '0 0 1600 900');
+      });
     });
   });
 });
