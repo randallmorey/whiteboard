@@ -13,12 +13,15 @@ view, edit and delete it.
 ## What it does
 
 - Draw with a marker. Strokes are smoothed when you finish them.
-- Pan around the board by dragging with the hand tool. Panning only moves your
-  own view, so others don't see it, and it isn't saved.
+- Pan around the board by dragging with the hand tool, by dragging with any
+  tool while holding Space, or by dragging with the middle mouse button.
+  Panning only moves your own view, so others don't see it, and it isn't saved.
+- Switch tools from the keyboard: V selects, H pans and M draws.
 - Select strokes, by clicking or by dragging a box, then move, scale, rotate or delete
   them, or change their color or width.
 - Select every stroke with Cmd+A (Ctrl+A elsewhere), and nudge a selection
   with the arrow keys, ten times as far with Shift.
+- Press Escape to deselect, or to cancel a drag in progress.
 - Duplicate a selection with Cmd+D (Ctrl+D elsewhere), or by dragging it with
   Option (Alt) held.
 - Undo and redo.

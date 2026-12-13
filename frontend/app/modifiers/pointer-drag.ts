@@ -18,6 +18,11 @@ interface Signature {
       onMove: PointerDragCallback;
       onEnd: PointerDragCallback;
       onHover?: PointerDragCallback;
+      /**
+       * Whether the middle button drags too, e.g. to pan.  Callbacks tell it
+       * apart by the `pointerdown`'s `button`.
+       */
+      middle?: boolean;
     };
     Positional: [];
   };
@@ -28,11 +33,15 @@ interface Signature {
  * `onMove` on each `pointermove`, and `onEnd` on whichever of `pointerup`,
  * `pointercancel` or `lostpointercapture` ends it.  The optional `onHover`
  * gets moves between drags, to preview what a press would do; touches can't
- * hover, so theirs aren't reported.
+ * hover, so theirs aren't reported.  With `middle`, a middle-button press
+ * drags the same way.
  *
  * Other pointers and buttons are ignored until the drag ends.  The pointer is
  * captured so moves outside the element still report, and `pointerdown` is
- * default-prevented so no text selection or native drag starts.
+ * default-prevented so no text selection or native drag starts.  A middle
+ * press that drags is also default-prevented as a `mousedown` and
+ * an `auxclick`, so the browser neither autoscrolls nor pastes (as Linux does
+ * on a middle click).
  */
 export default class PointerDragModifier extends Modifier<Signature> {
   /**
@@ -72,6 +81,11 @@ export default class PointerDragModifier extends Modifier<Signature> {
   declare private onHover?: PointerDragCallback;
 
   /**
+   * From the latest args.
+   */
+  private middle = false;
+
+  /**
    * @param owner - passed to `Modifier`
    * @param args - passed to `Modifier`
    */
@@ -97,6 +111,7 @@ export default class PointerDragModifier extends Modifier<Signature> {
     this.onMove = named.onMove;
     this.onEnd = named.onEnd;
     this.onHover = named.onHover;
+    this.middle = named.middle ?? false;
 
     if (this.element) return;
     this.element = element;
@@ -110,6 +125,18 @@ export default class PointerDragModifier extends Modifier<Signature> {
     element.addEventListener('pointerup', this.endDrag, { signal });
     element.addEventListener('pointercancel', this.endDrag, { signal });
     element.addEventListener('lostpointercapture', this.endDrag, { signal });
+
+    // A middle press's own defaults (see the class's docs).
+    element.addEventListener('mousedown', this.onMiddleClick, { signal });
+    element.addEventListener('auxclick', this.onMiddleClick, { signal });
+  }
+
+  /**
+   * @param button - a press's
+   * @returns whether it drags
+   */
+  private drags(button: number): boolean {
+    return button === 0 || (this.middle && button === 1);
   }
 
   /**
@@ -118,11 +145,18 @@ export default class PointerDragModifier extends Modifier<Signature> {
    * @param event - the `pointerdown`
    */
   private onPointerDown = (event: PointerEvent): void => {
-    if (this.pointerId !== null || event.button !== 0) return;
+    if (this.pointerId !== null || !this.drags(event.button)) return;
     event.preventDefault(); // No text selection or native drag.
     this.pointerId = event.pointerId;
     this.element?.setPointerCapture(this.pointerId);
     this.onStart(event);
+  };
+
+  /**
+   * @param event - a `mousedown` or `auxclick`
+   */
+  private onMiddleClick = (event: MouseEvent): void => {
+    if (this.middle && event.button === 1) event.preventDefault();
   };
 
   /**

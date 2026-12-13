@@ -3,7 +3,9 @@ import {
   NUDGE,
   SHIFT_NUDGE,
   editCommand,
+  isPanKey,
   nudgeOf,
+  toolShortcut,
 } from 'whiteboard-frontend/components/whiteboard-editor';
 
 /**
@@ -100,5 +102,41 @@ module('Unit | Component | whiteboard-editor | nudgeOf', function () {
         modifier,
       );
     }
+  });
+});
+
+module('Unit | Component | whiteboard-editor | toolShortcut', function () {
+  test('V, H and M choose tools, in either case', function (assert) {
+    assert.strictEqual(toolShortcut(keys('v')), 'select');
+    assert.strictEqual(toolShortcut(keys('h')), 'pan');
+    assert.strictEqual(toolShortcut(keys('m')), 'marker');
+    assert.strictEqual(toolShortcut(keys('M')), 'marker', 'Caps Lock');
+    assert.strictEqual(toolShortcut(keys('x')), undefined);
+  });
+
+  test('any modifier makes another shortcut', function (assert) {
+    for (const modifier of [
+      'altKey',
+      'ctrlKey',
+      'metaKey',
+      'shiftKey',
+    ] as const) {
+      assert.strictEqual(
+        toolShortcut(keys('V', { [modifier]: true })),
+        undefined,
+        modifier,
+      );
+    }
+  });
+});
+
+module('Unit | Component | whiteboard-editor | isPanKey', function () {
+  test('Space, with or without Shift, but no other modifier', function (assert) {
+    assert.true(isPanKey(keys(' ')));
+    assert.true(isPanKey(keys(' ', { shiftKey: true })));
+    for (const modifier of ['altKey', 'ctrlKey', 'metaKey'] as const) {
+      assert.false(isPanKey(keys(' ', { [modifier]: true })), modifier);
+    }
+    assert.false(isPanKey(keys('Enter')));
   });
 });
