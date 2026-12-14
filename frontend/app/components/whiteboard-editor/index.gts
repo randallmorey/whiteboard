@@ -691,9 +691,20 @@ const cursor = modifier(
 );
 
 /**
- * A pointer's arrow, in screen pixels, its tip at the origin.
+ * A pointer's arrow, in screen pixels, after the macOS one:  a head with
+ * a vertical left edge and a 45° right one, and a tail that leans right.  Its
+ * tip is a sharp point; every other corner is a circular arc, as round as its
+ * edges allow up to 2 pixels:  the head's base and the tail's end are too
+ * short for 2 at both ends, so their arcs meet, at 1.2 to 1.4.  It's set in
+ * from the origin so its outline, 2 wide and mitered (half of it showing,
+ * painted under the fill), comes to its point exactly there.  A 45° tip's
+ * miter reaches 1/sin(22.5°), about 2.6, half widths out:  inside the miter
+ * limit of 4.
  */
-const CURSOR_ARROW_PATH = 'M0 0V17L4.5 13L7.5 20L10.5 18.75L7.5 12H13.5Z';
+const CURSOR_ARROW_PATH =
+  'M1 2.414L1 14.83A1.33 1.33 0 0 0 3.25 15.79A1.33 1.33 0 0 1 5.37 16.21' +
+  'L6.53 18.75A1.42 1.42 0 0 0 8.38 19.47A1.42 1.42 0 0 0 9.12 17.6' +
+  'L8.03 15.08A1.19 1.19 0 0 1 9.12 13.41A1.19 1.19 0 0 0 9.96 11.38Z';
 
 /**
  * @param drawn - a stroke, as drawn so far
@@ -3709,19 +3720,31 @@ export default class WhiteboardEditor extends Component<Signature> {
               data-cursor={{cursor.id}}
               transform={{cursorTransform cursor this.pixel}}
             >
+              {{! A drop shadow:  the arrow again, nudged down and faint. }}
+              <path
+                d={{CURSOR_ARROW_PATH}}
+                data-shadow
+                transform="translate(0.5 1)"
+                opacity="0.2"
+                fill="black"
+                stroke="black"
+                stroke-width="2"
+              />
               <path
                 d={{CURSOR_ARROW_PATH}}
                 data-arrow
                 fill={{cursor.color}}
                 stroke="white"
-                stroke-width="1.5"
-                stroke-linejoin="round"
+                stroke-width="2"
+                stroke-linejoin="miter"
+                stroke-miterlimit="4"
+                paint-order="stroke"
               />
               {{! Outlined in the background's color, so it reads on
                   either theme, over anything. }}
               <text
                 x="14"
-                y="30"
+                y="31"
                 fill={{cursor.color}}
                 font-size="13"
                 font-weight="600"
