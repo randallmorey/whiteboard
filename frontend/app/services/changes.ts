@@ -1,6 +1,16 @@
 import Service from '@ember/service';
 import { RETRY_DELAYS } from 'whiteboard-frontend/services/path-queue';
 import { CLIENT_ID } from 'whiteboard-frontend/utils/client-id';
+import {
+  loadIdentity,
+  type Identity,
+} from 'whiteboard-frontend/utils/identity';
+import {
+  parsePeerMessage,
+  Presence,
+  PRESENCE_VERSION,
+  type ClientMessage,
+} from 'whiteboard-frontend/utils/presence';
 
 /**
  * Milliseconds to wait for the socket before listing a board's paths anyway,
@@ -31,6 +41,11 @@ export interface ChangeHandlers {
    * The whiteboard was deleted.  Nothing more is reported.
    */
   onGone(): void;
+  /**
+   * Whether a path is drawn, so a live stroke that comes after its saved path
+   * is ignored (see `Presence`).  Until attached, none is.
+   */
+  isDrawn?(id: string): boolean;
 }
 
 /**
@@ -38,7 +53,7 @@ export interface ChangeHandlers {
  */
 export type ChangeSocket = Pick<
   WebSocket,
-  'addEventListener' | 'removeEventListener' | 'close'
+  'addEventListener' | 'removeEventListener' | 'close' | 'send'
 >;
 
 /**
@@ -51,6 +66,11 @@ export interface Changes {
    * never rejects.
    */
   readonly opened: Promise<void>;
+  /**
+   * Who else is on the board, and what they're doing, while the socket is
+   * open; and the same of this tab, sent to them.
+   */
+  readonly presence: Presence;
   /**
    * Starts reporting to the handlers, first with whatever happened before
    * they were attached, in order.
@@ -66,6 +86,7 @@ export interface Changes {
  * What a connection needs from its service, which tests override.
  */
 interface Platform {
+  identity: Identity;
   createSocket(url: string): ChangeSocket;
   startTimer(callback: () => void, delay: number): number;
   stopTimer(id: number | undefined): void;
@@ -94,12 +115,10 @@ export function changesUrl(
 }
 
 /**
- * Anything else is ignored, as the API sends nothing else.
- *
  * @param data - a message's data
- * @returns the change it reports, if it's one
+ * @returns it parsed, if it's a JSON object
  */
-export function parseChange(data: unknown): Change | undefined {
+function parseObject(data: unknown): Record<string, unknown> | undefined {
   if (typeof data !== 'string') return undefined;
   let message: unknown;
   try {
@@ -108,7 +127,21 @@ export function parseChange(data: unknown): Change | undefined {
     return undefined;
   }
   if (typeof message !== 'object' || message === null) return undefined;
-  const { id, deleted } = message as { id?: unknown; deleted?: unknown };
+  if (Array.isArray(message)) return undefined;
+  return message as Record<string, unknown>;
+}
+
+/**
+ * A change has no `type`; anything with one is about the others on the board
+ * (see `parsePeerMessage`).  Anything else is ignored.
+ *
+ * @param data - a message's data
+ * @returns the change it reports, if it's one
+ */
+export function parseChange(data: unknown): Change | undefined {
+  const message = parseObject(data);
+  if (!message || 'type' in message) return undefined;
+  const { id, deleted } = message;
   if (typeof id !== 'string') return undefined;
   return { id, deleted: deleted === true };
 }
@@ -121,6 +154,11 @@ class Connection implements Changes {
    * See `Changes`.
    */
   readonly opened: Promise<void>;
+
+  /**
+   * See `Changes`.
+   */
+  readonly presence: Presence;
 
   /**
    * Its URL, the same on every reconnect.
@@ -146,6 +184,11 @@ class Connection implements Changes {
    * The current socket, if any.  Events from any other are stale.
    */
   private socket?: ChangeSocket;
+
+  /**
+   * Whether the current socket is open, so messages can be sent.
+   */
+  private isOpen = false;
 
   /**
    * How often it has closed in a row without opening.
@@ -189,6 +232,16 @@ class Connection implements Changes {
     this.opened = new Promise((resolve) => {
       this.resolveOpened = resolve;
     });
+    this.presence = new Presence({
+      identity: platform.identity,
+      platform,
+      send: this.send,
+      /**
+       * @param id - a path's
+       * @returns whether it's drawn
+       */
+      isDrawn: (id) => this.handlers?.isDrawn?.(id) ?? false,
+    });
     this.openTimer = platform.startTimer(this.settleOpened, OPEN_TIMEOUT);
     this.connect();
   }
@@ -213,7 +266,21 @@ class Connection implements Changes {
     this.platform.stopTimer(this.openTimer);
     this.stopWaiting();
     this.detach()?.close();
+    this.presence.close();
   }
+
+  /**
+   * Sends a message, with the version, if the socket is open:  otherwise it's
+   * dropped, never queued, as none is stored.
+   *
+   * @param message - what to send
+   * @returns whether it was sent
+   */
+  private send = (message: ClientMessage): boolean => {
+    if (!this.isOpen || !this.socket) return false;
+    this.socket.send(JSON.stringify({ v: PRESENCE_VERSION, ...message }));
+    return true;
+  };
 
   /**
    * Opens a socket, unless closed meanwhile.
@@ -236,6 +303,7 @@ class Connection implements Changes {
   private detach(): ChangeSocket | undefined {
     const { socket } = this;
     this.socket = undefined;
+    this.isOpen = false;
     socket?.removeEventListener('open', this.onSocketOpen);
     socket?.removeEventListener('message', this.onSocketMessage);
     socket?.removeEventListener('close', this.onSocketClose);
@@ -253,10 +321,14 @@ class Connection implements Changes {
 
   /**
    * The server added the socket to the board before this, so a list read from
-   * now on has every change it won't report.
+   * now on has every change it won't report.  Says hello to the others,
+   * on every open, so they know who's there.
    */
   private onSocketOpen = (): void => {
     this.failures = 0;
+    this.isOpen = true;
+    const { name, color } = this.platform.identity;
+    this.send({ type: 'hello', name, color });
     const isReconnect = this.isOpenedSettled;
     this.settleOpened();
     this.report((handlers) => handlers.onOpen(isReconnect));
@@ -266,6 +338,12 @@ class Connection implements Changes {
    * @param event - the socket's `message`
    */
   private onSocketMessage = (event: MessageEvent): void => {
+    const message = parseObject(event.data);
+    if (message && 'type' in message) {
+      const peerMessage = parsePeerMessage(message);
+      if (peerMessage) this.presence.receive(peerMessage);
+      return;
+    }
     const change = parseChange(event.data);
     if (!change) return;
     const { id, deleted } = change;
@@ -280,6 +358,7 @@ class Connection implements Changes {
    */
   private onSocketClose = (event: CloseEvent): void => {
     this.detach();
+    this.presence.reset();
     if (event.code === GONE) {
       this.close();
       // Nothing will open now, so loading needn't wait.
@@ -323,8 +402,9 @@ class Connection implements Changes {
 /**
  * Each open board's live changes (see `docs/api.md` §6):  a WebSocket that
  * reports the IDs of paths other tabs change, never this one's own
- * (see `CLIENT_ID`).  It reconnects after 1, 2, 4, 8, then every 10 seconds
- * (`RETRY_DELAYS`), and at once on coming back online, until it's closed or
+ * (see `CLIENT_ID`), and carries who's on the board (see `Presence`).
+ * It reconnects after 1, 2, 4, 8, then every 10 seconds (`RETRY_DELAYS`),
+ * and at once on coming back online, until it's closed or
  * the board is deleted.
  */
 export default class ChangesService extends Service {
@@ -337,6 +417,8 @@ export default class ChangesService extends Service {
    */
   connect(slug: string): Changes {
     return new Connection(changesUrl(slug), {
+      // Read afresh for each board, as another tab may have kept one since.
+      identity: this.loadIdentity(),
       /**
        * @param url - the socket's
        * @returns a socket, connecting
@@ -355,6 +437,16 @@ export default class ChangesService extends Service {
         this.stopTimer(id);
       },
     });
+  }
+
+  /**
+   * This browser's, as the others on a board see it.  Overridable, so tests
+   * don't touch storage.
+   *
+   * @returns its identity (see `loadIdentity`)
+   */
+  protected loadIdentity(): Identity {
+    return loadIdentity();
   }
 
   /**

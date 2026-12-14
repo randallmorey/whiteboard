@@ -9,6 +9,7 @@ import {
   settled,
   triggerKeyEvent,
   visit,
+  triggerEvent,
   waitFor,
   waitUntil,
   type TestContext,
@@ -29,12 +30,23 @@ import {
 import {
   drag,
   dragNow,
+  hover,
   lShape,
   press,
   SHIFT,
 } from 'whiteboard-frontend/tests/helpers/drawing';
-import { testChanges } from 'whiteboard-frontend/tests/helpers/changes';
+import {
+  ALICE,
+  BOB,
+  TEST_IDENTITY,
+  testChanges,
+} from 'whiteboard-frontend/tests/helpers/changes';
 import { GONE, OPEN_TIMEOUT } from 'whiteboard-frontend/services/changes';
+import { RETRY_DELAYS } from 'whiteboard-frontend/services/path-queue';
+import {
+  SEND_INTERVAL,
+  SWEEP_INTERVAL,
+} from 'whiteboard-frontend/utils/presence';
 import { CLIENT_ID } from 'whiteboard-frontend/utils/client-id';
 import type { StoredPath } from 'whiteboard-frontend/services/api';
 import type PathQueueService from 'whiteboard-frontend/services/path-queue';
@@ -932,6 +944,325 @@ module('Acceptance | whiteboard', function (hooks) {
       assert.true(first.isClosed);
       assert.false(testChanges().socket.isClosed);
       assert.true(testChanges().socket.url.includes('/whiteboards/other/'));
+    });
+  });
+
+  module('others on the board', function () {
+    const LIVE: StoredPath = {
+      id: '6f9c1b2a-3d4e-4f50-8a61-7b8c9d0e1f23',
+      whiteboardId: BOARD.id,
+      strokeColor: 'text-danger-500',
+      strokeWidth: 8,
+      d: 'M500 500C550 520 600 540 650 560',
+    };
+    const GET_LIVE = `GET /api/paths/${LIVE.id}`;
+    const ROSTER = '[role="toolbar"] [role="group"]';
+    const PREVIEW = 'svg[data-presence] path[data-preview]';
+    const CURSOR = 'svg[data-presence] g[data-cursor]';
+
+    /**
+     * @param points - its new points
+     * @param from - who's drawing it
+     * @returns a `stroke` message, for `LIVE`
+     */
+    function stroke(
+      points: number[],
+      from = ALICE.id,
+    ): { type: string } & Record<string, unknown> {
+      const { id: pathId, strokeColor, strokeWidth } = LIVE;
+      return { type: 'stroke', from, pathId, strokeColor, strokeWidth, points };
+    }
+
+    /**
+     * @returns who the roster shows, by their avatars' titles
+     */
+    function roster(): (string | null)[] {
+      return findAll(`${ROSTER} li[data-person]`).map((person) =>
+        person.getAttribute('title'),
+      );
+    }
+
+    /**
+     * Answers as `answer`, and with `LIVE` once it's stored.
+     *
+     * @param stored - whether it's stored yet
+     * @param stored.value - the same
+     * @returns answers each request
+     */
+    function storingLive(stored: {
+      value: boolean;
+    }): (request: ApiRequest) => ApiAnswer {
+      return (request) => {
+        if (request.call !== GET_LIVE) return answer(request);
+        return stored.value ? { status: 200, json: LIVE } : NOT_FOUND;
+      };
+    }
+
+    test('it says hello, and shows who’s here, this tab first', async function (assert) {
+      await visit('/team-planning');
+
+      assert.deepEqual(testChanges().socket.said, [
+        { type: 'hello', ...TEST_IDENTITY },
+      ]);
+      assert.deepEqual(roster(), ['Test Tab (you)']);
+      assert.dom(ROSTER).hasAria('label', '1 person here');
+      assert.dom(`${ROSTER} [data-count]`).hasText('1');
+      assert.dom(`${ROSTER} li text`).hasText('TT');
+      assert
+        .dom(`${ROSTER} li circle`)
+        .hasAttribute('fill', TEST_IDENTITY.color);
+
+      testChanges().socket.welcome(ALICE);
+      testChanges().socket.peer({
+        type: 'hello',
+        from: BOB.id,
+        name: BOB.name,
+        color: BOB.color,
+      });
+      await settled();
+      assert.deepEqual(roster(), [
+        'Test Tab (you)',
+        'Brave Otter',
+        'Calm Heron',
+      ]);
+      assert.dom(ROSTER).hasAria('label', '3 people here');
+      assert.dom(`${ROSTER} [data-count]`).hasText('3');
+
+      testChanges().socket.peer({ type: 'bye', from: ALICE.id });
+      await settled();
+      assert.deepEqual(roster(), ['Test Tab (you)', 'Calm Heron']);
+    });
+
+    test('the pointer is sent as it moves, spaced out, and gone as it leaves', async function (assert) {
+      await visit('/team-planning');
+      const changes = testChanges();
+      const socket = changes.socket;
+      socket.sent = [];
+
+      await hover([150, 120]);
+      await hover([160, 130]);
+      await hover([170, 140]);
+      assert.deepEqual(socket.said, [{ type: 'cursor', x: 150, y: 120 }]);
+      assert.true(changes.delays.includes(SEND_INTERVAL));
+
+      changes.fire(SEND_INTERVAL);
+      await triggerEvent('[role="application"]', 'pointerleave');
+      changes.fire(SEND_INTERVAL);
+      assert.deepEqual(socket.said, [
+        { type: 'cursor', x: 150, y: 120 },
+        { type: 'cursor', x: 170, y: 140 },
+        { type: 'cursorGone' },
+      ]);
+    });
+
+    test('a stroke is streamed as it’s drawn, new points only, then ended', async function (assert) {
+      await visit('/team-planning');
+      const changes = testChanges();
+      const socket = changes.socket;
+      socket.sent = [];
+
+      const p = await press([100, 100]);
+      await p.move(110, 100);
+      await p.move(120, 105);
+      changes.fire(SEND_INTERVAL);
+      await p.move(130, 110);
+      await p.up();
+      await settled();
+
+      const [created] = writes();
+      const { id } = present(created?.[1], 'the saved path') as { id: string };
+      const strokes = socket.said.filter(({ type }) => type !== 'cursor');
+      const sent = {
+        pathId: id,
+        strokeColor: 'text-foreground' as const,
+        strokeWidth: 4 as const,
+      };
+      assert.deepEqual(strokes, [
+        { type: 'stroke', ...sent, points: [100, 100] },
+        { type: 'stroke', ...sent, points: [110, 100, 120, 105] },
+        { type: 'stroke', ...sent, points: [130, 110] },
+        { type: 'strokeEnd', pathId: id, cancelled: false },
+      ]);
+    });
+
+    test('Escape mid-stroke ends it cancelled', async function (assert) {
+      await visit('/team-planning');
+      const socket = testChanges().socket;
+      socket.sent = [];
+
+      const p = await press([100, 100]);
+      await p.move(110, 100);
+      await triggerKeyEvent('[role="application"]', 'keydown', 'Escape');
+      await p.up();
+
+      assert.deepEqual(
+        socket.said
+          .filter(({ type }) => type !== 'cursor')
+          .map(({ type }) => type),
+        ['stroke', 'strokeEnd'],
+      );
+      assert.deepEqual(socket.said.at(-1), {
+        type: 'strokeEnd',
+        pathId: (
+          socket.said.find(({ type }) => type === 'stroke') as {
+            pathId: string;
+          }
+        ).pathId,
+        cancelled: true,
+      });
+      assert.deepEqual(writes(), [], 'nothing saved');
+    });
+
+    test('a preview gives way to its saved path, with no gap and no double', async function (assert) {
+      const stored = { value: false };
+      stub().respond(storingLive(stored));
+      await visit('/team-planning');
+      const socket = testChanges().socket;
+      socket.welcome(ALICE);
+
+      socket.peer(stroke([500, 500]));
+      socket.peer(stroke([550, 520, 650, 560]));
+      await settled();
+      assert.dom(PREVIEW).hasAttribute('d', 'M500 500L500 500L550 520L650 560');
+      assert.dom(PREVIEW).hasClass('text-danger-500');
+      assert.dom(PREVIEW).hasAttribute('stroke-width', '8');
+      assert.strictEqual(paths().length, 2, 'not in the drawing');
+
+      socket.peer({
+        type: 'strokeEnd',
+        from: ALICE.id,
+        pathId: LIVE.id,
+        cancelled: false,
+      });
+      await settled();
+      assert.dom(PREVIEW).exists('shown until its path lands');
+
+      stored.value = true;
+      socket.push({ id: LIVE.id });
+      // Polled until it lands:  a moment with both, or neither, fails it.
+      let frames = 0;
+      await waitUntil(() => {
+        frames++;
+        const previews = findAll(PREVIEW).length;
+        const landed = drawn().includes(LIVE.d) ? 1 : 0;
+        if (previews + landed !== 1)
+          throw new Error(`${previews} and ${landed}`);
+        return landed === 1;
+      });
+      await settled();
+      assert.true(frames > 0);
+      assert.dom(PREVIEW).doesNotExist();
+      assert.deepEqual(drawn(), [...STORED.map(({ d }) => d), LIVE.d]);
+
+      socket.peer(stroke([700, 600]));
+      await settled();
+      assert.dom(PREVIEW).doesNotExist('anything later is ignored');
+    });
+
+    test('a stroke whose saved path came first is never previewed', async function (assert) {
+      stub().respond(storingLive({ value: true }));
+      await visit('/team-planning');
+      const socket = testChanges().socket;
+      socket.welcome(ALICE);
+
+      socket.push({ id: LIVE.id });
+      await settled();
+      socket.peer(stroke([500, 500]));
+      socket.peer({
+        type: 'strokeEnd',
+        from: ALICE.id,
+        pathId: LIVE.id,
+        cancelled: false,
+      });
+      await settled();
+
+      assert.dom(PREVIEW).doesNotExist();
+      assert.deepEqual(drawn(), [...STORED.map(({ d }) => d), LIVE.d]);
+    });
+
+    test('others’ pointers show until gone, and their strokes until cancelled', async function (assert) {
+      await visit('/team-planning');
+      const socket = testChanges().socket;
+      socket.welcome(ALICE, BOB);
+
+      socket.peer({ type: 'cursor', from: ALICE.id, x: 150, y: 120 });
+      socket.peer(stroke([500, 500], BOB.id));
+      await settled();
+      assert.dom(CURSOR).hasAttribute('data-cursor', ALICE.id);
+      assert.dom(`${CURSOR} text`).hasText(ALICE.name);
+      assert.dom(PREVIEW).exists();
+
+      socket.peer({ type: 'cursorGone', from: ALICE.id });
+      socket.peer({
+        type: 'strokeEnd',
+        from: BOB.id,
+        pathId: LIVE.id,
+        cancelled: true,
+      });
+      await settled();
+      assert.dom(CURSOR).doesNotExist();
+      assert.dom(PREVIEW).doesNotExist();
+    });
+
+    test('others’ pointers and strokes go as they leave, or go quiet', async function (assert) {
+      await visit('/team-planning');
+      const changes = testChanges();
+      const socket = changes.socket;
+      socket.welcome(ALICE, BOB);
+
+      socket.peer({ type: 'cursor', from: ALICE.id, x: 150, y: 120 });
+      socket.peer(stroke([500, 500], ALICE.id));
+      socket.peer({ type: 'cursor', from: BOB.id, x: 300, y: 300 });
+      socket.peer({ type: 'bye', from: ALICE.id });
+      await settled();
+      assert.deepEqual(
+        findAll(CURSOR).map((cursor) => cursor.getAttribute('data-cursor')),
+        [BOB.id],
+      );
+      assert.dom(PREVIEW).doesNotExist('left');
+
+      changes.fire(SWEEP_INTERVAL);
+      await settled();
+      assert.dom(CURSOR).exists('not quiet for long enough');
+      changes.fire(SWEEP_INTERVAL);
+      await settled();
+      assert.dom(CURSOR).doesNotExist('quiet');
+      assert.deepEqual(roster(), ['Test Tab (you)', 'Calm Heron'], 'but here');
+    });
+
+    test('a dropped socket forgets the others, sends nothing, and says hello again', async function (assert) {
+      await visit('/team-planning');
+      const changes = testChanges();
+      const first = changes.socket;
+      first.welcome(ALICE);
+      first.peer({ type: 'cursor', from: ALICE.id, x: 150, y: 120 });
+      first.peer(stroke([500, 500]));
+      await settled();
+      first.sent = [];
+
+      first.drop();
+      await settled();
+      assert.deepEqual(roster(), ['Test Tab (you)']);
+      assert.dom(CURSOR).doesNotExist();
+      assert.dom(PREVIEW).doesNotExist();
+
+      await hover([150, 120]);
+      await drag([100, 100], [200, 100]);
+      assert.deepEqual(first.sent, [], 'nothing sent');
+
+      changes.fire(RETRY_DELAYS[0]);
+      await settled();
+      const second = changes.socket;
+      assert.notStrictEqual(second, first);
+      assert.deepEqual(
+        second.said,
+        [{ type: 'hello', ...TEST_IDENTITY }],
+        'nothing queued',
+      );
+
+      second.welcome(ALICE);
+      await settled();
+      assert.deepEqual(roster(), ['Test Tab (you)', 'Brave Otter']);
     });
   });
 });

@@ -329,7 +329,7 @@ Because the client makes it up, a write sent while the socket is down or reconne
 
 The server adds the socket to the board **before** the client sees it open. So a path list requested after `open` includes every change the socket won't report.
 
-**Messages** go only from the server to the client, as JSON text frames:
+**Change messages** go only from the server to the client, as JSON text frames. They have no `type`, which tells them apart from presence messages (below):
 
 | Message | Meaning | Client does |
 | --- | --- | --- |
@@ -350,7 +350,9 @@ A message is sent only after its write is stored, so the GET always sees it. Mes
 | Code | Meaning | Client does |
 | --- | --- | --- |
 | `4404` | The whiteboard was deleted | Shows the not-found page and doesn't reconnect |
-| `1003` | The client sent a message (clients send none) | It's a bug; reconnects as for any other close |
+| `1003` | The client sent a binary frame | It's a bug; reconnects as for any other close |
+| `1008` | The client sent an invalid presence message, anything before its `hello`, or a second `hello` (see *Presence*) | It's a bug; reconnects as for any other close |
+| `1009` | The client sent a frame over 4096 bytes | It's a bug; reconnects as for any other close |
 | Any other, or a failed connection | The connection was lost or dropped. The server also drops a socket that doesn't answer pings within about 30 s, or that falls more than 256 KiB behind. | Reconnects after 1, 2, 4, 8, then 10 s each time, and at once on the window's `online` event |
 
 **Nothing is replayed.** Changes made while a socket is closed are lost to it. After every reconnect the client re-reads the whole board with `GET /api/whiteboards/:slug/paths` and updates its drawing in place, keeping the selection and undo history.
@@ -363,6 +365,58 @@ A message is sent only after its write is stored, so the GET always sees it. Mes
 - **Conflicts** stay last-write-wins per field. Undoing over someone else's edit writes the earlier values back.
 - **A failed re-read** (other than 404) re-reads the whole board, with the usual failure rules (§7, rule 4).
 
+### Presence
+
+The same socket carries who's on the board, where their pointers are, and their strokes while they're being drawn. None of it is stored, replayed or queued: it's relayed to the board's other sockets as it comes, and lost to any socket that's closed.
+
+**Client messages** are JSON text frames, each an object with `"v":1`, a `type`, and exactly that type's fields. Coordinates are in drawing units, like path data.
+
+| Message | Meaning |
+| --- | --- |
+| `{"v":1,"type":"hello","name":"Brave Otter","color":"#0369a1"}` | Who this client is. Sent once, first, on every connection. |
+| `{"v":1,"type":"cursor","x":150.5,"y":120}` | Where its pointer is |
+| `{"v":1,"type":"cursorGone"}` | Its pointer left the canvas, or the tab was hidden or blurred |
+| `{"v":1,"type":"stroke","pathId":"<uuid>","strokeColor":"text-foreground","strokeWidth":4,"points":[100,100,110,104]}` | New points of a marker stroke being drawn, as `x, y` pairs, raw (unsmoothed). Only the points since the last `stroke`; the first starts the stroke. `pathId` is the ID its path will be created with. |
+| `{"v":1,"type":"strokeEnd","pathId":"<uuid>","cancelled":false}` | The stroke ended: saved (its path is being created), or `cancelled` (taken off, never saved) |
+
+**Validation** is strict. A frame is valid only if all of these hold, and is otherwise refused as below:
+
+| Field | Rule |
+| --- | --- |
+| The frame | Text (binary closes with `1003`), at most 4096 bytes (more closes with `1009`), a JSON object |
+| `v` | `1` |
+| `type` | One of the five above, with exactly its fields: no more, no fewer |
+| `name` | A string of 1 to 40 characters, with no control characters and no space at either end |
+| `color` | `#rrggbb`, lowercase hex |
+| `x`, `y`, each of `points` | A finite number of at most 9,999,999.99 either way |
+| `points` | An array of 1 to 128 `x, y` pairs (2 to 256 numbers) |
+| `pathId` | A lowercase UUID |
+| `strokeColor`, `strokeWidth` | As for a path (§2) |
+| `cancelled` | `true` or `false` |
+
+A socket's first message must be `hello`, and it must say it only once. Anything invalid, any other message first, or a second `hello` closes the socket with `1008`. Messages over the **rate limit**, 60 a second per socket with bursts of up to 60, are dropped without notice.
+
+**Server messages.** The server stamps everything it relays with `from`, its own ID for the sender's connection, so clients can't speak for each other; it never sends a message back to its sender, and drops `v`. Presence messages go only to sockets that have said `hello`:
+
+| Message | Sent to | Meaning |
+| --- | --- | --- |
+| `{"type":"welcome","peers":[{"from":"<id>","name":"…","color":"…"}]}` | The sender of a `hello`, at once | Who else is on the board, in the order they came. Replaces whatever the client knew. |
+| `{"type":"hello","from":"<id>","name":"…","color":"…"}` | Everyone else | Someone joined |
+| `{"type":"bye","from":"<id>"}` | Everyone else | Someone who said `hello` left: closed, dropped, or timed out. Their cursor and strokes are gone with them. |
+| `{"type":"cursor","from":"<id>","x":…,"y":…}`, `{"type":"cursorGone","from":"<id>"}`, `{"type":"stroke","from":"<id>",…}`, `{"type":"strokeEnd","from":"<id>",…}` | Everyone else | As the client message, with `from` |
+
+Connection IDs are made up per connection, so two tabs, even with the same client ID, are two people, and a reconnect is someone new.
+
+**Backpressure.** Presence never gets a socket dropped. `cursor`, `cursorGone`, `stroke` and `strokeEnd` are skipped for any socket more than 64 KiB behind, so only change messages count towards the 256 KiB limit. `welcome`, `hello` and `bye` are always sent, as each comes once per connection.
+
+**Client rules**
+
+- **Identity.** A made-up name, adjective and animal, and a color, kept in `localStorage` as `whiteboard:identity`, so it survives reloads. It can't be changed while connected.
+- **Sending.** The cursor and a stroke's new points are sent at most every 50 ms (about 20 a second each): the first at once, then whatever is pending. The cursor is sent only when it moves, to the hundredth. A stroke's last points are sent before its `strokeEnd`; a cancelled stroke's are dropped. Nothing is sent while the socket is closed, and nothing is queued for later.
+- **Reconnecting** says `hello` again, and the `welcome` gives a fresh roster. As the socket closes, the client forgets everyone else, and their cursors and strokes.
+- **Showing.** Others' cursors are drawn at a constant size on screen, with their names in their colors; their strokes, as previews. Neither is part of the drawing: never selected, hit, erased, undone or exported. A cursor or preview that hasn't changed for 5 to 10 s is taken off.
+- **Handoff.** A saved stroke's preview stays until its path, read through the usual change message, is drawn, and goes in the same update, so it's never shown twice or not at all. A `stroke` for a path that's already drawn is ignored, so it doesn't matter which arrives first.
+
 ## 7. How the editor uses the API
 
 | Editor action | Requests |
@@ -371,7 +425,9 @@ A message is sent only after its write is stored, so the GET always sees it. Mes
 | Open `/{slug}` | `GET /api/whiteboards/{slug}` in parallel with opening `/api/whiteboards/{slug}/changes`; `GET /api/whiteboards/{slug}/paths` once the socket is open, or after 2 s |
 | Another client changes a path | `GET /api/paths/{id}` per `{id}` message; none for `{id, deleted}` (§6) |
 | The changes socket reconnects | `GET /api/whiteboards/{slug}/paths`, applied in place |
-| Finish a marker stroke (a dot too) | One `POST /api/paths` with a new `id` and the **smoothed** `d`. Nothing is sent while drawing. |
+| Draw with the marker | No request while drawing: the socket streams the stroke's raw points as `stroke` messages (§6, *Presence*) |
+| Finish a marker stroke (a dot too) | A `strokeEnd` message, then one `POST /api/paths` with the same new `id` and the **smoothed** `d` |
+| Move the pointer over the canvas | None; `cursor` messages on the socket, and `cursorGone` as it leaves (§6, *Presence*) |
 | Change color / width with a selection | One `PATCH` per selected path whose value differs: `{strokeColor}` / `{strokeWidth}` |
 | Change color / width with no selection | None; it sets the next stroke's style |
 | Move, scale or rotate a selection | On release, one `PATCH {d}` per path whose `d` changed; none if nothing moved |

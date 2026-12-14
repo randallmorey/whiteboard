@@ -82,6 +82,11 @@ import {
   rasterize,
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/export';
 import { randomUuid } from 'whiteboard-frontend/utils/uuid';
+import type {
+  LiveStroke,
+  RemoteCursor,
+  StrokePreview,
+} from 'whiteboard-frontend/utils/presence';
 import type DownloadsService from 'whiteboard-frontend/services/downloads';
 
 /**
@@ -589,6 +594,30 @@ const cursor = modifier(
 );
 
 /**
+ * A pointer's arrow, in screen pixels, its tip at the origin.
+ */
+const CURSOR_ARROW_PATH = 'M0 0V17L4.5 13L7.5 20L10.5 18.75L7.5 12H13.5Z';
+
+/**
+ * @param drawn - a stroke, as drawn so far
+ * @returns its own fields, for `@onLiveStroke`
+ */
+function liveStroke(drawn: Path): LiveStroke {
+  const { id, strokeColor, strokeWidth } = drawn;
+  return { id, strokeColor, strokeWidth };
+}
+
+/**
+ * @param cursor - someone else's
+ * @param pixel - drawing units per screen pixel
+ * @returns its transform:  at its point, scaled so it's the same size on
+ *          screen whatever the view
+ */
+function cursorTransform(cursor: RemoteCursor, pixel: number): string {
+  return `translate(${cursor.x} ${cursor.y}) scale(${pixel})`;
+}
+
+/**
  * @param tool - the button's tool
  * @param current - the chosen tool
  * @returns the button's `aria-pressed`
@@ -898,6 +927,10 @@ export interface RemotePaths {
    */
   remove(id: string): void;
   /**
+   * Whether a path is drawn.
+   */
+  has(id: string): boolean;
+  /**
    * Draws the paths as given, bottom to top, reordering those already drawn,
    * and takes any others off.
    */
@@ -936,6 +969,35 @@ interface Signature {
      * made elsewhere without clearing the history (see `RemotePaths`).
      */
     onReady?: (remote: RemotePaths) => void;
+    /**
+     * Called as the pointer moves over the canvas, or drags from it,
+     * with where it is in drawing coordinates, and with `null` as it leaves.
+     */
+    onCursor?: (point: Point | null) => void;
+    /**
+     * Called with each point of a marker stroke as it's drawn, the first as
+     * it starts:  raw, as the stroke is only smoothed once it ends.
+     */
+    onLiveStroke?: (stroke: LiveStroke, point: Point) => void;
+    /**
+     * Called as a marker stroke ends:  saved, just before `@onCreate`,
+     * or cancelled, and so taken off.
+     */
+    onLiveStrokeEnd?: (id: string, cancelled: boolean) => void;
+    /**
+     * Others' pointers, drawn over the canvas (see `cursorTransform`).
+     */
+    cursors?: readonly RemoteCursor[];
+    /**
+     * Others' strokes as they're drawn, over the canvas.
+     */
+    previews?: readonly StrokePreview[];
+  };
+  Blocks: {
+    /**
+     * Shown at the toolbar's end, before the export menu.
+     */
+    toolbar: [];
   };
   Element: HTMLDivElement;
 }
@@ -997,6 +1059,13 @@ interface Signature {
  * The export menu downloads the whole drawing as an SVG, a PNG or a JPEG,
  * framed by its paths, in light mode's colors (see `exportAs`).
  *
+ * Others' pointers and strokes, as they're drawn (`@cursors` and `@previews`),
+ * are drawn over everything, in an SVG of their own, so they're never part of
+ * the drawing:  never selected, hit, erased, undone or exported.
+ * Pointers keep their size on screen whatever the view (see `measure`).
+ * What this tab's pointer and marker do is reported for the others as it
+ * happens (`@onCursor`, `@onLiveStroke` and `@onLiveStrokeEnd`).
+ *
  * The live SVG element is the source of truth, edited in place so strokes
  * needn't re-render on every move; tracked state is only for the UI around it.
  */
@@ -1021,6 +1090,11 @@ export default class WhiteboardEditor extends Component<Signature> {
    * follows to stay aligned.
    */
   @tracked viewBox: ViewBox = { ...DEFAULT_VIEW_BOX };
+
+  /**
+   * Drawing units per screen pixel, for others' pointers (see `measure`).
+   */
+  @tracked pixel = 1;
 
   /**
    * For the grabbing cursor.
@@ -1305,6 +1379,10 @@ export default class WhiteboardEditor extends Component<Signature> {
    */
   mount = modifier((svg: SVGSVGElement, [paths]: [readonly Path[]]) => {
     this.svg = svg;
+    const gesture = this.gesture;
+    if (gesture?.tool === 'marker') {
+      this.args.onLiveStrokeEnd?.(gesture.drawn.id, true);
+    }
     this.gesture = undefined;
     this.marquee = null;
     this.selections = [];
@@ -1312,6 +1390,28 @@ export default class WhiteboardEditor extends Component<Signature> {
     this.undone = [];
     svg.replaceChildren(...paths.map(createPath));
     this.countPaths();
+  });
+
+  /**
+   * Keeps `pixel` up to date as the canvas resizes, which is all that changes
+   * it, as panning only moves the view.
+   */
+  measure = modifier((svg: SVGSVGElement) => {
+    /**
+     * Reads it afresh.
+     */
+    const update = () => {
+      const scale = svg.getScreenCTM()?.a;
+      if (scale && Number.isFinite(scale) && scale > 0) {
+        this.pixel = 1 / scale;
+      }
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(svg);
+    return () => {
+      observer.disconnect();
+    };
   });
 
   /**
@@ -1344,6 +1444,11 @@ export default class WhiteboardEditor extends Component<Signature> {
       this.countPaths();
       this.refreshSelection();
     },
+    /**
+     * @param id - the path's
+     * @returns whether it's drawn
+     */
+    has: (id) => this.drawnPaths().has(id),
     /**
      * @param paths - what to draw, bottom to top
      */
@@ -1532,6 +1637,7 @@ export default class WhiteboardEditor extends Component<Signature> {
     this.isPanning = false;
     if (gesture.tool === 'marker') {
       gesture.path.remove();
+      this.args.onLiveStrokeEnd?.(gesture.drawn.id, true);
     } else if (gesture.tool === 'eraser') {
       for (const { path, original, erased } of gesture.items) {
         if (erased) path.setAttribute('d', original);
@@ -2404,11 +2510,24 @@ export default class WhiteboardEditor extends Component<Signature> {
   }
 
   /**
-   * Hides the eraser's outline, as the pointer has gone.
+   * Hides the eraser's outline, as the pointer has gone, and says so.
    */
   @action
   onPointerLeave(): void {
     this.eraser = null;
+    this.args.onCursor?.(null);
+  }
+
+  /**
+   * Reports where the pointer is, hovering or dragging.
+   *
+   * @param event - a `pointermove` on the canvas
+   */
+  @action
+  onPointerMove(event: PointerEvent): void {
+    const { onCursor } = this.args;
+    if (!onCursor || !this.svg) return;
+    onCursor(toDrawing(event, screenMatrix(this.svg).inverse()));
   }
 
   /**
@@ -2578,6 +2697,7 @@ export default class WhiteboardEditor extends Component<Signature> {
       const path = createPath(drawn);
       svg.append(path);
       this.gesture = { tool: 'marker', path, drawn, points: [point] };
+      this.args.onLiveStroke?.(liveStroke(drawn), point);
     } else if (this.tool === 'eraser') {
       this.startErase(event, svg);
     } else {
@@ -2611,6 +2731,7 @@ export default class WhiteboardEditor extends Component<Signature> {
       points.push(point);
       drawn.d += formatPath([{ type: 'L', values: [point.x, point.y] }]);
       path.setAttribute('d', drawn.d);
+      this.args.onLiveStroke?.(liveStroke(drawn), point);
     } else if (gesture.tool === 'pan') {
       const { inverse, origin, start } = gesture;
       const point = toDrawing(event, inverse);
@@ -2737,6 +2858,7 @@ export default class WhiteboardEditor extends Component<Signature> {
     path.setAttribute('d', d);
     const created = { ...drawn, d };
     this.countPaths();
+    this.args.onLiveStrokeEnd?.(created.id, false);
     this.args.onCreate(created);
     this.record([{ id: created.id, before: null, after: created }]);
   }
@@ -2918,9 +3040,20 @@ export default class WhiteboardEditor extends Component<Signature> {
           {{! A button and a popover rather than a select, as choosing a format
             acts at once and leaves nothing chosen.  Each item closes the
             popover as it exports. }}
+          {{! Apart, on the right, before the export menu. }}
+          {{#if (has-block "toolbar")}}
+            <div
+              class="ml-auto flex items-center border-s border-transparent px-3"
+            >
+              {{yield to="toolbar"}}
+            </div>
+          {{/if}}
           {{#let (uniqueId) as |menuId|}}
             {{! No divider, as it's apart, on the right. }}
-            <div class="ml-auto flex border-s border-transparent px-3">
+            <div
+              class="{{unless (has-block 'toolbar') 'ml-auto'}}
+                flex border-s border-transparent px-3"
+            >
               <button
                 type="button"
                 class="drawing-menu-button"
@@ -2999,6 +3132,7 @@ export default class WhiteboardEditor extends Component<Signature> {
         {{on "keydown" this.onKeyDown}}
         {{on "keyup" this.onKeyUp}}
         {{on "pointerleave" this.onPointerLeave}}
+        {{on "pointermove" this.onPointerMove}}
         {{pointerDrag
           onStart=this.onDragStart
           onMove=this.onDragMove
@@ -3105,6 +3239,59 @@ export default class WhiteboardEditor extends Component<Signature> {
               {{/each}}
             </g>
           {{/if}}
+        </svg>
+        {{! Others' pointers and strokes, over everything, and apart from
+            the drawing and overlay, so they're never selected, hit or
+            exported.  Shares the drawing's box and viewBox, so it lines up. }}
+        <svg
+          xmlns="http://www.w3.org/2000/svg"
+          aria-hidden="true"
+          data-presence
+          class="pointer-events-none absolute inset-0 size-full"
+          viewBox={{this.viewBoxAttribute}}
+          {{this.measure}}
+        >
+          {{#each @previews key="id" as |preview|}}
+            <path
+              d={{preview.d}}
+              data-preview={{preview.id}}
+              class={{preview.strokeColor}}
+              stroke="currentColor"
+              stroke-width={{preview.strokeWidth}}
+              fill="none"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          {{/each}}
+          {{! Drawn in screen pixels:  scaled by drawing units per pixel. }}
+          {{#each @cursors key="id" as |cursor|}}
+            <g
+              data-cursor={{cursor.id}}
+              transform={{cursorTransform cursor this.pixel}}
+            >
+              <path
+                d={{CURSOR_ARROW_PATH}}
+                data-arrow
+                fill={{cursor.color}}
+                stroke="white"
+                stroke-width="1.5"
+                stroke-linejoin="round"
+              />
+              {{! Outlined in the background's color, so it reads on
+                  either theme, over anything. }}
+              <text
+                x="14"
+                y="30"
+                fill={{cursor.color}}
+                font-size="13"
+                font-weight="600"
+                paint-order="stroke"
+                stroke-width="4"
+                stroke-linejoin="round"
+                class="stroke-background font-sans"
+              >{{cursor.name}}</text>
+            </g>
+          {{/each}}
         </svg>
       </div>
     </div>

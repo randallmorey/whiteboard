@@ -1,10 +1,17 @@
+import { randomUUID } from 'node:crypto';
 import { type IncomingMessage, type Server, STATUS_CODES } from 'node:http';
 import type { Duplex } from 'node:stream';
 
-import { WebSocket, WebSocketServer } from 'ws';
+import { type RawData, WebSocket, WebSocketServer } from 'ws';
 
 import { type Database, queryOne } from './db.js';
 import { ApiError, notFound } from './errors.js';
+import {
+  type ClientMessage,
+  type Identity,
+  MAX_MESSAGE_BYTES,
+  parseClientMessage,
+} from './presence.js';
 import { isSlug, isUuid } from './validation.js';
 
 /**
@@ -24,6 +31,26 @@ export interface ChangeMessage {
 }
 
 /**
+ * A peer on a whiteboard, as others are told about it.
+ */
+export interface Peer extends Identity {
+  /**
+   * The ID of its connection (see `Client.connectionId`).
+   */
+  from: string;
+}
+
+/**
+ * A message that the server sends about the peers on a whiteboard, as opposed
+ * to a `ChangeMessage`.  Relayed client messages are stamped with the ID of
+ * the connection that sent them, as `from`.
+ */
+export type PeerMessage =
+  | { type: 'welcome'; peers: Peer[] }
+  | { type: 'bye'; from: string }
+  | (ClientMessage & { from: string });
+
+/**
  * A socket that's open on a whiteboard.
  */
 export interface Client {
@@ -39,9 +66,32 @@ export interface Client {
   readonly clientId: string;
 
   /**
+   * The ID that the server made up for the connection, which stamps what it
+   * relays from it.  It isn't the client ID, which others could put on their
+   * writes to hide them from this client.
+   */
+  readonly connectionId: string;
+
+  /**
    * Whether it answered the last ping.
    */
   alive: boolean;
+
+  /**
+   * Its name and color, once it has said hello.  Until then, it's sent
+   * nothing about peers, as it may be a client that doesn't show them.
+   */
+  identity?: Identity;
+
+  /**
+   * The messages that it may still send now (see `RATE_LIMIT`).
+   */
+  tokens: number;
+
+  /**
+   * When `tokens` was last topped up, in milliseconds.
+   */
+  refilledAt: number;
 }
 
 /**
@@ -57,14 +107,38 @@ export const HEARTBEAT_INTERVAL = 30_000;
 export const MAX_BUFFERED_BYTES = 256 * 1024;
 
 /**
+ * How far a socket may fall behind, in bytes, and still be sent cursors
+ * and strokes.  Well under `MAX_BUFFERED_BYTES`, so that a socket that's slow
+ * only misses them, and only changes can get it dropped.
+ */
+export const EPHEMERAL_BUFFERED_BYTES = 64 * 1024;
+
+/**
+ * How many messages a client may send per second, on average.  Cursors and
+ * strokes are each sent about 20 times a second at most.
+ */
+export const RATE_LIMIT = 60;
+
+/**
+ * How many messages a client may send at once, after sending none for a while.
+ */
+export const RATE_BURST = 60;
+
+/**
  * The close code for a whiteboard that was deleted.
  */
 export const CLOSE_WHITEBOARD_DELETED = 4404;
 
 /**
- * The close code for a client that sent a message.  Clients send none.
+ * The close code for a client that sent a binary message.
  */
 export const CLOSE_UNSUPPORTED_DATA = 1003;
+
+/**
+ * The close code for a client that sent an invalid message, a second hello,
+ * or anything before its hello.
+ */
+export const CLOSE_POLICY_VIOLATION = 1008;
 
 /**
  * The URL path of the endpoint.  The slug is the first group.
@@ -126,8 +200,27 @@ function slugOf(pathname: string): string | undefined {
 }
 
 /**
- * Streams path changes to the sockets that are open on each
- * whiteboard (`GET /api/whiteboards/:slug/changes`).
+ * Decodes a text message.
+ *
+ * @param data the message, as `ws` gives it
+ * @returns its text
+ */
+function textOf(data: RawData): string {
+  if (Array.isArray(data)) {
+    return Buffer.concat(data).toString();
+  }
+
+  return Buffer.isBuffer(data)
+    ? data.toString()
+    : Buffer.from(new Uint8Array(data)).toString();
+}
+
+/**
+ * Streams path changes to the sockets that are open on each whiteboard
+ * (`GET /api/whiteboards/:slug/changes`), and relays what the clients on
+ * a whiteboard say about themselves:  who they are, where their pointers are
+ * and the strokes that they're drawing.  Those are never stored or sent back
+ * to their sender.
  *
  * Everything is in memory, which is enough for a single process.
  * A whiteboard with no open sockets costs nothing.
@@ -155,9 +248,18 @@ export class ChangeHub {
   #closed = false;
 
   /**
-   * Creates a hub and starts its heartbeat.
+   * The time, in milliseconds, for rate limits.
    */
-  constructor() {
+  readonly #now: () => number;
+
+  /**
+   * Creates a hub and starts its heartbeat.
+   *
+   * @param options the options
+   * @param options.now reads the time, in milliseconds; tests replace it
+   */
+  constructor({ now = () => performance.now() }: { now?: () => number } = {}) {
+    this.#now = now;
     this.#heartbeat = setInterval(() => this.#ping(), HEARTBEAT_INTERVAL);
     // The heartbeat alone shouldn't keep the process running.
     this.#heartbeat.unref();
@@ -183,7 +285,7 @@ export class ChangeHub {
     const wss = new WebSocketServer({
       noServer: true,
       perMessageDeflate: false,
-      maxPayload: 1024,
+      maxPayload: MAX_MESSAGE_BYTES,
       clientTracking: false,
     });
 
@@ -220,7 +322,14 @@ export class ChangeHub {
       return;
     }
 
-    const client: Client = { socket, clientId, alive: true };
+    const client: Client = {
+      socket,
+      clientId,
+      connectionId: randomUUID(),
+      alive: true,
+      tokens: RATE_BURST,
+      refilledAt: this.#now(),
+    };
     let room = this.#rooms.get(whiteboardId);
 
     if (!room) {
@@ -233,14 +342,18 @@ export class ChangeHub {
     socket.on('pong', () => {
       client.alive = true;
     });
-    socket.on('message', () => {
-      socket.close(CLOSE_UNSUPPORTED_DATA, 'Clients send no messages.');
+    socket.on('message', (data: RawData, isBinary: boolean) => {
+      this.#receive(room, client, data, isBinary);
     });
     // The socket closes itself after an error, such as a frame over
     // `maxPayload`.  Without a listener, the error would end the process.
     socket.on('error', () => undefined);
     socket.on('close', () => {
       room.delete(client);
+
+      if (client.identity) {
+        this.#relay(room, client, { type: 'bye', from: client.connectionId });
+      }
 
       if (room.size === 0 && this.#rooms.get(whiteboardId) === room) {
         this.#rooms.delete(whiteboardId);
@@ -314,6 +427,141 @@ export class ChangeHub {
     }
 
     this.#rooms.clear();
+  }
+
+  /**
+   * Handles a message from a client.  A binary or invalid message closes
+   * the socket, as no working client sends one.  So does a second hello,
+   * or anything before the first.  A valid message over the rate limit is
+   * dropped, as a working client may burst.
+   *
+   * @param room the client's whiteboard
+   * @param client the client
+   * @param data the message
+   * @param isBinary whether it's binary
+   */
+  #receive(
+    room: ReadonlySet<Client>,
+    client: Client,
+    data: RawData,
+    isBinary: boolean,
+  ): void {
+    const { socket } = client;
+
+    if (isBinary) {
+      socket.close(CLOSE_UNSUPPORTED_DATA, 'Messages must be text.');
+      return;
+    }
+
+    const message = parseClientMessage(textOf(data));
+
+    if (!message) {
+      socket.close(CLOSE_POLICY_VIOLATION, 'The message is invalid.');
+      return;
+    }
+
+    if ((message.type === 'hello') === (client.identity !== undefined)) {
+      socket.close(
+        CLOSE_POLICY_VIOLATION,
+        client.identity ? 'Hello was already said.' : 'Say hello first.',
+      );
+      return;
+    }
+
+    if (!this.#take(client)) {
+      return;
+    }
+
+    const from = client.connectionId;
+
+    if (message.type === 'hello') {
+      const { name, color } = message;
+      const peers = [...room]
+        .filter((other) => other !== client && other.identity)
+        .map((other): Peer => ({
+          from: other.connectionId,
+          ...(other.identity as Identity),
+        }));
+
+      client.identity = { name, color };
+      this.#send(client, { type: 'welcome', peers });
+      this.#relay(room, client, { type: 'hello', from, name, color });
+    } else {
+      this.#relay(room, client, { ...message, from }, true);
+    }
+  }
+
+  /**
+   * Takes one of a client's tokens, topping them up for the time since it
+   * last sent:  a token bucket, so it needs no timer.
+   *
+   * @param client the client
+   * @returns whether it had a token, so that its message may go on
+   */
+  #take(client: Client): boolean {
+    const now = this.#now();
+
+    client.tokens = Math.min(
+      RATE_BURST,
+      client.tokens + ((now - client.refilledAt) * RATE_LIMIT) / 1000,
+    );
+    client.refilledAt = now;
+
+    if (client.tokens < 1) {
+      return false;
+    }
+
+    client.tokens -= 1;
+
+    return true;
+  }
+
+  /**
+   * Sends a message about peers to one client.
+   *
+   * @param client the client
+   * @param message the message
+   */
+  #send(client: Client, message: PeerMessage): void {
+    if (client.socket.readyState === WebSocket.OPEN) {
+      client.socket.send(JSON.stringify(message));
+    }
+  }
+
+  /**
+   * Sends a message about a peer to the other clients on its whiteboard that
+   * have said hello.  Cursors and strokes skip a socket that has fallen
+   * behind (see `EPHEMERAL_BUFFERED_BYTES`), so they never get it dropped.
+   * Hellos and byes always go, as there's one of each per connection.
+   *
+   * @param room the whiteboard's clients
+   * @param sender the peer
+   * @param message the message
+   * @param skipSlow whether to skip a socket that has fallen behind
+   */
+  #relay(
+    room: ReadonlySet<Client>,
+    sender: Client,
+    message: PeerMessage,
+    skipSlow = false,
+  ): void {
+    let data: string | undefined;
+
+    for (const client of room) {
+      const { socket } = client;
+
+      if (
+        client === sender ||
+        !client.identity ||
+        socket.readyState !== WebSocket.OPEN ||
+        (skipSlow && socket.bufferedAmount > EPHEMERAL_BUFFERED_BYTES)
+      ) {
+        continue;
+      }
+
+      data ??= JSON.stringify(message);
+      socket.send(data);
+    }
   }
 
   /**
