@@ -692,19 +692,30 @@ const cursor = modifier(
 
 /**
  * A pointer's arrow, in screen pixels, after the macOS one:  a head with
- * a vertical left edge and a 45° right one, and a tail that leans right.  Its
- * tip is a sharp point; every other corner is a circular arc, as round as its
- * edges allow up to 2 pixels:  the head's base and the tail's end are too
- * short for 2 at both ends, so their arcs meet, at 1.2 to 1.4.  It's set in
- * from the origin so its outline, 2 wide and mitered (half of it showing,
- * painted under the fill), comes to its point exactly there.  A 45° tip's
- * miter reaches 1/sin(22.5°), about 2.6, half widths out:  inside the miter
- * limit of 4.
+ * a vertical left edge and a 45° right one, and a tail that leans right.  Every
+ * corner is a circular arc:  the tip just slightly, at 0.5, and the others as
+ * round as their edges allow up to 2:  the head's base and the tail's end are
+ * too short for 2 at both ends, so their arcs meet, at 1.2 to 1.4.  It's set
+ * so its outline, 2 wide and painted under the fill (half of it showing),
+ * comes to its point at the origin:  the outermost point of the tip's arc,
+ * along the tip's bisector.
  */
 const CURSOR_ARROW_PATH =
-  'M1 2.414L1 14.83A1.33 1.33 0 0 0 3.25 15.79A1.33 1.33 0 0 1 5.37 16.21' +
-  'L6.53 18.75A1.42 1.42 0 0 0 8.38 19.47A1.42 1.42 0 0 0 9.12 17.6' +
-  'L8.03 15.08A1.19 1.19 0 0 1 9.12 13.41A1.19 1.19 0 0 0 9.96 11.38Z';
+  'M0.07 1.39L0.07 12.59A1.33 1.33 0 0 0 2.32 13.55' +
+  'A1.33 1.33 0 0 1 4.44 13.97L5.6 16.51A1.42 1.42 0 0 0 7.45 17.23' +
+  'A1.42 1.42 0 0 0 8.19 15.36L7.1 12.84A1.19 1.19 0 0 1 8.19 11.17' +
+  'A1.19 1.19 0 0 0 9.03 9.14L0.93 1.03A0.5 0.5 0 0 0 0.07 1.39Z';
+
+/**
+ * The arrow's transform:  a little larger than its path, about its tip, so
+ * the tip stays on the cursor's point.
+ */
+const CURSOR_ARROW_TRANSFORM = 'scale(1.2)';
+
+/**
+ * Its drop shadow's transform:  the arrow's, nudged down and right.
+ */
+const CURSOR_SHADOW_TRANSFORM = `${CURSOR_ARROW_TRANSFORM} translate(0.5 1)`;
 
 /**
  * @param drawn - a stroke, as drawn so far
@@ -3724,7 +3735,7 @@ export default class WhiteboardEditor extends Component<Signature> {
               <path
                 d={{CURSOR_ARROW_PATH}}
                 data-shadow
-                transform="translate(0.5 1)"
+                transform={{CURSOR_SHADOW_TRANSFORM}}
                 opacity="0.2"
                 fill="black"
                 stroke="black"
@@ -3733,18 +3744,18 @@ export default class WhiteboardEditor extends Component<Signature> {
               <path
                 d={{CURSOR_ARROW_PATH}}
                 data-arrow
+                transform={{CURSOR_ARROW_TRANSFORM}}
                 fill={{cursor.color}}
                 stroke="white"
                 stroke-width="2"
-                stroke-linejoin="miter"
-                stroke-miterlimit="4"
+                stroke-linejoin="round"
                 paint-order="stroke"
               />
               {{! Outlined in the background's color, so it reads on
                   either theme, over anything. }}
               <text
-                x="14"
-                y="31"
+                x="15"
+                y="32"
                 fill={{cursor.color}}
                 font-size="13"
                 font-weight="600"
