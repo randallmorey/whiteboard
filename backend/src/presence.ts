@@ -19,6 +19,24 @@ export const MAX_MESSAGE_BYTES = 4096;
 export const MAX_STROKE_POINTS = 128;
 
 /**
+ * The most paths that one `edit` message may name.  At 39 bytes for a UUID in
+ * a list, 40 paths and their 40 copies stay well under `MAX_MESSAGE_BYTES`.
+ * A longer selection is named in several.
+ */
+export const MAX_EDIT_PATHS = 40;
+
+/**
+ * The range of an `erase` message's `scale`, in screen pixels per
+ * drawing unit.
+ */
+export const MIN_ERASE_SCALE = 0.001;
+
+/**
+ * See `MIN_ERASE_SCALE`.
+ */
+export const MAX_ERASE_SCALE = 1000;
+
+/**
  * The longest display name, in characters.
  */
 export const MAX_NAME_LENGTH = 40;
@@ -145,6 +163,83 @@ export interface StrokeEndMessage {
 }
 
 /**
+ * Names paths that a client is moving, scaling or rotating, live.  The first
+ * after none, or after an `editEnd`, starts an edit; more before its first
+ * `transform` add to it, so a long selection can be named in several.
+ */
+export interface EditMessage {
+  /**
+   * The message type.
+   */
+  type: 'edit';
+
+  /**
+   * The paths' IDs.
+   */
+  ids: string[];
+
+  /**
+   * For a drag that copies them, the ID that each copy will be created with,
+   * in the same order as `ids`; otherwise empty.
+   */
+  copies: string[];
+}
+
+/**
+ * Where the paths of a client's edit are, as one affine transform from their
+ * stored data.
+ */
+export interface TransformMessage {
+  /**
+   * The message type.
+   */
+  type: 'transform';
+
+  /**
+   * The transform, as `[a, b, c, d, e, f]`, as in SVG.
+   */
+  matrix: number[];
+}
+
+/**
+ * New points of an eraser's sweep, live.  The first after none, or after
+ * an `editEnd`, starts an edit.
+ */
+export interface EraseMessage {
+  /**
+   * The message type.
+   */
+  type: 'erase';
+
+  /**
+   * The client's screen pixels per drawing unit, as the eraser's reach and
+   * sampling are on screen.
+   */
+  scale: number;
+
+  /**
+   * The new points, as `[x1, y1, x2, y2, ...]`.
+   */
+  points: number[];
+}
+
+/**
+ * A client's edit stopped:  either its changes are about to be written, or it
+ * was cancelled.
+ */
+export interface EditEndMessage {
+  /**
+   * The message type.
+   */
+  type: 'editEnd';
+
+  /**
+   * Whether the edit was abandoned, so that nothing will be written.
+   */
+  cancelled: boolean;
+}
+
+/**
  * A message that a client may send.
  */
 export type ClientMessage =
@@ -152,7 +247,11 @@ export type ClientMessage =
   | CursorMessage
   | CursorGoneMessage
   | StrokeMessage
-  | StrokeEndMessage;
+  | StrokeEndMessage
+  | EditMessage
+  | TransformMessage
+  | EraseMessage
+  | EditEndMessage;
 
 /**
  * The fields of each message type, besides `v` and `type`.
@@ -163,6 +262,10 @@ const FIELDS: Record<ClientMessage['type'], readonly string[]> = {
   cursorGone: [],
   stroke: ['pathId', 'strokeColor', 'strokeWidth', 'points'],
   strokeEnd: ['pathId', 'cancelled'],
+  edit: ['ids', 'copies'],
+  transform: ['matrix'],
+  erase: ['scale', 'points'],
+  editEnd: ['cancelled'],
 };
 
 /**
@@ -210,6 +313,23 @@ function isPoints(value: unknown): value is number[] {
     value.length <= MAX_STROKE_POINTS * 2 &&
     value.length % 2 === 0 &&
     value.every(isCoordinate)
+  );
+}
+
+/**
+ * Checks whether a value is a list of path IDs.
+ *
+ * @param value the value
+ * @param min the fewest it may hold
+ * @returns whether it holds `min` to `MAX_EDIT_PATHS` distinct UUIDs
+ */
+function isIds(value: unknown, min: number): value is string[] {
+  return (
+    Array.isArray(value) &&
+    value.length >= min &&
+    value.length <= MAX_EDIT_PATHS &&
+    value.every(isUuid) &&
+    new Set(value).size === value.length
   );
 }
 
@@ -296,6 +416,44 @@ export function parseClientMessage(data: string): ClientMessage | undefined {
       return isUuid(pathId) && typeof cancelled === 'boolean'
         ? { type, pathId, cancelled }
         : undefined;
+    }
+
+    case 'edit': {
+      const { ids, copies } = record;
+
+      return isIds(ids, 1) &&
+        isIds(copies, 0) &&
+        (copies.length === 0 || copies.length === ids.length) &&
+        !copies.some((id) => ids.includes(id))
+        ? { type, ids, copies }
+        : undefined;
+    }
+
+    case 'transform': {
+      const { matrix } = record;
+
+      return Array.isArray(matrix) &&
+        matrix.length === 6 &&
+        matrix.every(isCoordinate)
+        ? { type, matrix: matrix }
+        : undefined;
+    }
+
+    case 'erase': {
+      const { scale, points } = record;
+
+      return typeof scale === 'number' &&
+        scale >= MIN_ERASE_SCALE &&
+        scale <= MAX_ERASE_SCALE &&
+        isPoints(points)
+        ? { type, scale, points }
+        : undefined;
+    }
+
+    case 'editEnd': {
+      const { cancelled } = record;
+
+      return typeof cancelled === 'boolean' ? { type, cancelled } : undefined;
     }
 
     default:

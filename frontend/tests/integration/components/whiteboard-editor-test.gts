@@ -32,7 +32,9 @@ import { D, UUID } from 'whiteboard-frontend/tests/helpers/api';
 import {
   allNodes,
   formatPath,
+  formatShape,
   isPathData,
+  mapNodes,
   parseShape,
   type Point,
 } from 'whiteboard-frontend/utils/path-data';
@@ -59,10 +61,16 @@ import {
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/export';
 import DownloadsService from 'whiteboard-frontend/services/downloads';
 import type {
+  EditPreview,
+  LiveEditPaths,
   LiveStroke,
   RemoteCursor,
   StrokePreview,
 } from 'whiteboard-frontend/utils/presence';
+import {
+  translation,
+  type AffineMatrix,
+} from 'whiteboard-frontend/utils/geometry';
 import {
   clipboardMarkup,
   parseClipboard,
@@ -3347,7 +3355,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       assert.deepEqual(edits, [], 'exporting is no edit');
     });
 
-    test('others’ pointers and strokes are never exported', async function (assert) {
+    test('others’ pointers, strokes and edits are never exported', async function (assert) {
       const previews: StrokePreview[] = [
         {
           id: '6f9c1b2a-3d4e-4f50-8a61-7b8c9d0e1f23',
@@ -3359,6 +3367,16 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       const cursors: RemoteCursor[] = [
         { id: 'a', name: 'Brave Otter', color: '#b91c1c', x: 900, y: 800 },
       ];
+      const edits: EditPreview[] = [
+        {
+          kind: 'transform',
+          key: 1,
+          ids: ['p0'],
+          copies: [],
+          matrix: { a: 1, b: 0, c: 0, d: 1, e: 900, f: 900 },
+          landed: new Set(),
+        },
+      ];
       await render(
         <template>
           <WhiteboardEditor
@@ -3369,10 +3387,12 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
             @onDelete={{onDelete}}
             @cursors={{cursors}}
             @previews={{previews}}
+            @edits={{edits}}
           />
         </template>,
       );
       assert.dom('svg[data-presence] path[data-preview]').exists();
+      assert.dom('svg[data-presence] path[data-edit]').exists();
       assert.dom('svg[data-presence] g[data-cursor]').exists();
 
       await exportAs('SVG');
@@ -3382,6 +3402,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
         ['M100 100L200 100', 'M100 300L200 300'],
       );
       assert.strictEqual(svg.querySelector('text'), null);
+      assert.strictEqual(svg.querySelector('[opacity]'), null);
       // Framed by the drawing's paths alone.
       assert.strictEqual(svg.getAttribute('viewBox'), '64 64 172 270');
     });
@@ -5634,7 +5655,12 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       | ['cursor', Point | null]
       | ['stroke', LiveStroke, Point]
       | ['end', string, boolean]
-      | ['create', string];
+      | ['create', string]
+      | ['transform', LiveEditPaths, AffineMatrix]
+      | ['erase', Point, number]
+      | ['editEnd', boolean]
+      | ['update', string, PathChanges]
+      | ['delete', string];
 
     /**
      * The editor's args for the others.
@@ -5656,6 +5682,11 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       @tracked previews: readonly StrokePreview[] = [];
 
       /**
+       * See the editor's.
+       */
+      @tracked edits: readonly EditPreview[] = [];
+
+      /**
        * The editor's size classes.
        */
       @tracked size = 'h-250 w-400';
@@ -5675,9 +5706,13 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
      * Renders the editor with the others' args.
      *
      * @param given - the paths
+     * @param tool - the tool to choose, if not the marker
      * @returns its args, to change
      */
-    async function setupOthers(given: readonly Path[] = []): Promise<Others> {
+    async function setupOthers(
+      given: readonly Path[] = [],
+      tool?: 'Select' | 'Eraser',
+    ): Promise<Others> {
       const others = new Others();
       others.paths = given;
       /**
@@ -5707,6 +5742,38 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       const onCreated = (created: Path) =>
         others.log.push(['create', created.id]);
       /**
+       * @param id - the path
+       * @param changes - what changed
+       * @returns how many reports there are
+       */
+      const onUpdated = (id: string, changes: PathChanges) =>
+        others.log.push(['update', id, changes]);
+      /**
+       * @param id - the path
+       * @returns how many reports there are
+       */
+      const onDeleted = (id: string) => others.log.push(['delete', id]);
+      /**
+       * @param paths - the gesture's
+       * @param matrix - its transform
+       * @returns how many reports there are
+       */
+      const onLiveTransform = (paths: LiveEditPaths, matrix: AffineMatrix) =>
+        others.log.push(['transform', paths, matrix]);
+      /**
+       * @param point - where to
+       * @param scale - pixels per unit
+       * @returns how many reports there are
+       */
+      const onLiveErase = (point: Point, scale: number) =>
+        others.log.push(['erase', point, scale]);
+      /**
+       * @param cancelled - whether it's cancelled
+       * @returns how many reports there are
+       */
+      const onLiveEditEnd = (cancelled: boolean) =>
+        others.log.push(['editEnd', cancelled]);
+      /**
        * @param remote - the handle
        */
       const onReady = (remote: RemotePaths) => {
@@ -5718,10 +5785,14 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
             class={{others.size}}
             @paths={{others.paths}}
             @onCreate={{onCreated}}
-            @onUpdate={{onUpdate}}
-            @onDelete={{onDelete}}
+            @onUpdate={{onUpdated}}
+            @onDelete={{onDeleted}}
             @onReady={{onReady}}
             @onCursor={{onCursor}}
+            @onLiveTransform={{onLiveTransform}}
+            @onLiveErase={{onLiveErase}}
+            @onLiveEditEnd={{onLiveEditEnd}}
+            @edits={{others.edits}}
             @onLiveStroke={{onLiveStroke}}
             @onLiveStrokeEnd={{onLiveStrokeEnd}}
             @cursors={{others.cursors}}
@@ -5733,6 +5804,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
           </WhiteboardEditor>
         </template>,
       );
+      if (tool) await click(`[aria-label="${tool}"]`);
       return others;
     }
 
@@ -5913,6 +5985,484 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       assert.false(remote.has(STROKE_ID));
       remote.put({ ...(TWO_PATHS[0] as Path), id: STROKE_ID });
       assert.true(remote.has(STROKE_ID));
+    });
+
+    module('edits', function () {
+      const EDIT = 'svg[data-presence] g[data-edits] > path';
+
+      /**
+       * @param others - the args
+       * @returns its edit reports, and what it saved
+       */
+      function editLog(others: Others): Live[] {
+        return others.log.filter(([kind]) =>
+          [
+            'transform',
+            'erase',
+            'editEnd',
+            'update',
+            'delete',
+            'create',
+          ].includes(kind),
+        );
+      }
+
+      /**
+       * @param others - the args
+       * @returns the transforms reported
+       */
+      function transforms(others: Others): [LiveEditPaths, AffineMatrix][] {
+        return others.log.flatMap<[LiveEditPaths, AffineMatrix]>((entry) =>
+          entry[0] === 'transform' ? [[entry[1], entry[2]]] : [],
+        );
+      }
+
+      /**
+       * @param d - path data
+       * @param matrix - a transform
+       * @returns the data, so transformed
+       */
+      function mapped(d: string, matrix: AffineMatrix): string {
+        return formatShape(mapNodes(parseShape(d), matrix));
+      }
+
+      /**
+       * @param edit - what's shown of someone else's edit
+       * @returns it, as `@edits` takes it
+       */
+      function transformEdit(
+        edit: Partial<Extract<EditPreview, { kind: 'transform' }>>,
+      ): EditPreview {
+        return {
+          kind: 'transform',
+          key: 1,
+          ids: ['p0'],
+          copies: [],
+          matrix: translation(0, 50),
+          landed: new Set(),
+          ...edit,
+        };
+      }
+
+      /**
+       * @param id - a drawn path's
+       * @returns whether it's hidden for someone else's edit
+       */
+      function isHidden(id: string): boolean {
+        const element = present(find(`${DRAWING} path[data-id="${id}"]`), id);
+        return (
+          element.hasAttribute('data-previewed') &&
+          element.getAttribute('opacity') === '0'
+        );
+      }
+
+      test('a move is reported live, its paths named once, and ended just before it is saved', async function (assert) {
+        const others = await setupOthers(TWO_PATHS);
+        await click('[aria-label="Select"]');
+        const p = await press(path(0), [150, 100]);
+        await p.move(160, 110);
+        await p.move(170, 125);
+        await p.up();
+
+        const reported = transforms(others);
+        assert.strictEqual(reported.length, 2);
+        assert.deepEqual(reported[0]?.[0], { ids: ['p0'], copies: [] });
+        assert.strictEqual(reported[0]?.[0], reported[1]?.[0], 'one object');
+        assert.deepEqual(
+          reported.map(([, { e, f }]) => round({ x: e, y: f })),
+          [
+            { x: 10, y: 10 },
+            { x: 20, y: 25 },
+          ],
+        );
+        assert.deepEqual(
+          editLog(others)
+            .slice(2)
+            .map(([kind, second]) => [kind, second]),
+          [
+            ['editEnd', false],
+            ['update', 'p0'],
+          ],
+        );
+        assert.strictEqual(
+          path(0).getAttribute('d'),
+          mapped('M100 100L200 100', present(reported[1], 'the last')[1]),
+          'the last transform is what was saved',
+        );
+      });
+
+      test('a click reports nothing live, and Escape ends a move cancelled', async function (assert) {
+        const others = await setupOthers(TWO_PATHS);
+        await click('[aria-label="Select"]');
+        await drag(path(0), [150, 100]);
+        assert.deepEqual(transforms(others), [], 'a click');
+
+        const p = await press(path(0), [150, 100]);
+        await p.move(170, 120);
+        await pressKey(canvas(), 'Escape');
+        await p.up();
+
+        assert.deepEqual(
+          editLog(others)
+            .filter(([kind]) => kind !== 'transform')
+            .slice(-1),
+          [['editEnd', true]],
+        );
+        assert.deepEqual(
+          editLog(others).filter(([kind]) => kind === 'update'),
+          [],
+        );
+      });
+
+      test('a scale and a rotate are reported live, ending where they are saved', async function (assert) {
+        const ell = 'M100 100L300 100L300 200';
+        const others = await setupOthers(drawingOf(ell));
+        await click('[aria-label="Select"]');
+        await drag(path(0), [200, 100]);
+        // The click changed nothing, so it ended cancelled, if anything.
+        others.log = [];
+        const corner = present(boxHandles()[2], 'the bottom right handle');
+        await drag(
+          [corner.x, corner.y],
+          [corner.x + 50, corner.y + 20],
+          [corner.x + 100, corner.y + 40],
+        );
+        const scaled = transforms(others);
+        assert.strictEqual(scaled.length, 2);
+        assert.strictEqual(
+          path(0).getAttribute('d'),
+          mapped(ell, present(scaled[1], 'the last')[1]),
+        );
+
+        const before = path(0).getAttribute('d') ?? '';
+        const turn = present(boxHandles()[1], 'the top right handle');
+        await drag(
+          [turn.x + 30, turn.y - 30],
+          [turn.x + 60, turn.y + 100],
+          [turn.x + 90, turn.y + 400],
+        );
+        const turned = transforms(others).slice(2);
+        assert.strictEqual(turned.length, 2);
+        assert.notStrictEqual(
+          turned[0]?.[0],
+          scaled[0]?.[0],
+          'another gesture',
+        );
+        assert.strictEqual(
+          path(0).getAttribute('d'),
+          mapped(before, present(turned[1], 'the last')[1]),
+        );
+        assert.deepEqual(
+          editLog(others)
+            .filter(([kind]) => kind === 'editEnd')
+            .map(([, cancelled]) => cancelled),
+          [false, false],
+        );
+      });
+
+      test('an Alt-drag reports its copies by their new IDs, the originals staying put', async function (assert) {
+        const others = await setupOthers(TWO_PATHS);
+        await click('[aria-label="Select"]');
+        await drag(path(0), { altKey: true }, [150, 100], [200, 150]);
+
+        const [[paths, matrix] = []] = transforms(others);
+        const copy = present(paths?.copies[0], 'the copy');
+        assert.deepEqual(paths, { ids: ['p0'], copies: [copy] });
+        assert.deepEqual(round({ x: matrix?.e ?? 0, y: matrix?.f ?? 0 }), {
+          x: 50,
+          y: 50,
+        });
+        assert.deepEqual(editLog(others).slice(-2), [
+          ['editEnd', false],
+          ['create', copy],
+        ]);
+      });
+
+      test('an erase reports its sweep at its scale, ended just before it is saved', async function (assert) {
+        const others = await setupOthers(TWO_PATHS, 'Eraser');
+        await drag([150, 50], [150, 75], [150, 150]);
+
+        const sweep = others.log.flatMap((entry) =>
+          entry[0] === 'erase' ? [[round(entry[1]), entry[2]]] : [],
+        );
+        assert.deepEqual(
+          sweep.map(([point]) => point),
+          [
+            { x: 150, y: 50 },
+            { x: 150, y: 75 },
+            { x: 150, y: 150 },
+          ],
+        );
+        assert.true(
+          sweep.every(([, scale]) => scale === pxPerUnit()),
+          'at its scale',
+        );
+        assert.deepEqual(
+          editLog(others)
+            .filter(([kind]) => kind !== 'erase')
+            .map(([kind, second]) => [kind, second]),
+          [
+            ['editEnd', false],
+            ['update', 'p0'],
+          ],
+        );
+
+        others.log = [];
+        await drag([700, 700], [710, 710]);
+        assert.deepEqual(
+          editLog(others).slice(-1),
+          [['editEnd', true]],
+          'erasing nothing',
+        );
+      });
+
+      test('others’ transforms draw their paths moved, in place of the stored ones', async function (assert) {
+        const others = await setupOthers(TWO_PATHS);
+        others.edits = [transformEdit({})];
+        await settled();
+
+        assert.true(isHidden('p0'));
+        assert.false(isHidden('p1'));
+        assert.dom(path(0)).hasAttribute('d', 'M100 100L200 100', 'as stored');
+        assert.dom(EDIT).exists({ count: 1 });
+        assert.dom(EDIT).hasAttribute('data-edit', 'p0');
+        assert.dom(EDIT).doesNotHaveAttribute('data-id');
+        assert.dom(EDIT).hasAttribute('d', 'M100 150L200 150');
+        assert.dom(EDIT).hasClass('text-success-500');
+        assert.dom(EDIT).hasAttribute('stroke-width', '8');
+        assert.true(others.remote?.has('p0'));
+
+        others.edits = [transformEdit({ matrix: translation(10, 50) })];
+        await settled();
+        assert.dom(EDIT).hasAttribute('d', 'M110 150L210 150', 'as it moves');
+
+        await pressShortcut('a', MOD, canvas());
+        assert.deepEqual(
+          outlined(),
+          ['M100 300L200 300'],
+          'select all skips it',
+        );
+
+        others.edits = [transformEdit({ landed: new Set(['p0']) })];
+        await settled();
+        assert.false(isHidden('p0'), 'drawn as stored since');
+        assert.dom(EDIT).doesNotExist();
+
+        others.edits = [transformEdit({})];
+        await settled();
+        others.edits = [];
+        await settled();
+        assert.false(isHidden('p0'), 'or gone');
+        assert.dom(EDIT).doesNotExist();
+        assert.deepEqual(editLog(others), []);
+      });
+
+      test('an Alt-drag’s copies are drawn by their new IDs, the originals left be', async function (assert) {
+        const others = await setupOthers(TWO_PATHS);
+        others.edits = [transformEdit({ copies: ['c0'] })];
+        await settled();
+
+        assert.false(isHidden('p0'));
+        assert.dom(EDIT).hasAttribute('data-edit', 'c0');
+        assert.dom(EDIT).hasAttribute('d', 'M100 150L200 150');
+
+        // Drawn as it's saved, so it isn't drawn twice.
+        present(others.remote, 'the handle').put({
+          ...(TWO_PATHS[0] as Path),
+          id: 'c0',
+          d: 'M100 150L200 150',
+        });
+        assert.dom(EDIT).doesNotExist();
+        assert.strictEqual(paths().length, 3);
+      });
+
+      test('a path changed as it’s previewed is previewed from its new data', async function (assert) {
+        const others = await setupOthers(TWO_PATHS);
+        others.edits = [transformEdit({})];
+        await settled();
+
+        present(others.remote, 'the handle').put({
+          ...(TWO_PATHS[0] as Path),
+          d: 'M0 0L10 0',
+          strokeColor: 'text-danger-500',
+        });
+        assert.dom(EDIT).hasAttribute('d', 'M0 50L10 50');
+        assert.dom(EDIT).hasClass('text-danger-500');
+
+        present(others.remote, 'the handle').remove('p0');
+        assert.dom(EDIT).doesNotExist('nor once it’s gone');
+      });
+
+      test('others’ erases cut what they reach, as they do for whoever erases', async function (assert) {
+        const sender = await setupOthers(TWO_PATHS, 'Eraser');
+        const p = await press([150, 50]);
+        await p.move(150, 75);
+        await p.move(150, 150);
+        const cut = path(0).getAttribute('d');
+        const points = sender.log.flatMap((entry) =>
+          entry[0] === 'erase' ? [entry[1].x, entry[1].y] : [],
+        );
+        const scale = pxPerUnit();
+        await pressKey(canvas(), 'Escape');
+        await p.up();
+        assert.dom(path(0)).hasAttribute('d', 'M100 100L200 100');
+
+        const others = await setupOthers(TWO_PATHS);
+        others.edits = [
+          { kind: 'erase', key: 1, scale, points, landed: new Set() },
+        ];
+        await settled();
+        assert.true(isHidden('p0'));
+        assert.dom(EDIT).hasAttribute('d', cut ?? '');
+        assert.strictEqual((cut?.match(/M/g) ?? []).length, 2, 'cut in two');
+
+        others.edits = [
+          {
+            kind: 'erase',
+            key: 1,
+            scale,
+            points: [...points, 150, 300],
+            landed: new Set(),
+          },
+        ];
+        await settled();
+        assert.true(isHidden('p1'), 'and on, as it sweeps');
+        assert.dom(EDIT).exists({ count: 2 });
+        assert.deepEqual(editLog(others), []);
+      });
+
+      test('a path hidden for someone else’s edit is out of reach until it ends', async function (assert) {
+        const others = await setupOthers(TWO_PATHS, 'Select');
+        others.edits = [transformEdit({})];
+        await settled();
+        assert.dom(path(0)).hasAttribute('pointer-events', 'none');
+        assert.dom(path(1)).doesNotHaveAttribute('pointer-events');
+
+        // Sent to it anyway, as `pathAt` checks for itself.
+        await drag(path(0), [150, 100]);
+        assert.dom(OUTLINE).doesNotExist('not clicked');
+        await drag(path(0), [150, 100], [170, 120]);
+        assert.dom(path(0)).hasAttribute('d', 'M100 100L200 100', 'nor moved');
+
+        await drag([50, 50], [400, 400]);
+        assert.deepEqual(outlined(), ['M100 300L200 300'], 'nor marqueed');
+
+        await pressShortcut('Escape', {}, canvas());
+        await pressShortcut('a', MOD, canvas());
+        assert.deepEqual(outlined(), ['M100 300L200 300'], 'nor all selected');
+
+        const { clientX, clientY } = client(drawing(), 150, 150);
+        assert.false(
+          find(PRESENCE)?.contains(document.elementFromPoint(clientX, clientY)),
+          'nor is its edit',
+        );
+
+        await click('[aria-label="Eraser"]');
+        await drag([150, 50], [150, 150]);
+        assert.dom(path(0)).hasAttribute('d', 'M100 100L200 100', 'nor erased');
+        assert.deepEqual(editLog(others).slice(-1), [['editEnd', true]]);
+        assert.true(isHidden('p0'), 'and still hidden');
+
+        others.edits = [];
+        await settled();
+        assert.dom(path(0)).doesNotHaveAttribute('pointer-events');
+        await click('[aria-label="Select"]');
+        await drag(path(0), [150, 100]);
+        assert.deepEqual(outlined(), ['M100 100L200 100'], 'once it ends');
+        await pressShortcut('a', MOD, canvas());
+        assert.strictEqual(outlined().length, 2);
+      });
+
+      test('a click on a hidden path falls through to the path beneath', async function (assert) {
+        const others = await setupOthers(
+          drawingOf(
+            { d: 'M100 100L200 100', strokeWidth: 16 },
+            'M100 100L200 100',
+          ),
+          'Select',
+        );
+        others.edits = [transformEdit({ ids: ['p1'] })];
+        await settled();
+
+        await drag(path(1), [150, 100]);
+        await triggerKeyEvent(canvas(), 'keydown', 'Delete');
+        assert.deepEqual(
+          editLog(others).filter(([kind]) => kind !== 'editEnd'),
+          [['delete', 'p0']],
+        );
+      });
+
+      test('a path already selected stays selected, and can still be grabbed, as its outline shows where', async function (assert) {
+        const others = await setupOthers(TWO_PATHS, 'Select');
+        await drag(path(0), [150, 100]);
+        others.edits = [transformEdit({ ids: ['p0', 'p1'] })];
+        await settled();
+
+        assert.true(isHidden('p0'));
+        assert.dom(path(0)).doesNotHaveAttribute('pointer-events');
+        assert.dom(path(1)).hasAttribute('pointer-events', 'none');
+        assert.deepEqual(outlined(), ['M100 100L200 100'], 'undisturbed');
+
+        const p = await press(path(0), [150, 100]);
+        assert.false(isHidden('p0'), 'pressed:  its own drag shows');
+        assert.dom(`${EDIT}[data-edit="p0"]`).doesNotExist();
+        assert.true(isHidden('p1'), 'but not the rest');
+
+        await p.move(160, 100);
+        others.edits = [
+          transformEdit({ ids: ['p0', 'p1'], matrix: translation(0, 60) }),
+        ];
+        await settled();
+        assert
+          .dom(path(0))
+          .hasAttribute('d', 'M110 100L210 100', 'undisturbed');
+        assert.dom(`${EDIT}[data-edit="p0"]`).doesNotExist();
+        await p.up();
+
+        assert.true(isHidden('p0'), 'and theirs again, once it’s done');
+        assert
+          .dom(`${EDIT}[data-edit="p0"]`)
+          .hasAttribute('d', 'M110 160L210 160');
+        assert.deepEqual(outlined(), ['M110 100L210 100'], 'still selected');
+
+        await pressShortcut('Escape', {}, canvas());
+        assert
+          .dom(path(0))
+          .hasAttribute(
+            'pointer-events',
+            'none',
+            'out of reach once deselected',
+          );
+      });
+
+      test('erasing leaves others’ edits showing, and their paths be', async function (assert) {
+        const others = await setupOthers(TWO_PATHS, 'Eraser');
+        others.edits = [transformEdit({})];
+        await settled();
+
+        const e = await press([150, 250]);
+        await e.move(150, 350);
+        assert.true(isHidden('p0'));
+        assert.dom(`${EDIT}[data-edit="p0"]`).exists();
+        others.edits = [
+          transformEdit({ ids: ['p0', 'p1'], matrix: translation(0, 60) }),
+        ];
+        await settled();
+        assert.false(isHidden('p1'), 'its own erase shows');
+        await e.up();
+
+        assert.dom(path(0)).hasAttribute('d', 'M100 100L200 100');
+        assert.deepEqual(
+          editLog(others)
+            .filter(([kind]) => kind !== 'erase')
+            .map(([kind, id]) => [kind, id]),
+          [
+            ['editEnd', false],
+            ['update', 'p1'],
+          ],
+        );
+        assert.true(isHidden('p1'), 'and theirs again, once it’s done');
+      });
     });
   });
 });

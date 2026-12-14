@@ -361,6 +361,11 @@ test('cursors and strokes reach the other peers, stamped with their sender, and 
       points: [1, 2, 3, 4],
     },
     { type: 'strokeEnd', pathId, cancelled: true },
+    { type: 'edit', ids: [pathId], copies: [randomUUID()] },
+    { type: 'transform', matrix: [1, 0, 0, 1, 5, -5] },
+    { type: 'editEnd', cancelled: false },
+    { type: 'erase', scale: 0.5, points: [1, 2, 3, 4] },
+    { type: 'editEnd', cancelled: true },
   ];
 
   for (const message of messages) {
@@ -422,6 +427,16 @@ test('a socket is closed for anything but a valid message after one hello', asyn
       1008,
     ],
     ['too large', (socket) => socket.socket.send('x'.repeat(4097)), 1009],
+    [
+      'an edit with too many paths',
+      (socket) =>
+        socket.say({
+          type: 'edit',
+          ids: Array.from({ length: 41 }, randomUUID),
+          copies: [],
+        }),
+      1008,
+    ],
     [
       'before hello',
       (socket) => socket.say({ type: 'cursor', x: 1, y: 2 }),
@@ -723,6 +738,8 @@ test('cursors and strokes skip a socket that has fallen behind, which is never d
   behind.send.mock.resetCalls();
   atLimit.send.mock.resetCalls();
   sender.says(HELLO).says({ type: 'cursor', x: 1, y: 2 });
+  sender.says({ type: 'transform', matrix: [1, 0, 0, 1, 1, 1] });
+  sender.says({ type: 'editEnd', cancelled: false });
 
   // The hello still goes, as there's one per connection.
   assert.deepEqual(
@@ -731,7 +748,7 @@ test('cursors and strokes skip a socket that has fallen behind, which is never d
   );
   assert.deepEqual(
     atLimit.received.map((message) => (message as { type: string }).type),
-    ['hello', 'cursor'],
+    ['hello', 'cursor', 'transform', 'editEnd'],
   );
   assert.equal(behind.terminate.mock.callCount(), 0);
 

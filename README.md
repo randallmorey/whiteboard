@@ -34,8 +34,9 @@ view, edit and delete it.
   The default color exports as black, even in dark mode.
 - See other people's changes as they make them. If your connection drops,
   changes wait in a queue and are sent once it's back.
-- See who else is on the board, where their pointers are, and their strokes
-  as they draw them. You get a friendly made-up name and color, kept for
+- See who else is on the board, where their pointers are, their strokes as
+  they draw them, and their moves, resizes, rotations, copies and erasing as
+  they happen. You get a friendly made-up name and color, kept for
   next time.
 
 ## How it's built
