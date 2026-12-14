@@ -13,10 +13,12 @@ view, edit and delete it.
 ## What it does
 
 - Draw with a marker. Strokes are smoothed when you finish them.
+- Rub out strokes with the eraser. It erases only what it passes over, so it
+  can cut a stroke in two; a stroke erased completely is deleted.
 - Pan around the board by dragging with the hand tool, by dragging with any
   tool while holding Space, or by dragging with the middle mouse button.
   Panning only moves your own view, so others don't see it, and it isn't saved.
-- Switch tools from the keyboard: V selects, H pans and M draws.
+- Switch tools from the keyboard: V selects, H pans, M draws and E erases.
 - Select strokes, by clicking or by dragging a box, then move, scale, rotate or delete
   them, or change their color or width.
 - Select every stroke with Cmd+A (Ctrl+A elsewhere), and nudge a selection

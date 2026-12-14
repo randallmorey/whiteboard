@@ -1,15 +1,21 @@
 import {
+  applyMatrix,
   boundsOfPoints,
   distanceToSegment,
   rectsIntersect,
   segmentIntersectsRect,
+  type AffineMatrix,
   type Rect,
 } from 'whiteboard-frontend/utils/geometry';
 import {
   allNodes,
+  eraseSpans,
   segments,
   type Point,
+  type Segment,
   type Shape,
+  type Span,
+  type Subpath,
 } from 'whiteboard-frontend/utils/path-data';
 
 /**
@@ -206,5 +212,185 @@ export function shapeIntersectsRect(
         ? cubicIntersectsRect(start, controls, end, rect, tolerance)
         : segmentIntersectsRect(start, end, rect),
     )
+  );
+}
+
+/**
+ * Screen px between the samples the eraser tests a segment at,
+ * as in ember-notes.  Its region is far wider, so it can only miss a stroke
+ * grazing its edge.
+ */
+export const ERASE_SAMPLE_PX = 2;
+
+/**
+ * Halvings that place each cut between two samples:  16 take a 2px gap to
+ * well under a hundredth of a pixel, so cuts are smooth, not stair-stepped.
+ */
+const ERASE_REFINE_STEPS = 16;
+
+/**
+ * Pieces shorter on screen than this, in px, are dropped when erasing,
+ * as they'd be specks no one meant to keep.
+ */
+export const ERASE_REMNANT_PX = 1;
+
+/**
+ * Points a curve is measured by (see `screenLength`).  Only for telling
+ * a speck from a stroke, so coarse is enough.
+ */
+const LENGTH_SAMPLES = 16;
+
+/**
+ * Along a line, `t` is linear, as `splitSegment` takes it.
+ *
+ * @param segment - the segment
+ * @param t - from `0` to `1`
+ * @returns the point at `t`
+ */
+export function pointOnSegment(segment: Segment, t: number): Point {
+  const { start, end, controls } = segment;
+  if (!controls) {
+    return {
+      x: start.x + (end.x - start.x) * t,
+      y: start.y + (end.y - start.y) * t,
+    };
+  }
+  const [c1, c2] = controls;
+  return {
+    x: bernstein(t, start.x, c1.x, c2.x, end.x),
+    y: bernstein(t, start.y, c1.y, c2.y, end.y),
+  };
+}
+
+/**
+ * @param points - in order
+ * @returns the polyline's length
+ */
+function polylineLength(points: readonly Point[]): number {
+  return points.reduce((length, point, index) => {
+    const previous = points[index - 1] ?? point;
+    return length + Math.hypot(point.x - previous.x, point.y - previous.y);
+  }, 0);
+}
+
+/**
+ * Bisects between two samples on either side of the region's edge.
+ *
+ * @param inside - whether the point at `t` is erased
+ * @param from - the sample before, at `t`
+ * @param to - the sample after, at `t`, on the other side
+ * @param was - whether the sample before is erased
+ * @returns where the edge is, in `t`
+ */
+function edgeBetween(
+  inside: (t: number) => boolean,
+  from: number,
+  to: number,
+  was: boolean,
+): number {
+  let low = from;
+  let high = to;
+  for (let step = 0; step < ERASE_REFINE_STEPS; step++) {
+    const middle = (low + high) / 2;
+    if (inside(middle) === was) low = middle;
+    else high = middle;
+  }
+  return (low + high) / 2;
+}
+
+/**
+ * Samples each segment every `ERASE_SAMPLE_PX` on screen, by its control
+ * polygon, which is never shorter than the curve, then refines each edge
+ * between samples (see `edgeBetween`).
+ *
+ * A segment whose control polygon's box on screen misses `region` isn't
+ * sampled at all, as a curve never leaves its control points' convex hull,
+ * so none of it could be hit.  So a sweep costs as much as the ink near it,
+ * not all of the path's.
+ *
+ * @param shape - the path's shape
+ * @param matrix - from the path's coordinates to the screen's
+ * @param hit - whether a point, on screen, is in the erased region
+ * @param region - on screen, holding every point `hit` takes, if known
+ * @returns for each segment (see `segments`), its spans in
+ *          the region, in order
+ */
+export function erasedSpans(
+  shape: Shape,
+  matrix: AffineMatrix,
+  hit: (point: Point) => boolean,
+  region?: Rect,
+): Span[][] {
+  // Copied, as a `DOMMatrix` is read through the DOM on every sample.
+  const { a, b, c, d, e, f } = matrix;
+  const plain = { a, b, c, d, e, f };
+  return segments(shape).map((segment) => {
+    const { start, end, controls = [] } = segment;
+    const polygon = [start, ...controls, end].map((point) =>
+      applyMatrix(plain, point),
+    );
+    if (region && !rectsIntersect(boundsOfPoints(polygon), region)) return [];
+    /**
+     * @param t - along the segment
+     * @returns whether the point there is erased
+     */
+    const inside = (t: number) =>
+      hit(applyMatrix(plain, pointOnSegment(segment, t)));
+    const length = polylineLength(polygon);
+    const count = Math.max(1, Math.ceil(length / ERASE_SAMPLE_PX));
+    const spans: Span[] = [];
+    let was = inside(0);
+    let from = 0;
+    for (let index = 1; index <= count; index++) {
+      const t = index / count;
+      const is = inside(t);
+      if (is !== was) {
+        const edge = edgeBetween(inside, (index - 1) / count, t, was);
+        if (is) from = edge;
+        else spans.push([from, edge]);
+      }
+      was = is;
+    }
+    if (was) spans.push([from, 1]);
+    return spans;
+  });
+}
+
+/**
+ * @param subpath - an open subpath
+ * @param matrix - from its coordinates to the screen's
+ * @returns its length on screen, sampled (see `LENGTH_SAMPLES`)
+ */
+function screenLength(subpath: Subpath, matrix: AffineMatrix): number {
+  return segments([subpath]).reduce((length, segment) => {
+    const steps = segment.controls ? LENGTH_SAMPLES : 1;
+    const points = Array.from({ length: steps + 1 }, (_, index) =>
+      applyMatrix(matrix, pointOnSegment(segment, index / steps)),
+    );
+    return length + polylineLength(points);
+  }, 0);
+}
+
+/**
+ * Erases what's in the region (see `erasedSpans` and `eraseSpans`),
+ * dropping pieces left too short to see (see `ERASE_REMNANT_PX`).
+ *
+ * @param shape - the path's shape
+ * @param matrix - from the path's coordinates to the screen's
+ * @param hit - whether a point, on screen, is in the erased region
+ * @param region - on screen, holding every point `hit` takes, if known
+ *                 (see `erasedSpans`)
+ * @returns what's left, or `shape` itself if nothing was erased
+ */
+export function eraseShape(
+  shape: Shape,
+  matrix: AffineMatrix,
+  hit: (point: Point) => boolean,
+  region?: Rect,
+): Shape {
+  return eraseSpans(
+    shape,
+    erasedSpans(shape, matrix, hit, region),
+    (piece) => screenLength(piece, matrix) >= ERASE_REMNANT_PX,
   );
 }

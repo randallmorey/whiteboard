@@ -310,3 +310,151 @@ export function mapNodes(shape: Shape, matrix: AffineMatrix): Shape {
     closed,
   }));
 }
+
+/**
+ * Written `p·(1 − t) + q·t`, which is exact at both ends, so splitting at `0`
+ * or `1` leaves the segment exactly as it was.
+ *
+ * @param p - where `t` is `0`
+ * @param q - where `t` is `1`
+ * @param t - how far from `p` to `q`
+ * @returns the point between them
+ */
+function lerp(p: Point, q: Point, t: number): Point {
+  return { x: p.x * (1 - t) + q.x * t, y: p.y * (1 - t) + q.y * t };
+}
+
+/**
+ * De Casteljau's algorithm, as in ember-notes, so the two parts draw exactly
+ * what the segment did:  a line splits into lines, a cubic into cubics.
+ *
+ * @param segment - the segment
+ * @param t - where to split it, from `0` to `1`
+ * @returns the part before `t`, and the part after
+ */
+export function splitSegment(segment: Segment, t: number): [Segment, Segment] {
+  const { start, end, controls } = segment;
+  if (!controls) {
+    const at = lerp(start, end, t);
+    return [
+      { start, end: at, controls: undefined },
+      { start: at, end, controls: undefined },
+    ];
+  }
+  const [c1, c2] = controls;
+  const a = lerp(start, c1, t);
+  const b = lerp(c1, c2, t);
+  const c = lerp(c2, end, t);
+  const d = lerp(a, b, t);
+  const e = lerp(b, c, t);
+  const at = lerp(d, e, t);
+  return [
+    { start, end: at, controls: [a, d] },
+    { start: at, end, controls: [e, c] },
+  ];
+}
+
+/**
+ * @param segment - the segment
+ * @param from - where the part starts, from `0`
+ * @param to - where it ends, after `from`, up to `1`
+ * @returns the part, exactly the segment from `0` to `1`
+ */
+function segmentPart(segment: Segment, from: number, to: number): Segment {
+  const [before] = splitSegment(segment, to);
+  return splitSegment(before, from / to)[1];
+}
+
+/**
+ * Part of a segment, as `[from, to]` along it in `t`, with `from < to`.
+ */
+export type Span = readonly [number, number];
+
+/**
+ * One open subpath, along the segments from `from` to `to`, each counted as
+ * a segment's index plus `t` along it.  Past the last segment it carries on
+ * from the first, for a closed subpath's part across its start.
+ *
+ * @param curves - a subpath's segments, in order
+ * @param from - where it starts
+ * @param to - where it ends, after `from`
+ * @returns the part
+ */
+function subpathPart(
+  curves: readonly Segment[],
+  from: number,
+  to: number,
+): Subpath {
+  const nodes: Node[] = [];
+  for (let index = Math.floor(from); index < to; index++) {
+    const curve = curves[index % curves.length];
+    assert('A part runs along segments', curve);
+    const part = segmentPart(
+      curve,
+      Math.max(from - index, 0),
+      Math.min(to - index, 1),
+    );
+    const last = nodes.at(-1) ?? { point: part.start };
+    if (!nodes.length) nodes.push(last);
+    if (part.controls) {
+      last.out = part.controls[0];
+      nodes.push({ point: part.end, in: part.controls[1] });
+    } else {
+      nodes.push({ point: part.end });
+    }
+  }
+  return { nodes, closed: false };
+}
+
+/**
+ * What erasing leaves, as in ember-notes:  each subpath without the spans,
+ * its pieces as open subpaths in its place, so they stay in the same path,
+ * with its ID, color and width.  A closed subpath opens at its cuts,
+ * the piece across its start joined into one.  A subpath erased whole goes.
+ * Untouched subpaths are kept as they were.
+ *
+ * @param shape - the shape
+ * @param spans - for each segment (see `segments`), the spans to remove,
+ *                in order, not overlapping
+ * @param keep - whether a piece is worth keeping, so the caller can drop
+ *               slivers too small to see; every piece by default
+ * @returns a new shape, or `shape` itself if there are no spans
+ */
+export function eraseSpans(
+  shape: Shape,
+  spans: readonly (readonly Span[])[],
+  keep: (piece: Subpath) => boolean = () => true,
+): Shape {
+  if (spans.every((list) => list.length === 0)) return shape;
+  let offset = 0;
+  return shape.flatMap((subpath) => {
+    const curves = segments([subpath]);
+    const own = spans.slice(offset, offset + curves.length);
+    offset += curves.length;
+    if (own.every((list) => list.length === 0)) return [subpath];
+    // What's left, along the subpath (see `subpathPart`).
+    const kept: [number, number][] = [];
+    let at = 0;
+    for (const [index, list] of own.entries()) {
+      for (const [from, to] of list) {
+        if (index + from > at) kept.push([at, index + from]);
+        at = index + to;
+      }
+    }
+    if (at < curves.length) kept.push([at, curves.length]);
+    const first = kept[0];
+    const last = kept.at(-1);
+    if (
+      subpath.closed &&
+      first &&
+      last &&
+      first !== last &&
+      first[0] === 0 &&
+      last[1] === curves.length
+    ) {
+      kept.shift();
+      last[1] = first[1] + curves.length;
+    }
+    return kept.map(([from, to]) => subpathPart(curves, from, to)).filter(keep);
+  });
+}

@@ -83,6 +83,22 @@ export function rectsIntersect(a: Rect, b: Rect): boolean {
 }
 
 /**
+ * For what's within a distance of a rectangle, as a box around it.
+ *
+ * @param rect - the rectangle
+ * @param by - how far to grow it on every side
+ * @returns the grown rectangle
+ */
+export function inflateRect(rect: Rect, by: number): Rect {
+  return {
+    x: rect.x - by,
+    y: rect.y - by,
+    width: rect.width + 2 * by,
+    height: rect.height + 2 * by,
+  };
+}
+
+/**
  * Measures to the segment, not its line, so a point past an end isn't near it,
  * and a zero-length segment (a closed stroke's chord) still works.
  *

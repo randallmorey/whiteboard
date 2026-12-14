@@ -1,11 +1,65 @@
 import { module, test } from 'qunit';
-import type { Rect } from 'whiteboard-frontend/utils/geometry';
-import { parseShape, type Point } from 'whiteboard-frontend/utils/path-data';
+import {
+  distanceToSegment,
+  type AffineMatrix,
+  type Rect,
+} from 'whiteboard-frontend/utils/geometry';
+import {
+  formatShape,
+  parseShape,
+  segments,
+  type Point,
+  type Segment,
+  type Span,
+} from 'whiteboard-frontend/utils/path-data';
 import {
   cubicIntersectsRect,
+  eraseShape,
+  erasedSpans,
   pathBounds,
+  pointOnSegment,
   shapeIntersectsRect,
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/path-geometry';
+
+/**
+ * @param d - path data
+ * @param index - which segment
+ * @returns the segment
+ */
+function segmentOf(d: string, index = 0): Segment {
+  const segment = segments(parseShape(d)).at(index);
+  if (!segment) throw new Error(`${d} draws no segment at ${index}`);
+  return segment;
+}
+
+const IDENTITY: AffineMatrix = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+
+/**
+ * @param k - the factor
+ * @returns a matrix scaling by `k` about the origin
+ */
+function scaling(k: number): AffineMatrix {
+  return { a: k, b: 0, c: 0, d: k, e: 0, f: 0 };
+}
+
+/**
+ * @param center - the circle's center
+ * @param radius - its radius
+ * @returns whether a point is in it
+ */
+function near(center: Point, radius: number): (point: Point) => boolean {
+  return (point) => distanceToSegment(point, center, center) <= radius;
+}
+
+/**
+ * @param spans - spans, as found
+ * @returns them rounded to 4 places, off the bisection's last fraction
+ */
+function roundSpans(spans: Span[][]): number[][][] {
+  return spans.map((list) =>
+    list.map((span) => span.map((t) => Math.round(t * 10000) / 10000)),
+  );
+}
 
 module('Unit | Utility | path-geometry', function () {
   module('pathBounds', function () {
@@ -214,6 +268,256 @@ module('Unit | Utility | path-geometry', function () {
       assert.true(hits('M15 15L15 15'), 'a zero-length line');
       assert.false(hits('M5 15'));
       assert.false(hits('M5 15L5 15'));
+    });
+  });
+
+  module('pointOnSegment', function () {
+    test('it is linear along a line', function (assert) {
+      assert.deepEqual(pointOnSegment(segmentOf('M0 0L10 20'), 0.25), {
+        x: 2.5,
+        y: 5,
+      });
+    });
+
+    test('it follows a curve', function (assert) {
+      assert.deepEqual(pointOnSegment(segmentOf('M0 0C0 10 10 10 10 0'), 0.5), {
+        x: 5,
+        y: 7.5,
+      });
+    });
+  });
+
+  module('erasedSpans', function () {
+    const LINE = parseShape('M0 0L10 0');
+
+    test('it finds where each segment is in the region, refined between samples', function (assert) {
+      assert.deepEqual(
+        roundSpans(erasedSpans(LINE, IDENTITY, near({ x: 5, y: 0 }, 2))),
+        [[[0.3, 0.7]]],
+      );
+      assert.deepEqual(
+        roundSpans(
+          erasedSpans(
+            parseShape('M0 0C0 10 10 10 10 0'),
+            IDENTITY,
+            ({ y }) => y >= 7,
+          ),
+        ),
+        [[[0.3709, 0.6291]]],
+        'along a curve',
+      );
+    });
+
+    test('a span may reach either end, or be all of it', function (assert) {
+      assert.deepEqual(
+        roundSpans(erasedSpans(LINE, IDENTITY, ({ x }) => x <= 3)),
+        [[[0, 0.3]]],
+      );
+      assert.deepEqual(
+        roundSpans(erasedSpans(LINE, IDENTITY, ({ x }) => x >= 7)),
+        [[[0.7, 1]]],
+      );
+      assert.deepEqual(
+        erasedSpans(LINE, IDENTITY, () => true),
+        [[[0, 1]]],
+      );
+      assert.deepEqual(
+        erasedSpans(LINE, IDENTITY, () => false),
+        [[]],
+      );
+    });
+
+    test('a segment may have several spans, and each its own', function (assert) {
+      assert.deepEqual(
+        roundSpans(
+          erasedSpans(
+            parseShape('M0 0L10 0L20 0'),
+            IDENTITY,
+            ({ x }) => x <= 3 || (x >= 6 && x <= 8) || x >= 15,
+          ),
+        ),
+        [
+          [
+            [0, 0.3],
+            [0.6, 0.8],
+          ],
+          [[0.5, 1]],
+        ],
+      );
+    });
+
+    test('it samples densely on screen, whatever the scale', function (assert) {
+      const short = parseShape('M0 0L1 0');
+
+      assert.deepEqual(
+        roundSpans(erasedSpans(short, scaling(100), near({ x: 50, y: 0 }, 1))),
+        [[[0.49, 0.51]]],
+      );
+      assert.deepEqual(
+        erasedSpans(short, IDENTITY, near({ x: 0.5, y: 0 }, 0.01)),
+        [[]],
+        'a region far under a pixel can be missed',
+      );
+    });
+
+    // A line from 0 to 10, a curve bulging up to 15 from 10 to 20, and a line
+    // on to 100, all along y = 0.
+    const ROW = parseShape('M0 0L10 0C10 20 20 20 20 0L100 0');
+
+    /**
+     * @param hit - whether a point is in the region
+     * @returns `hit`, noting each point it's given in `tested`
+     */
+    function spy(hit: (point: Point) => boolean): {
+      tested: Point[];
+      hit: (point: Point) => boolean;
+    } {
+      const tested: Point[] = [];
+      return {
+        tested,
+        /**
+         * @param point - a point, on screen
+         * @returns whether `hit` takes it
+         */
+        hit: (point) => {
+          tested.push(point);
+          return hit(point);
+        },
+      };
+    }
+
+    test('a segment whose control polygon misses the region is not sampled', function (assert) {
+      const hit = near({ x: 50, y: 0 }, 2);
+      const { tested, hit: spied } = spy(hit);
+
+      const spans = erasedSpans(ROW, IDENTITY, spied, {
+        x: 48,
+        y: -2,
+        width: 4,
+        height: 4,
+      });
+
+      assert.deepEqual(spans, erasedSpans(ROW, IDENTITY, hit), 'as unculled');
+      assert.deepEqual(roundSpans(spans), [[], [], [[0.35, 0.4]]]);
+      assert.true(tested.length > 0, 'the segment in it is sampled');
+      assert.true(
+        tested.every(({ x }) => x >= 20),
+        'and only that one',
+      );
+    });
+
+    test('a curve is sampled where only its handles reach the region', function (assert) {
+      // The curve's top, which neither of its ends is near.
+      const hit = near({ x: 15, y: 15 }, 1);
+      const { tested, hit: spied } = spy(hit);
+
+      const spans = erasedSpans(ROW, IDENTITY, spied, {
+        x: 14,
+        y: 14,
+        width: 2,
+        height: 2,
+      });
+
+      assert.deepEqual(spans, erasedSpans(ROW, IDENTITY, hit), 'as unculled');
+      assert.strictEqual(spans[1]?.length, 1, 'erased there');
+      assert.true(
+        tested.every(({ x }) => x >= 10 && x <= 20),
+        'and only the curve is sampled',
+      );
+    });
+
+    test('the region is on screen, and its edges count', function (assert) {
+      const { tested, hit } = spy(() => true);
+
+      // Scaled, so the row is from 0 to 200 on screen, and the region is
+      // below its first line there.
+      const spans = erasedSpans(ROW, scaling(2), hit, {
+        x: -5,
+        y: 20,
+        width: 5,
+        height: 5,
+      });
+
+      assert.deepEqual(spans, [[], [], []], 'below every segment');
+      assert.strictEqual(tested.length, 0, 'nothing is sampled');
+      assert.deepEqual(
+        erasedSpans(ROW, scaling(2), hit, { x: 20, y: 0, width: 0, height: 0 }),
+        [[[0, 1]], [[0, 1]], []],
+        'where two segments meet, both are',
+      );
+    });
+  });
+
+  module('eraseShape', function () {
+    /**
+     * @param d - path data
+     * @param hit - whether a point, on screen, is erased
+     * @param matrix - from the path's coordinates to the screen's
+     * @returns `d`, erased where `hit`, as formatted
+     */
+    function erased(
+      d: string,
+      hit: (point: Point) => boolean,
+      matrix: AffineMatrix = IDENTITY,
+    ): string {
+      return formatShape(eraseShape(parseShape(d), matrix, hit));
+    }
+
+    test('it cuts precisely, leaving canonical data', function (assert) {
+      assert.strictEqual(
+        erased('M0 0L10 0', ({ x }) => x >= 2),
+        'M0 0L2 0',
+      );
+      assert.strictEqual(
+        erased('M0 0L10 0L10 10L0 10Z', near({ x: 10, y: 5 }, 1)),
+        'M10 6L10 10L0 10L0 0L10 0L10 4',
+      );
+
+      const d = erased('M0 0C0 10 10 10 10 0', near({ x: 5, y: 7.5 }, 2));
+      assert.strictEqual(formatShape(parseShape(d)), d);
+      assert.strictEqual(parseShape(d).length, 2, 'in two pieces');
+    });
+
+    test('pieces under a pixel on screen are dropped', function (assert) {
+      assert.strictEqual(
+        erased('M0 0L10 0', ({ x }) => x >= 0.5),
+        '',
+      );
+      assert.strictEqual(
+        erased('M0 0L10 0', ({ x }) => x >= 5, scaling(10)),
+        'M0 0L0.5 0',
+        'but not if they are bigger there',
+      );
+    });
+
+    test('a dot under it goes', function (assert) {
+      assert.strictEqual(erased('M5 5L5 5', near({ x: 6, y: 5 }, 2)), '');
+    });
+
+    test('a shape it misses is given back', function (assert) {
+      const shape = parseShape('M0 0L10 0');
+
+      assert.strictEqual(
+        eraseShape(shape, IDENTITY, () => false),
+        shape,
+      );
+    });
+
+    test('it samples only segments that reach the region', function (assert) {
+      const shape = parseShape('M0 0L10 0L20 0');
+
+      assert.strictEqual(
+        formatShape(
+          eraseShape(shape, IDENTITY, () => true, {
+            x: 12,
+            y: -1,
+            width: 2,
+            height: 2,
+          }),
+        ),
+        'M0 0L10 0',
+        'what `hit` takes outside it is left',
+      );
     });
   });
 });

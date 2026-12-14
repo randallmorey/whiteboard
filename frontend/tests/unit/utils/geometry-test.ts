@@ -3,6 +3,7 @@ import {
   applyMatrix,
   boundsOfPoints,
   distanceToSegment,
+  inflateRect,
   multiplyMatrices,
   rectFromPoints,
   rectsIntersect,
@@ -126,6 +127,22 @@ module('Unit | Utility | geometry', function () {
       assert.false(rectsIntersect(RECT, { x: 21, y: 10, width: 5, height: 5 }));
       assert.false(rectsIntersect(RECT, { x: 10, y: 0, width: 5, height: 9 }));
       assert.false(rectsIntersect({ x: 0, y: 0, width: 9, height: 30 }, RECT));
+    });
+  });
+
+  module('inflateRect', function () {
+    test('it grows a rectangle by as much on every side', function (assert) {
+      assert.deepEqual(inflateRect(RECT, 2), {
+        x: 8,
+        y: 8,
+        width: 14,
+        height: 14,
+      });
+      assert.deepEqual(
+        inflateRect({ x: 5, y: 5, width: 0, height: 0 }, 1),
+        { x: 4, y: 4, width: 2, height: 2 },
+        'even a point',
+      );
     });
   });
 

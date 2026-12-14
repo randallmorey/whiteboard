@@ -106,11 +106,13 @@ module('Unit | Component | whiteboard-editor | nudgeOf', function () {
 });
 
 module('Unit | Component | whiteboard-editor | toolShortcut', function () {
-  test('V, H and M choose tools, in either case', function (assert) {
+  test('V, H, M and E choose tools, in either case', function (assert) {
     assert.strictEqual(toolShortcut(keys('v')), 'select');
     assert.strictEqual(toolShortcut(keys('h')), 'pan');
     assert.strictEqual(toolShortcut(keys('m')), 'marker');
+    assert.strictEqual(toolShortcut(keys('e')), 'eraser');
     assert.strictEqual(toolShortcut(keys('M')), 'marker', 'Caps Lock');
+    assert.strictEqual(toolShortcut(keys('E')), 'eraser', 'Caps Lock');
     assert.strictEqual(toolShortcut(keys('x')), undefined);
   });
 

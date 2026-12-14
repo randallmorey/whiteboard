@@ -1,5 +1,6 @@
 import { module, test } from 'qunit';
 import {
+  eraseSpans,
   formatPath,
   formatShape,
   isPathData,
@@ -8,6 +9,9 @@ import {
   parseShape,
   PRECISION,
   segments,
+  splitSegment,
+  type Segment,
+  type Span,
 } from 'whiteboard-frontend/utils/path-data';
 import { translation } from 'whiteboard-frontend/utils/geometry';
 
@@ -210,6 +214,191 @@ module('Unit | Utility | path-data', function () {
       assert.strictEqual(longest.length, MAX_PATH_DATA_LENGTH);
       assert.true(isPathData(longest));
       assert.false(isPathData(`${longest}Z`));
+    });
+  });
+
+  module('splitSegment', function () {
+    const CUBIC: Segment = {
+      start: { x: 0, y: 0 },
+      end: { x: 10, y: 0 },
+      controls: [
+        { x: 0, y: 10 },
+        { x: 10, y: 10 },
+      ],
+    };
+
+    test('a line splits into lines', function (assert) {
+      const line: Segment = {
+        start: { x: 0, y: 0 },
+        end: { x: 10, y: 20 },
+        controls: undefined,
+      };
+
+      assert.deepEqual(splitSegment(line, 0.25), [
+        { start: { x: 0, y: 0 }, end: { x: 2.5, y: 5 }, controls: undefined },
+        {
+          start: { x: 2.5, y: 5 },
+          end: { x: 10, y: 20 },
+          controls: undefined,
+        },
+      ]);
+    });
+
+    test("a cubic splits into cubics, by de Casteljau's algorithm", function (assert) {
+      assert.deepEqual(splitSegment(CUBIC, 0.5), [
+        {
+          start: { x: 0, y: 0 },
+          end: { x: 5, y: 7.5 },
+          controls: [
+            { x: 0, y: 5 },
+            { x: 2.5, y: 7.5 },
+          ],
+        },
+        {
+          start: { x: 5, y: 7.5 },
+          end: { x: 10, y: 0 },
+          controls: [
+            { x: 7.5, y: 7.5 },
+            { x: 10, y: 5 },
+          ],
+        },
+      ]);
+    });
+
+    test('splitting at either end leaves the segment exactly as it was', function (assert) {
+      const curve: Segment = {
+        start: { x: 0.1, y: 0.2 },
+        end: { x: 0.7, y: 0.3 },
+        controls: [
+          { x: 0.3, y: 0.9 },
+          { x: 1.1, y: 0.7 },
+        ],
+      };
+
+      assert.deepEqual(splitSegment(curve, 1)[0], curve);
+      assert.deepEqual(splitSegment(curve, 0)[1], curve);
+    });
+  });
+
+  module('eraseSpans', function () {
+    /**
+     * @param d - path data
+     * @param spans - for each segment, the spans to erase
+     * @returns `d` without the spans, formatted
+     */
+    function erased(d: string, spans: Span[][]): string {
+      return formatShape(eraseSpans(parseShape(d), spans));
+    }
+
+    test('an open subpath splits where it is cut', function (assert) {
+      const cases: [string, Span[][], string][] = [
+        ['M0 0L10 0', [[[0.2, 0.5]]], 'M0 0L2 0M5 0L10 0'],
+        ['M0 0L10 0', [[[0, 0.3]]], 'M3 0L10 0'],
+        ['M0 0L10 0', [[[0.7, 1]]], 'M0 0L7 0'],
+        [
+          'M0 0L10 0',
+          [
+            [
+              [0.1, 0.2],
+              [0.5, 0.6],
+            ],
+          ],
+          'M0 0L1 0M2 0L5 0M6 0L10 0',
+        ],
+        ['M0 0C0 10 10 10 10 0', [[[0.5, 1]]], 'M0 0C0 5 2.5 7.5 5 7.5'],
+        ['M0 0C0 10 10 10 10 0', [[[0, 0.5]]], 'M5 7.5C7.5 7.5 10 5 10 0'],
+        [
+          'M0 0C0 10 10 10 10 0',
+          [[[0.25, 0.75]]],
+          'M0 0C0 2.5 0.63 4.38 1.56 5.63M8.44 5.63C9.38 4.38 10 2.5 10 0',
+        ],
+      ];
+      for (const [d, spans, expected] of cases) {
+        assert.strictEqual(erased(d, spans), expected, JSON.stringify(spans));
+      }
+    });
+
+    test('the anchors and segments between cuts are kept', function (assert) {
+      const cases: [string, Span[][], string][] = [
+        ['M0 0L10 0L20 0L30 0', [[], [], [[0.5, 1]]], 'M0 0L10 0L20 0L25 0'],
+        ['M0 0L10 0L20 0', [[[0.5, 1]], [[0, 0.5]]], 'M0 0L5 0M15 0L20 0'],
+        [
+          'M0 0L10 0C10 10 20 10 20 0L30 0',
+          [[[0, 0.5]], [], [[0.5, 1]]],
+          'M5 0L10 0C10 10 20 10 20 0L25 0',
+        ],
+      ];
+      for (const [d, spans, expected] of cases) {
+        assert.strictEqual(erased(d, spans), expected, d);
+      }
+    });
+
+    test('a closed subpath opens where it is cut, in one piece across its start', function (assert) {
+      const SQUARE = 'M0 0L10 0L10 10L0 10Z';
+      const cases: [string, Span[][], string][] = [
+        [SQUARE, [[], [[0.4, 0.6]], [], []], 'M10 6L10 10L0 10L0 0L10 0L10 4'],
+        [
+          SQUARE,
+          [[[0.4, 0.6]], [], [[0.4, 0.6]], []],
+          'M6 0L10 0L10 10L6 10M4 10L0 10L0 0L4 0',
+        ],
+        [SQUARE, [[[0, 0.5]], [], [], []], 'M5 0L10 0L10 10L0 10L0 0'],
+        [SQUARE, [[[0, 0.5]], [], [], [[0.5, 1]]], 'M5 0L10 0L10 10L0 10L0 5'],
+        [
+          'M0 0L10 0C10 10 0 10 0 0Z',
+          [[[0.4, 0.6]], []],
+          'M6 0L10 0C10 10 0 10 0 0L4 0',
+        ],
+      ];
+      for (const [d, spans, expected] of cases) {
+        assert.strictEqual(erased(d, spans), expected, JSON.stringify(spans));
+      }
+    });
+
+    test('a subpath erased whole goes', function (assert) {
+      assert.strictEqual(erased('M0 0L10 0', [[[0, 1]]]), '');
+      assert.strictEqual(erased('M5 5L5 5', [[[0, 1]]]), '', 'even a dot');
+      assert.strictEqual(
+        erased('M0 0L10 0L10 10Z', [[[0, 1]], [[0, 1]], [[0, 1]]]),
+        '',
+      );
+      assert.strictEqual(
+        erased('M0 0L10 0M20 0L30 0', [[[0, 1]], []]),
+        'M20 0L30 0',
+      );
+    });
+
+    test('untouched subpaths are kept as they were', function (assert) {
+      assert.strictEqual(
+        erased('M0 0L10 0ZM20 0L30 0', [[], [], [[0, 0.5]]]),
+        'M0 0L10 0ZM25 0L30 0',
+      );
+
+      const shape = parseShape('M0 0L10 0');
+      assert.strictEqual(eraseSpans(shape, [[]]), shape, 'no spans, no copy');
+    });
+
+    test('pieces may be dropped', function (assert) {
+      assert.strictEqual(
+        formatShape(
+          eraseSpans(
+            parseShape('M0 0L10 0'),
+            [[[0.1, 0.5]]],
+            ({ nodes }) => nodes[0]?.point.x !== 0,
+          ),
+        ),
+        'M5 0L10 0',
+      );
+    });
+
+    test('what is left is path data the API takes', function (assert) {
+      for (const d of [
+        erased('M0 0L10 0', [[[0.2, 0.5]]]),
+        erased('M0 0C0 10 10 10 10 0', [[[0.25, 0.75]]]),
+        erased('M0 0L10 0L10 10L0 10Z', [[], [[0.4, 0.6]], [], []]),
+      ]) {
+        assert.true(isPathData(d), d);
+      }
     });
   });
 });

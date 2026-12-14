@@ -32,11 +32,15 @@ import {
   type Shape,
 } from 'whiteboard-frontend/utils/path-data';
 import {
+  eraseShape,
   pathBounds,
   shapeIntersectsRect,
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/path-geometry';
 import { smoothPath } from 'whiteboard-frontend/components/whiteboard-editor/utils/smooth-path';
 import {
+  applyMatrix,
+  distanceToSegment,
+  inflateRect,
   rectFromPoints,
   rectsIntersect,
   rotationAbout,
@@ -83,7 +87,7 @@ import type DownloadsService from 'whiteboard-frontend/services/downloads';
 /**
  * What dragging on the canvas does.
  */
-export type Tool = 'select' | 'pan' | 'marker';
+export type Tool = 'select' | 'pan' | 'marker' | 'eraser';
 
 /**
  * Screen px a smoothed stroke may stray from the drawn one, so smoothing
@@ -108,6 +112,13 @@ const MARQUEE_TOLERANCE_PX = 0.25;
  * an edit (and a save).  3px is past the drift but short of any intended move.
  */
 export const DRAG_THRESHOLD_PX = 3;
+
+/**
+ * Screen px the eraser reaches from the pointer's path, as in ember-notes,
+ * so it feels the same at any zoom.  Wider than a fine stroke's ink, so it's
+ * easy to hit, but narrow enough to rub out part of a small sketch.
+ */
+export const ERASER_RADIUS_PX = 8;
 
 /**
  * `iconPath` is a stroked 24px icon.
@@ -149,6 +160,15 @@ const TOOLS: ToolButton[] = [
     key: 'M',
     iconPath:
       'M15.54 4.77L19.78 9.01L11.3 17.5L8.11 18.56L5.99 16.44L7.05 13.25ZM5.99 16.44L4.23 18.2L7.41 19.26L8.11 18.56M11.65 8.66L15.89 12.9',
+  },
+  {
+    // ember-notes' eraser, as Heroicons has none:  a block on its corner,
+    // its tip banded, on the line it rubs out.
+    id: 'eraser',
+    label: 'Eraser',
+    key: 'E',
+    iconPath:
+      'M3.51 14.83L14.83 3.51L20.49 9.17L9.17 20.49ZM7.76 10.58L13.42 16.24M9.17 20.49H20.25',
   },
 ];
 
@@ -316,10 +336,10 @@ export function nudgeOf(event: ShortcutKeys): Point | undefined {
 }
 
 /**
- * Reads the tool keys:  V selects, H pans (the hand) and M draws, as in most
- * drawing apps' V and H.  Plain letters, so any modifier makes it another
- * shortcut, Shift included (Figma's Shift-letters are other tools), but Caps
- * Lock, which only changes the case, doesn't.
+ * Reads the tool keys:  V selects, H pans (the hand), M draws and E erases,
+ * as in most drawing apps' V, H and E.  Plain letters, so any modifier makes
+ * it another shortcut, Shift included (Figma's Shift-letters are other tools),
+ * but Caps Lock, which only changes the case, doesn't.
  *
  * @param event - a `keydown`
  * @returns the tool the key chooses, if it's a tool key
@@ -493,6 +513,46 @@ interface MoveDrag {
 }
 
 /**
+ * A path the eraser may reach:  its data as it was, byte for byte, for undo
+ * and Escape, and its shape as erased so far, unrounded so each move's
+ * rounding doesn't add up.  `width` is its stroke's, and `bounds` its shape's
+ * (see `pathBounds`), both in drawing units, so a move can tell it's out of
+ * reach without sampling it (see `eraseTo`).  The bounds follow the shape,
+ * and are gone once it's erased whole.
+ */
+interface EraseItem {
+  path: SVGPathElement;
+  original: string;
+  shape: Shape;
+  width: number;
+  bounds: Rect | undefined;
+  /**
+   * Whether the drag has erased any of it.
+   */
+  erased: boolean;
+}
+
+/**
+ * An erase.  `last` is the pointer's previous position, in drawing
+ * coordinates, so the next move sweeps from there.  `items` are every drawn
+ * path, bottom to top.
+ */
+interface EraseDrag {
+  tool: 'eraser';
+  last: Point;
+  items: EraseItem[];
+}
+
+/**
+ * Where the eraser's outline shows, and its radius, in drawing units.
+ */
+interface EraserOutline {
+  x: number;
+  y: number;
+  r: number;
+}
+
+/**
  * The drag in progress, and what it needs.  A pan keeps its start's screen
  * matrix, as panning changes it.  A move only counts as an edit if something
  * ends up elsewhere.  A marquee's `base` is what was selected before
@@ -501,10 +561,11 @@ interface MoveDrag {
  *
  * The select tool's gestures keep their `press`, as they only start once it's
  * a drag.  A marker's starts at once, as a click draws a dot, and so does
- * a pan's, as it never edits.
+ * a pan's, as it never edits, and an eraser's, as a click rubs out a spot.
  */
 type Gesture =
   | StrokeDrag
+  | EraseDrag
   | { tool: 'pan'; origin: Point; start: ViewBox; inverse: DOMMatrix }
   | MoveDrag
   | {
@@ -631,12 +692,21 @@ function dataOf(path: SVGPathElement): string {
  * @returns what it draws now
  */
 function pathOf(path: SVGPathElement): Path {
+  return pathWith(path, dataOf(path));
+}
+
+/**
+ * @param path - a drawn path
+ * @param d - other data, such as what it drew before an erase (see `endErase`)
+ * @returns it, with its color and width, but that data
+ */
+function pathWith(path: SVGPathElement, d: string): Path {
   return {
     id: idOf(path),
     // The editor only ever sets these to a stroke color and width.
     strokeColor: path.getAttribute('class') as StrokeColor,
     strokeWidth: Number(path.getAttribute('stroke-width')) as StrokeWidth,
-    d: dataOf(path),
+    d,
   };
 }
 
@@ -871,11 +941,11 @@ interface Signature {
 }
 
 /**
- * An SVG whiteboard editor:  marker, select and pan tools, with stroke
- * color and size.
+ * An SVG whiteboard editor:  marker, eraser, select and pan tools,
+ * with stroke color and size.
  *
- * V, H and M choose the tools (see `toolShortcut`).  Holding Space pans with
- * any tool, as does dragging with the middle button (see `onDragStart`).
+ * V, H, M and E choose the tools (see `toolShortcut`).  Holding Space pans
+ * with any tool, as does dragging with the middle button (see `onDragStart`).
  * Escape cancels a drag, else deselects (see `onEscape`).
  *
  * Panning only moves the view (see `viewBox`), so it isn't an edit:
@@ -887,7 +957,12 @@ interface Signature {
  * (see `selectAll`).  Delete and Backspace delete the selection,
  * and the arrow keys nudge it (see `nudge`).
  *
- * Every edit (stroke, move, nudge, scale, rotate, restyle, delete, cut,
+ * The eraser rubs out whatever ink it sweeps over, as in ember-notes
+ * (see `eraseTo`), splitting strokes where it cuts them:  their pieces stay
+ * one path, with its ID, color and width.  A path erased whole is deleted.
+ * Its outline, at its reach, is the cursor (see `eraser`).
+ *
+ * Every edit (stroke, erase, move, nudge, scale, rotate, restyle, delete, cut,
  * paste, duplicate) is reported at once, path by path.
  * Selecting isn't an edit.
  *
@@ -993,6 +1068,14 @@ export default class WhiteboardEditor extends Component<Signature> {
    * In drawing coordinates; `null` when there's none.
    */
   @tracked marquee: Rect | null = null;
+
+  /**
+   * Where the eraser's outline would show, while the pointer is over
+   * the canvas with the eraser chosen; `null` otherwise.  Kept while Space is
+   * held or a pan is under way, though hidden then (see `eraserOutline`),
+   * so it's where the pointer is once they end.
+   */
+  @tracked eraser: EraserOutline | null = null;
 
   /**
    * The live drawing, once mounted.
@@ -1369,6 +1452,18 @@ export default class WhiteboardEditor extends Component<Signature> {
   }
 
   /**
+   * Hidden while a drag would pan, as the grab cursor shows then.
+   *
+   * @returns the eraser's outline, if it shows
+   */
+  get eraserOutline(): EraserOutline | null {
+    if (this.tool !== 'eraser' || this.isPanning || this.spaceHeld) {
+      return null;
+    }
+    return this.eraser;
+  }
+
+  /**
    * @returns a Tailwind cursor class for what dragging does
    */
   get cursorClass(): string {
@@ -1376,6 +1471,8 @@ export default class WhiteboardEditor extends Component<Signature> {
     if (this.isPanning) return 'cursor-grabbing';
     if (this.tool === 'pan' || this.spaceHeld) return 'cursor-grab';
     if (this.tool === 'marker') return 'cursor-crosshair';
+    // Its outline (see `eraserOutline`) is the cursor, as in ember-notes.
+    if (this.tool === 'eraser') return 'cursor-none';
     // A transform cursor is set on the canvas (see `cursor`), and must win
     // over paths too.
     return this.boxCursor
@@ -1393,6 +1490,9 @@ export default class WhiteboardEditor extends Component<Signature> {
     this.endGesture();
     this.tool = tool;
     if (tool !== 'select') this.selections = [];
+    // The pointer is on the toolbar, or, after a key, shows the outline once
+    // it next moves (see `onHover`).
+    this.eraser = null;
   }
 
   /**
@@ -1415,13 +1515,14 @@ export default class WhiteboardEditor extends Component<Signature> {
   /**
    * Puts back what the drag did, reporting nothing, as nothing is reported
    * until a drag ends:  a stroke is taken off, a pan goes back to its view,
-   * moved, scaled or rotated paths go back to their data, byte for byte,
-   * and the box to its angle, an Alt-drag's copies are taken off,
-   * reselecting the originals, and a marquee's selection goes back to
-   * its base.  What the press itself did stays, as with a click:  a path
-   * grabbed stays selected, and a marquee started without Shift
-   * has deselected.  The pointer may still be down; the rest of its drag does
-   * nothing, as with no gesture (see `onDragMove`).
+   * erased paths, even those erased whole, go back to their data, byte for
+   * byte, as ember-notes' Escape puts back an erase, and moved, scaled or
+   * rotated paths go back to their data, byte for byte, and the box to its
+   * angle, an Alt-drag's copies are taken off, reselecting the originals,
+   * and a marquee's selection goes back to its base.  What the press itself
+   * did stays, as with a click:  a path grabbed stays selected, and a marquee
+   * started without Shift has deselected.  The pointer may still be down;
+   * the rest of its drag does nothing, as with no gesture (see `onDragMove`).
    */
   private cancelGesture(): void {
     const gesture = this.gesture;
@@ -1431,6 +1532,10 @@ export default class WhiteboardEditor extends Component<Signature> {
     this.isPanning = false;
     if (gesture.tool === 'marker') {
       gesture.path.remove();
+    } else if (gesture.tool === 'eraser') {
+      for (const { path, original, erased } of gesture.items) {
+        if (erased) path.setAttribute('d', original);
+      }
     } else if (gesture.tool === 'pan') {
       this.viewBox = gesture.start;
     } else if (gesture.tool === 'marquee') {
@@ -2285,24 +2390,160 @@ export default class WhiteboardEditor extends Component<Signature> {
 
   /**
    * Only a bounding box changes the cursor, so without one the hover is just
-   * cleared, not tracked on every move.
+   * cleared, not tracked on every move.  The eraser's outline follows
+   * the pointer.
    *
    * @param event - a `pointermove` between drags
    */
   @action
   onHover(event: PointerEvent): void {
     const { clientX, clientY, target } = event;
+    if (this.tool === 'eraser') this.showEraser(event);
     if (this.box) this.hover = { clientX, clientY, target };
     else if (this.hover) this.hover = null;
   }
 
   /**
-   * A marker stroke shows as a dot until it moves.  The select tool focuses
-   * the canvas, so Delete and Backspace work, without scrolling to it:
-   * `pointerDrag` prevents the `pointerdown` default, which would have
-   * focused it (and lets a Shift-click extend the page's text selection).
-   * The pan tool pans, and so does any tool with Space held (see `spaceHeld`)
-   * or with the middle button, which leaves the tool and its selection be.
+   * Hides the eraser's outline, as the pointer has gone.
+   */
+  @action
+  onPointerLeave(): void {
+    this.eraser = null;
+  }
+
+  /**
+   * @param at - the pointer
+   */
+  private showEraser(at: ScreenPoint): void {
+    const screen = screenMatrix(this.drawing);
+    this.eraser = {
+      ...toDrawing(at, screen.inverse()),
+      r: ERASER_RADIUS_PX / screen.a,
+    };
+  }
+
+  /**
+   * Takes every drawn path, bottom to top, with its shape and bounds,
+   * then erases under the press, so a click rubs out a spot.
+   * Unlike a marquee's (see `MarqueeCandidate`), they're found at once,
+   * as the press itself tests them all, but from their data,
+   * measuring nothing in the DOM.  Unlike the select tool, it leaves focus be,
+   * as the marker does:  Escape works wherever focus is (see `toolKeys`),
+   * and it has no selection for the canvas's keys.
+   *
+   * @param event - the `pointerdown`
+   * @param svg - the drawing
+   */
+  private startErase(event: PointerEvent, svg: SVGSVGElement): void {
+    const gesture: EraseDrag = {
+      tool: 'eraser',
+      last: toDrawing(event, screenMatrix(svg).inverse()),
+      items: [...svg.querySelectorAll('path')].map((path) => {
+        const original = dataOf(path);
+        const shape = parseShape(original);
+        return {
+          path,
+          original,
+          shape,
+          width: Number(path.getAttribute('stroke-width')),
+          bounds: pathBounds(shape),
+          erased: false,
+        };
+      }),
+    };
+    this.gesture = gesture;
+    this.eraseTo(gesture, event);
+  }
+
+  /**
+   * Sweeps the eraser from the pointer's last position to this one,
+   * as ember-notes does:  a capsule of radius `ERASER_RADIUS_PX` on screen,
+   * reaching each path's ink, not just its centerline, by half its stroke
+   * (see `eraseShape`).  Each path it changes is redrawn at once, as a move
+   * redraws what it moves; one erased whole is left without data,
+   * drawing nothing, until the drag ends (see `endErase`).
+   *
+   * A move costs as much as the ink near it:  a path whose bounds, with its
+   * ink, miss the sweep's is skipped, and so is each segment out of reach of
+   * a path that isn't (see `erasedSpans`).  Both are a pixel wider than they
+   * need be, so rounding can't skip a hit.  A path is left as it was where
+   * erasing would leave it out of the API's range (see `isPathData`), as data
+   * too long to store, so what's shown is what's saved.
+   *
+   * @param gesture - the erase
+   * @param at - the pointer
+   */
+  private eraseTo(gesture: EraseDrag, at: ScreenPoint): void {
+    const screen = screenMatrix(this.drawing);
+    // Plain, as a `DOMMatrix` is read through the DOM.
+    const { a, b, c, d, e, f } = screen;
+    const toScreen = { a, b, c, d, e, f };
+    const scale = screen.a;
+    const from = applyMatrix(toScreen, gesture.last);
+    const to = { x: at.clientX, y: at.clientY };
+    const point = toDrawing(at, screen.inverse());
+    // In drawing units, for the paths' bounds.
+    const sweep = inflateRect(
+      rectFromPoints(gesture.last, point),
+      (ERASER_RADIUS_PX + 1) / scale,
+    );
+    gesture.last = point;
+    const swept = rectFromPoints(from, to);
+    for (const item of gesture.items) {
+      const { bounds, width } = item;
+      if (!bounds || !rectsIntersect(inflateRect(bounds, width / 2), sweep)) {
+        continue;
+      }
+      const reach = ERASER_RADIUS_PX + (width * scale) / 2;
+      const shape = eraseShape(
+        item.shape,
+        toScreen,
+        (spot) => distanceToSegment(spot, from, to) <= reach,
+        inflateRect(swept, reach + 1),
+      );
+      if (shape === item.shape) continue;
+      const data = formatShape(shape);
+      if (shape.length > 0 && !isPathData(data)) continue;
+      item.shape = shape;
+      item.bounds = shape.length > 0 ? pathBounds(shape) : undefined;
+      item.erased = true;
+      item.path.setAttribute('d', data);
+    }
+  }
+
+  /**
+   * One edit, if anything was erased:  each path erased in part reported with
+   * its new data, and each erased whole deleted, so undo puts it back on top,
+   * as it does a deleted path.
+   *
+   * @param gesture - the erase
+   */
+  private endErase(gesture: EraseDrag): void {
+    const changes = gesture.items
+      .filter(({ erased }) => erased)
+      .map(({ path, original, shape }): PathChange => {
+        const before = pathWith(path, original);
+        if (shape.length === 0) {
+          path.remove();
+          this.args.onDelete(before.id);
+          return { id: before.id, before, after: null };
+        }
+        const after = pathOf(path);
+        this.args.onUpdate(after.id, { d: after.d });
+        return { id: after.id, before, after };
+      });
+    this.countPaths();
+    this.record(changes);
+  }
+
+  /**
+   * A marker stroke shows as a dot until it moves, and an erase rubs out
+   * a spot (see `startErase`).  The select tool focuses the canvas, so Delete
+   * and Backspace work, without scrolling to it:  `pointerDrag` prevents
+   * the `pointerdown` default, which would have focused it (and lets
+   * a Shift-click extend the page's text selection).  The pan tool pans,
+   * and so does any tool with Space held (see `spaceHeld`) or with the middle
+   * button, which leaves the tool and its selection be.
    *
    * @param event - the `pointerdown`, on the canvas
    */
@@ -2337,6 +2578,8 @@ export default class WhiteboardEditor extends Component<Signature> {
       const path = createPath(drawn);
       svg.append(path);
       this.gesture = { tool: 'marker', path, drawn, points: [point] };
+    } else if (this.tool === 'eraser') {
+      this.startErase(event, svg);
     } else {
       const canvas = event.currentTarget;
       assert('The drag is on the canvas', canvas instanceof HTMLElement);
@@ -2357,6 +2600,8 @@ export default class WhiteboardEditor extends Component<Signature> {
    */
   @action
   onDragMove(event: PointerEvent): void {
+    // Even once Escape has ended the erase, as the pointer is still there.
+    if (this.tool === 'eraser') this.showEraser(event);
     const gesture = this.gesture;
     if (!gesture) return;
     if ('press' in gesture && !isDragging(gesture.press, event)) return;
@@ -2386,6 +2631,8 @@ export default class WhiteboardEditor extends Component<Signature> {
       this.scaleTo(gesture, event, event.shiftKey);
     } else if (gesture.tool === 'rotate') {
       this.rotateTo(gesture, event, event.shiftKey);
+    } else if (gesture.tool === 'eraser') {
+      this.eraseTo(gesture, event);
     } else {
       const { base, candidates, origin } = gesture;
       const matrix = screenMatrix(this.drawing);
@@ -2420,14 +2667,15 @@ export default class WhiteboardEditor extends Component<Signature> {
     const { clientX, clientY, target, type, pointerType } = event;
     const hovers = type === 'pointerup' && pointerType !== 'touch';
     this.hover = hovers ? { clientX, clientY, target } : null;
+    if (!hovers) this.eraser = null;
     this.args.onDragChange?.(false);
   }
 
   /**
-   * Reports only real changes:  a smoothed marker stroke, or a move, scale or
-   * rotate that moved something.  Clicks, marquees and pans only change
-   * the view.  However the drag ends, even by choosing a tool or deleting,
-   * what it showed is kept.
+   * Reports only real changes:  a smoothed marker stroke, an erase that
+   * erased something, or a move, scale or rotate that moved something.
+   * Clicks, marquees and pans only change the view.  However the drag ends,
+   * even by choosing a tool or deleting, what it showed is kept.
    */
   private endGesture(): void {
     const gesture = this.gesture;
@@ -2435,6 +2683,8 @@ export default class WhiteboardEditor extends Component<Signature> {
     this.gesture = undefined;
     if (gesture.tool === 'marker') {
       this.endStroke(gesture);
+    } else if (gesture.tool === 'eraser') {
+      this.endErase(gesture);
     } else if (gesture.tool === 'marquee') {
       this.marquee = null;
       this.showStyleOf(this.selections);
@@ -2748,6 +2998,7 @@ export default class WhiteboardEditor extends Component<Signature> {
           {{this.cursorClass}}"
         {{on "keydown" this.onKeyDown}}
         {{on "keyup" this.onKeyUp}}
+        {{on "pointerleave" this.onPointerLeave}}
         {{pointerDrag
           onStart=this.onDragStart
           onMove=this.onDragMove
@@ -2817,6 +3068,20 @@ export default class WhiteboardEditor extends Component<Signature> {
                 />
               {{/each}}
             </g>
+          {{/if}}
+          {{! Its radius is in drawing units, scaled to be ERASER_RADIUS_PX
+              on screen (see `showEraser`). }}
+          {{#if this.eraserOutline}}
+            <circle
+              data-eraser
+              cx={{this.eraserOutline.x}}
+              cy={{this.eraserOutline.y}}
+              r={{this.eraserOutline.r}}
+              fill="none"
+              class="stroke-primary-500"
+              stroke-width="1"
+              vector-effect="non-scaling-stroke"
+            />
           {{/if}}
           {{#if this.marquee}}
             <g data-marquee class="stroke-primary-500">

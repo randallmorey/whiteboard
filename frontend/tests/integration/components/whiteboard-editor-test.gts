@@ -31,12 +31,14 @@ import { D, UUID } from 'whiteboard-frontend/tests/helpers/api';
 import {
   allNodes,
   formatPath,
+  isPathData,
   parseShape,
   type Point,
 } from 'whiteboard-frontend/utils/path-data';
 import { smoothPath } from 'whiteboard-frontend/components/whiteboard-editor/utils/smooth-path';
 import WhiteboardEditor, {
   DRAG_THRESHOLD_PX,
+  ERASER_RADIUS_PX,
   HISTORY_DEPTH,
   IS_APPLE,
   NUDGE,
@@ -74,6 +76,9 @@ const BOX = `${OVERLAY} > g[data-bounding-box]`;
 const BOX_OUTLINE = `${BOX} > path:not([data-box-handle])`;
 const BOX_HANDLE = `${BOX} > path[data-box-handle]`;
 
+// The eraser's outline, which is its cursor.
+const ERASER = `${OVERLAY} > circle[data-eraser]`;
+
 // The overlay's marquee, its dashed outline, and its corner markers.
 const MARQUEE = `${OVERLAY} g[data-marquee]`;
 const MARQUEE_RECT = `${MARQUEE} > rect`;
@@ -106,6 +111,13 @@ function canvas(): HTMLElement {
  */
 function paths(): SVGPathElement[] {
   return [...drawing().querySelectorAll('path')];
+}
+
+/**
+ * @returns the drawn paths' data, bottom to top
+ */
+function pathData(): string[] {
+  return paths().map((element) => element.getAttribute('d') ?? '');
 }
 
 /**
@@ -343,7 +355,7 @@ class Shown {
  */
 async function setupState(
   given: readonly Path[] = [],
-  tool?: 'Select' | 'Pan' | 'Marker',
+  tool?: 'Select' | 'Pan' | 'Marker' | 'Eraser',
 ): Promise<State> {
   const state = new State();
   state.paths = given;
@@ -371,7 +383,7 @@ async function setupState(
  */
 async function setup(
   given: readonly Path[] = [],
-  tool?: 'Select' | 'Pan' | 'Marker',
+  tool?: 'Select' | 'Pan' | 'Marker' | 'Eraser',
 ): Promise<void> {
   await setupState(given, tool);
 }
@@ -698,6 +710,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
         ['Select', 'Select (V)'],
         ['Pan', 'Pan (H)'],
         ['Marker', 'Marker (M)'],
+        ['Eraser', 'Eraser (E)'],
         ...['Color', 'Size', 'Delete selected paths', 'Undo', 'Redo'].map(
           (label) => [label, label],
         ),
@@ -4697,13 +4710,14 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       );
 
     module('tool keys', function () {
-      test('V, H and M choose the tools, which show their keys', async function (assert) {
+      test('V, H, M and E choose the tools, which show their keys', async function (assert) {
         await setup(TWO_PATHS);
 
         for (const [letter, label] of [
           ['v', 'Select'],
           ['h', 'Pan'],
           ['m', 'Marker'],
+          ['e', 'Eraser'],
         ] as const) {
           assert.true(await key('keydown', letter), `${letter} is prevented`);
           assert.deepEqual(chosen(), [label]);
@@ -4813,6 +4827,25 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
         await drag([100, 500], [200, 500]);
         assert.strictEqual(paths().length, 3, 'the marker draws again');
         assert.strictEqual(edits.length, 1, 'only the stroke');
+      });
+
+      test('with the eraser, a drag pans, erasing nothing, and its outline hides meanwhile', async function (assert) {
+        await setup(drawingOf('M100 200L700 200'), 'Eraser');
+        await hover([400, 100]);
+        assert.dom(ERASER).exists();
+
+        await spaceDown();
+        assert.dom(ERASER).doesNotExist('the grab cursor shows instead');
+        assert.dom(canvas()).hasClass('cursor-grab');
+        await drag([400, 100], [400, 300]);
+        assert.dom(ERASER).doesNotExist();
+        await spaceUp();
+
+        assert.dom(DRAWING).hasAttribute('viewBox', '0 -200 1600 900');
+        assert.dom(path(0)).hasAttribute('d', 'M100 200L700 200');
+        assert.dom(ERASER).exists('back once Space is let go');
+        assert.dom(canvas()).hasClass('cursor-none');
+        await settledWithNoEdits(assert);
       });
 
       test('with the select tool, the selection stays as the view pans', async function (assert) {
@@ -5126,6 +5159,35 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
         await settledWithNoEdits(assert);
       });
 
+      test('mid-erase, Escape puts back what it erased, even what it erased whole, and the drag erases no more', async function (assert) {
+        const level = 'M100.50 200L700 200';
+        await setup(drawingOf(level, 'M390 300L410 300'), 'Eraser');
+        const p = await press([400, 100]);
+        await p.move(400, 350);
+        assert.deepEqual(
+          pathData().map((d) => parseShape(d).length),
+          [2, 0],
+          'it cut one, and erased the other whole',
+        );
+
+        assert.true(await escape());
+        assert.deepEqual(
+          pathData(),
+          [level, 'M390 300L410 300'],
+          'byte for byte',
+        );
+        await p.move(600, 200);
+        await p.up();
+
+        assert.deepEqual(pathData(), [level, 'M390 300L410 300']);
+        assert.dom('[aria-label="Undo"]').isDisabled();
+        assert.deepEqual(drags, [
+          [true, 0],
+          [false, 0],
+        ]);
+        await settledWithNoEdits(assert);
+      });
+
       test('mid-pan, Escape puts the view back', async function (assert) {
         await setup([], 'Pan');
         const p = await press([800, 450]);
@@ -5139,6 +5201,361 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
 
         assert.dom(DRAWING).hasAttribute('viewBox', '0 0 1600 900');
       });
+    });
+  });
+
+  module('erasing', function () {
+    // A long level line, 4 units wide.
+    const LEVEL = 'M100 200L700 200';
+
+    /**
+     * @param width - a stroke's width, in drawing units
+     * @returns how far from the pointer's path the eraser reaches its
+     *          centerline, in drawing units
+     */
+    function reach(width: number): number {
+      return ERASER_RADIUS_PX / pxPerUnit() + width / 2;
+    }
+
+    /**
+     * @param d - path data
+     * @returns each subpath's ends
+     */
+    function ends(d: string | null): [Point, Point][] {
+      return parseShape(d ?? '').map(({ nodes }) => {
+        const first = present(nodes[0], 'a first anchor');
+        const last = present(nodes.at(-1), 'a last anchor');
+        return [first.point, last.point];
+      });
+    }
+
+    test('its button chooses it, its outline being the cursor', async function (assert) {
+      await setup(drawingOf(LEVEL), 'Eraser');
+
+      assert.dom('[aria-label="Eraser"]').hasAria('pressed', 'true');
+      assert.dom('[aria-label="Marker"]').hasAria('pressed', 'false');
+      assert.dom('[aria-label="Eraser"]').hasAria('keyshortcuts', 'E');
+      assert.dom(canvas()).hasClass('cursor-none');
+      assert.strictEqual(reach(4), 18, 'as these tests assume');
+    });
+
+    test('a partial erase splits a stroke, keeping its ID, color and width', async function (assert) {
+      await setup(
+        drawingOf({ d: LEVEL, strokeColor: 'text-danger-500', strokeWidth: 4 }),
+        'Eraser',
+      );
+
+      await drag([400, 100], [400, 300]);
+
+      assert.strictEqual(paths().length, 1, 'one path, in two pieces');
+      assert.dom(path(0)).hasAttribute('data-id', 'p0');
+      assert.dom(path(0)).hasClass('text-danger-500');
+      assert.dom(path(0)).hasAttribute('stroke-width', '4');
+      assert.dom(path(0)).hasAttribute('d', 'M100 200L382 200M418 200L700 200');
+      assert.deepEqual(edits, [
+        ['update', 'p0', { d: 'M100 200L382 200M418 200L700 200' }],
+      ]);
+    });
+
+    test('a click erases a spot', async function (assert) {
+      await setup(drawingOf(LEVEL), 'Eraser');
+
+      await drag([400, 200]);
+
+      assert.dom(path(0)).hasAttribute('d', 'M100 200L382 200M418 200L700 200');
+      assert.strictEqual(edits.length, 1);
+    });
+
+    test('it reaches the ink, not just the centerline', async function (assert) {
+      const state = await setupState([], 'Eraser');
+      // Out of reach of a fine stroke's centerline, but not of a bold one's.
+      const gap = reach(2) + 2;
+      assert.true(gap <= reach(16));
+      state.paths = drawingOf(
+        { d: `M100 ${200 + gap}L700 ${200 + gap}`, strokeWidth: 2 },
+        { d: `M100 ${200 - gap}L700 ${200 - gap}`, strokeWidth: 16 },
+      );
+      await settled();
+
+      await drag([300, 200], [500, 200]);
+
+      assert.strictEqual(ends(pathData()[0] ?? '').length, 1, 'fine, missed');
+      assert.strictEqual(ends(pathData()[1] ?? '').length, 2, 'bold, cut');
+      assert.deepEqual(
+        edits.map(([kind, id]) => [kind, id]),
+        [['update', 'p1']],
+      );
+    });
+
+    test('a curve is cut along its curve, into curves', async function (assert) {
+      await setup(drawingOf(CURVE), 'Eraser');
+
+      // Across its top, at (200, 262.5).
+      await drag([200, 200], [200, 330]);
+
+      const pieces = parseShape(path(0).getAttribute('d') ?? '');
+      assert.strictEqual(pieces.length, 2);
+      assert.true(
+        pieces.every(({ nodes }) => nodes.some((node) => node.in ?? node.out)),
+        'each piece is still curved',
+      );
+      const [left, right] = ends(path(0).getAttribute('d'));
+      assert.deepEqual(present(left, 'the left piece')[0], { x: 100, y: 300 });
+      assert.deepEqual(present(right, 'the right piece')[1], {
+        x: 300,
+        y: 300,
+      });
+    });
+
+    test('a closed stroke opens where it is cut, in one piece', async function (assert) {
+      await setup(drawingOf('M200 100L600 100L600 300L200 300Z'), 'Eraser');
+
+      await drag([600, 150], [600, 250]);
+
+      assert
+        .dom(path(0))
+        .hasAttribute('d', 'M600 268L600 300L200 300L200 100L600 100L600 132');
+    });
+
+    test('a stroke erased whole draws nothing until the drag ends, then is deleted', async function (assert) {
+      await setup(drawingOf('M390 200L410 200', 'M100 300L200 300'), 'Eraser');
+
+      const p = await press([380, 200]);
+      await p.move(420, 200);
+      assert.strictEqual(paths().length, 2, 'until the drag ends, it is kept');
+      assert.dom(path(0)).hasAttribute('d', '', 'drawing nothing');
+      assert.deepEqual(edits, []);
+      await p.up();
+
+      assert.deepEqual(pathData(), ['M100 300L200 300']);
+      assert.deepEqual(edits, [['delete', 'p0']]);
+    });
+
+    test('the drag shows live, and is reported as it ends, as one step that undo and redo replay exactly', async function (assert) {
+      const stored = 'M100.50 200L700 200';
+      await setup(drawingOf(stored, 'M100 300L700 300'), 'Eraser');
+
+      const p = await press([300, 150]);
+      await p.move(300, 250);
+      assert.strictEqual(ends(path(0).getAttribute('d')).length, 2, 'live');
+      await p.move(500, 250);
+      await p.move(500, 350);
+      assert.deepEqual(edits, [], 'nothing is reported mid-drag');
+      await p.up();
+
+      const erased = pathData();
+      assert.deepEqual(
+        erased.map((d) => ends(d).length),
+        [2, 2],
+      );
+      assert.deepEqual(edits, [
+        ['update', 'p0', { d: erased[0] }],
+        ['update', 'p1', { d: erased[1] }],
+      ]);
+      assert.deepEqual(drags, [
+        [true, 0],
+        [false, 2],
+      ]);
+
+      edits = [];
+      assert.true(await undoKey());
+      assert.deepEqual(
+        pathData(),
+        [stored, 'M100 300L700 300'],
+        'undone byte for byte',
+      );
+      assert.deepEqual(edits, [
+        ['update', 'p0', { d: stored }],
+        ['update', 'p1', { d: 'M100 300L700 300' }],
+      ]);
+
+      edits = [];
+      assert.true(await redoKey());
+      assert.deepEqual(pathData(), erased, 'redone exactly');
+      assert.deepEqual(edits, [
+        ['update', 'p0', { d: erased[0] }],
+        ['update', 'p1', { d: erased[1] }],
+      ]);
+    });
+
+    test('undo puts a stroke erased whole back on top, and redo deletes it again', async function (assert) {
+      await setup(
+        drawingOf(
+          { d: 'M390 200L410 200', strokeColor: 'text-danger-500' },
+          'M100 300L200 300',
+        ),
+        'Eraser',
+      );
+      await drag([380, 200], [420, 200]);
+      edits = [];
+
+      await undoKey();
+      assert.deepEqual(
+        paths().map((element) => element.dataset['id']),
+        ['p1', 'p0'],
+      );
+      assert.deepEqual(edits, [
+        [
+          'create',
+          {
+            id: 'p0',
+            strokeColor: 'text-danger-500',
+            strokeWidth: 4,
+            d: 'M390 200L410 200',
+          },
+        ],
+      ]);
+
+      edits = [];
+      await redoKey();
+      assert.deepEqual(pathData(), ['M100 300L200 300']);
+      assert.deepEqual(edits, [['delete', 'p0']]);
+    });
+
+    test('a drag that erases nothing is no edit', async function (assert) {
+      await setup(drawingOf(LEVEL), 'Eraser');
+
+      await drag([100, 50], [700, 50]);
+      await drag([400, 350]);
+
+      assert.deepEqual(pathData(), [LEVEL]);
+      assert.dom('[aria-label="Undo"]').isDisabled();
+      await settledWithNoEdits(assert);
+    });
+
+    test('a stroke is left where the drag crosses its bounds, not its ink', async function (assert) {
+      await setup(drawingOf('M100 100L300 300'), 'Eraser');
+
+      await drag([260, 120], [280, 140]);
+
+      assert.deepEqual(pathData(), ['M100 100L300 300']);
+      await settledWithNoEdits(assert);
+    });
+
+    test('a cancelled drag keeps what it erased', async function (assert) {
+      await setup(drawingOf(LEVEL, 'M390 300L410 300'), 'Eraser');
+
+      const p = await press([400, 100]);
+      await p.move(400, 350);
+      const live = pathData();
+      await p.cancel();
+
+      assert.deepEqual(pathData(), [live[0]], 'the cut stays, the rest goes');
+      assert.deepEqual(edits, [
+        ['update', 'p0', { d: live[0] }],
+        ['delete', 'p1'],
+      ]);
+    });
+
+    test('choosing a tool mid-erase keeps what it erased, and ends it', async function (assert) {
+      await setup(drawingOf(LEVEL), 'Eraser');
+      const p = await press([400, 100]);
+      await p.move(400, 300);
+
+      await click('[aria-label="Marker"]');
+      const kept = pathData();
+      assert.deepEqual(edits, [['update', 'p0', { d: kept[0] }]]);
+      await p.move(600, 300);
+      await p.up();
+
+      assert.deepEqual(pathData(), kept, 'the rest of the drag erases nothing');
+      assert.strictEqual(edits.length, 1);
+    });
+
+    test('other paths passed mid-erase drop it', async function (assert) {
+      const state = await setupState(drawingOf(LEVEL), 'Eraser');
+      const p = await press([400, 100]);
+      await p.move(400, 300);
+
+      state.paths = drawingOf('M0 0L5 5');
+      await settled();
+      await p.move(500, 300);
+      await p.up();
+
+      assert.deepEqual(pathData(), ['M0 0L5 5']);
+      await settledWithNoEdits(assert);
+    });
+
+    test('a stroke whose pieces would be too long to store is left whole', async function (assert) {
+      // Exactly as long as the API takes:  cut, it would be longer.
+      const padding = 'L700 200'.repeat(12498);
+      const long = `${LEVEL}${padding}`;
+      assert.true(isPathData(long));
+      assert.false(isPathData(`M100 200L382 200M418 200L700 200${padding}`));
+      await setup(drawingOf(long, 'M100 300L700 300'), 'Eraser');
+
+      await drag([400, 100], [400, 400]);
+
+      assert.strictEqual(path(0).getAttribute('d'), long);
+      assert.deepEqual(
+        edits.map(([kind, id]) => [kind, id]),
+        [['update', 'p1']],
+        'what can be stored is erased',
+      );
+    });
+
+    test('choosing it drops the selection, and erasing leaves focus be', async function (assert) {
+      await setup(TWO_PATHS, 'Select');
+      await drag(path(0), [150, 100]);
+      assert.dom(OUTLINE).exists();
+
+      await click('[aria-label="Eraser"]');
+      assert.dom(OUTLINE).doesNotExist();
+      await drag([150, 50], [150, 150]);
+
+      assert.dom(canvas()).isNotFocused();
+      assert.dom(OUTLINE).doesNotExist();
+      await undoKey();
+      assert.dom(OUTLINE).doesNotExist('even after an undo');
+    });
+
+    test('its outline follows the pointer, at its reach', async function (assert) {
+      await setup(drawingOf(LEVEL), 'Eraser');
+      assert.dom(ERASER).doesNotExist('not until the pointer is over it');
+
+      await hover([300, 100]);
+      /**
+       * @returns the outline
+       */
+      const outline = () => present(find(ERASER), 'the outline');
+      assert.strictEqual(rounded(outline(), 'cx'), 300, 'at x');
+      assert.strictEqual(rounded(outline(), 'cy'), 100, 'at y');
+      assert.strictEqual(
+        rounded(outline(), 'r'),
+        ERASER_RADIUS_PX / pxPerUnit(),
+        'as wide as it reaches',
+      );
+      assert.dom(ERASER).hasAttribute('vector-effect', 'non-scaling-stroke');
+
+      const p = await press([300, 100]);
+      await p.move(500, 150);
+      assert.strictEqual(rounded(outline(), 'cx'), 500, 'dragged');
+      await p.up();
+      assert.dom(ERASER).exists('a lifted mouse still hovers');
+
+      await triggerEvent(canvas(), 'pointerleave');
+      assert.dom(ERASER).doesNotExist('it goes with the pointer');
+
+      await hover([300, 100]);
+      const touch = await press([300, 100]);
+      await touch.up({ pointerType: 'touch' });
+      assert.dom(ERASER).doesNotExist('a lifted finger is gone');
+
+      await hover([300, 100]);
+      await click('[aria-label="Marker"]');
+      assert.dom(ERASER).doesNotExist('nor with another tool');
+      await hover([300, 100]);
+      assert.dom(ERASER).doesNotExist();
+    });
+
+    test('a middle drag pans, erasing nothing', async function (assert) {
+      await setup(drawingOf(LEVEL), 'Eraser');
+
+      await drag({ button: 1 }, [400, 100], [400, 300]);
+
+      assert.dom(DRAWING).hasAttribute('viewBox', '0 -200 1600 900');
+      assert.dom(path(0)).hasAttribute('d', LEVEL);
+      await settledWithNoEdits(assert);
     });
   });
 });
