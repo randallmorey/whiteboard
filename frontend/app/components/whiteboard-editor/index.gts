@@ -691,9 +691,31 @@ const cursor = modifier(
 );
 
 /**
- * A pointer's arrow, in screen pixels, its tip at the origin.
+ * A pointer's arrow, in screen pixels, after the macOS one:  a head with
+ * a vertical left edge and a 45° right one, and a tail that leans right.  Every
+ * corner is a circular arc:  the tip just slightly, at 0.5, and the others as
+ * round as their edges allow up to 2:  the head's base and the tail's end are
+ * too short for 2 at both ends, so their arcs meet, at 1.2 to 1.4.  It's set
+ * so its outline, 2 wide and painted under the fill (half of it showing),
+ * comes to its point at the origin:  the outermost point of the tip's arc,
+ * along the tip's bisector.
  */
-const CURSOR_ARROW_PATH = 'M0 0V17L4.5 13L7.5 20L10.5 18.75L7.5 12H13.5Z';
+const CURSOR_ARROW_PATH =
+  'M0.07 1.39L0.07 12.59A1.33 1.33 0 0 0 2.32 13.55' +
+  'A1.33 1.33 0 0 1 4.44 13.97L5.6 16.51A1.42 1.42 0 0 0 7.45 17.23' +
+  'A1.42 1.42 0 0 0 8.19 15.36L7.1 12.84A1.19 1.19 0 0 1 8.19 11.17' +
+  'A1.19 1.19 0 0 0 9.03 9.14L0.93 1.03A0.5 0.5 0 0 0 0.07 1.39Z';
+
+/**
+ * The arrow's transform:  a little larger than its path, about its tip, so
+ * the tip stays on the cursor's point.
+ */
+const CURSOR_ARROW_TRANSFORM = 'scale(1.2)';
+
+/**
+ * Its drop shadow's transform:  the arrow's, nudged down and right.
+ */
+const CURSOR_SHADOW_TRANSFORM = `${CURSOR_ARROW_TRANSFORM} translate(0.5 1)`;
 
 /**
  * @param drawn - a stroke, as drawn so far
@@ -3709,19 +3731,31 @@ export default class WhiteboardEditor extends Component<Signature> {
               data-cursor={{cursor.id}}
               transform={{cursorTransform cursor this.pixel}}
             >
+              {{! A drop shadow:  the arrow again, nudged down and faint. }}
+              <path
+                d={{CURSOR_ARROW_PATH}}
+                data-shadow
+                transform={{CURSOR_SHADOW_TRANSFORM}}
+                opacity="0.2"
+                fill="black"
+                stroke="black"
+                stroke-width="2"
+              />
               <path
                 d={{CURSOR_ARROW_PATH}}
                 data-arrow
+                transform={{CURSOR_ARROW_TRANSFORM}}
                 fill={{cursor.color}}
                 stroke="white"
-                stroke-width="1.5"
+                stroke-width="2"
                 stroke-linejoin="round"
+                paint-order="stroke"
               />
               {{! Outlined in the background's color, so it reads on
                   either theme, over anything. }}
               <text
-                x="14"
-                y="30"
+                x="15"
+                y="32"
                 fill={{cursor.color}}
                 font-size="13"
                 font-weight="600"

@@ -5948,7 +5948,14 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       assert.dom(CURSOR).hasAttribute('data-cursor', 'conn-alice');
       assert.dom(`${CURSOR} > text`).hasText('Brave Otter');
       assert.dom(`${CURSOR} > text`).hasAttribute('fill', '#b91c1c');
-      assert.dom(`${CURSOR} > path`).hasAttribute('fill', '#b91c1c');
+      assert
+        .dom(`${CURSOR} > path[data-arrow]`)
+        .hasAttribute('fill', '#b91c1c');
+      // Its corners are all arcs, so its outline is rounded to match.
+      assert
+        .dom(`${CURSOR} > path[data-arrow]`)
+        .hasAttribute('stroke-linejoin', 'round');
+      assert.dom(`${CURSOR} > path[data-shadow]`).hasAttribute('fill', 'black');
       assert.deepEqual(tip(), { x: 150, y: 120 });
       const size = arrowSize();
 
