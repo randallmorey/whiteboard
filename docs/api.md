@@ -445,7 +445,13 @@ Connection IDs are made up per connection, so two tabs, even with the same clien
 | Move, scale or rotate a selection | While dragging, `edit` then `transform` messages on the socket (§6, *Presence*). On release, `editEnd`, then one `PATCH {d}` per path whose `d` changed; none if nothing moved, and the `editEnd` is cancelled |
 | Alt-drag a selection | While dragging, `edit` (with the copies' new IDs) then `transform` messages. On release, `editEnd`, then one `POST /api/paths` per copy |
 | Delete a selection | One `DELETE` per path |
-| Select, deselect, marquee, choose a tool | None |
+| Copy a selection | None; the paths go to the system clipboard |
+| Cut a selection | As copying, then as deleting it: one `DELETE` per path |
+| Paste paths | One `POST /api/paths` per pasted path, bottom to top, each with a new `id`, so they go on top in their order |
+| Duplicate a selection (Cmd/Ctrl+D) | As pasting it: one `POST /api/paths` per path, bottom to top, each with a new `id`; the clipboard is left alone |
+| Nudge a selection with the arrow keys | One `PATCH {d}` per selected path on each press. A run of presses is one undo step, so undoing it sends one `PATCH {d}` per path, back to its data before the run |
+| Escape during a drag | None, as a drag only writes when it ends: a stroke's `strokeEnd` or an edit's `editEnd` is sent cancelled (§6, *Presence*) |
+| Select, deselect, select all, marquee, choose a tool (by its button or key), pan | None |
 | Erase | While dragging, `erase` messages with the sweep (§6, *Presence*). On release, `editEnd`, then per path erased, `PATCH {d}` if ink is left, else `DELETE`. As in ember-notes, the pieces stay subpaths of the **same** path, so erasing never creates one. |
 | Undo/redo | Of a create: `DELETE` / `POST` with the same `id`. Of a delete: `POST` with the same `id` (goes on top) / `DELETE`. Of an edit: `PATCH` with the earlier or later values, one per path, only for the fields that differ. |
 
