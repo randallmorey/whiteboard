@@ -4,8 +4,11 @@ import { test } from 'node:test';
 
 import {
   MAX_COORDINATE,
+  MAX_EDIT_PATHS,
+  MAX_ERASE_SCALE,
   MAX_NAME_LENGTH,
   MAX_STROKE_POINTS,
+  MIN_ERASE_SCALE,
   parseClientMessage,
 } from './presence.js';
 
@@ -33,6 +36,10 @@ const VALID = {
     points: [0, 0, 10.25, -20],
   },
   strokeEnd: { type: 'strokeEnd', pathId, cancelled: false },
+  edit: { type: 'edit', ids: [pathId], copies: [] },
+  transform: { type: 'transform', matrix: [1, 0, 0, 1, 10.5, -20] },
+  erase: { type: 'erase', scale: 0.5, points: [0, 0, 10.25, -20] },
+  editEnd: { type: 'editEnd', cancelled: false },
 };
 
 test('each message type parses, without its version', () => {
@@ -165,4 +172,88 @@ test('a stroke has a path ID, an allowed style and 1 to 128 points', () => {
       undefined,
     );
   }
+});
+
+test('an edit names 1 to 40 distinct paths, and as many distinct copies or none', () => {
+  /**
+   * @param count how many
+   * @returns that many new IDs
+   */
+  const ids = (count: number) => Array.from({ length: count }, randomUUID);
+  const most = ids(MAX_EDIT_PATHS);
+
+  assert.ok(parseClientMessage(sent({ ...VALID.edit, ids: most })));
+  assert.ok(
+    parseClientMessage(
+      sent({ ...VALID.edit, ids: most, copies: ids(MAX_EDIT_PATHS) }),
+    ),
+  );
+  assert.ok(
+    sent({ ...VALID.edit, ids: most, copies: ids(MAX_EDIT_PATHS) }).length <
+      4096,
+    'the most fit in a frame',
+  );
+
+  for (const fields of [
+    { ids: [] },
+    { ids: [...most, randomUUID()] },
+    { ids: [pathId, pathId] },
+    { ids: ['not-a-uuid'] },
+    { ids: [pathId.toUpperCase()] },
+    { ids: pathId },
+    { copies: ids(2) },
+    { copies: [pathId] },
+    { copies: ['x'] },
+    { copies: null },
+  ]) {
+    assert.equal(
+      parseClientMessage(sent({ ...VALID.edit, ...fields })),
+      undefined,
+      JSON.stringify(fields),
+    );
+  }
+});
+
+test('a transform is six numbers within the range of path data', () => {
+  for (const matrix of [
+    [1, 0, 0, 1, 0],
+    [1, 0, 0, 1, 0, 0, 0],
+    [1, 0, 0, 1, 0, '0'],
+    [1, 0, 0, 1, 0, MAX_COORDINATE + 1],
+    [1, 0, 0, 1, 0, null],
+    { a: 1 },
+  ]) {
+    assert.equal(
+      parseClientMessage(sent({ type: 'transform', matrix })),
+      undefined,
+      JSON.stringify(matrix),
+    );
+  }
+});
+
+test('an erase has a scale in range and 1 to 128 points', () => {
+  for (const scale of [MIN_ERASE_SCALE, MAX_ERASE_SCALE]) {
+    assert.ok(parseClientMessage(sent({ ...VALID.erase, scale })));
+  }
+
+  for (const fields of [
+    { scale: 0 },
+    { scale: -1 },
+    { scale: MAX_ERASE_SCALE + 1 },
+    { scale: '1' },
+    { points: [] },
+    { points: [1, 2, 3] },
+    { points: Array.from({ length: MAX_STROKE_POINTS * 2 + 2 }, () => 1) },
+  ]) {
+    assert.equal(
+      parseClientMessage(sent({ ...VALID.erase, ...fields })),
+      undefined,
+      JSON.stringify(fields),
+    );
+  }
+
+  assert.equal(
+    parseClientMessage(sent({ ...VALID.editEnd, cancelled: 1 })),
+    undefined,
+  );
 });

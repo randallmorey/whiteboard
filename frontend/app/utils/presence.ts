@@ -5,6 +5,7 @@ import {
   type StrokeColor,
   type StrokeWidth,
 } from 'whiteboard-frontend/utils/drawing';
+import type { AffineMatrix } from 'whiteboard-frontend/utils/geometry';
 import { isName, type Identity } from 'whiteboard-frontend/utils/identity';
 import {
   formatPath,
@@ -42,6 +43,34 @@ export const MAX_STROKE_POINTS = 128;
 export const MAX_COORDINATE = 9_999_999.99;
 
 /**
+ * The most paths one `edit` message names, as the API takes.  A longer
+ * selection is named in several, sent together.
+ */
+export const MAX_EDIT_PATHS = 40;
+
+/**
+ * The most paths a live move, scale or rotate is shown for:  ten `edit`
+ * messages, well within the API's burst.  Past it, the others see only
+ * the result, as it's saved.
+ */
+export const MAX_LIVE_EDIT_PATHS = 400;
+
+/**
+ * The range of an `erase` message's scale, as the API takes it.
+ */
+export const MIN_ERASE_SCALE = 0.001;
+
+/**
+ * See `MIN_ERASE_SCALE`.
+ */
+export const MAX_ERASE_SCALE = 1000;
+
+/**
+ * A path ID, as the API takes it.
+ */
+const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+/**
  * A color, as the API takes it.
  */
 const COLOR = /^#[0-9a-f]{6}$/;
@@ -54,6 +83,42 @@ export interface LiveStroke {
   strokeColor: StrokeColor;
   strokeWidth: StrokeWidth;
 }
+
+/**
+ * The paths a live move, scale or rotate changes, as the editor reports them
+ * (see `transformEdit`):  the same object for the whole gesture.
+ * `copies` are the new IDs of an Alt-drag's copies, one for each of
+ * `ids`, or empty.
+ */
+export interface LiveEditPaths {
+  ids: readonly string[];
+  copies: readonly string[];
+}
+
+/**
+ * Someone else's edit, as it happens (see `docs/api.md` §6):  paths moved,
+ * scaled or rotated by one transform from what's stored, or copies of them so
+ * moved; or an eraser's sweep, from its first point, with their screen pixels
+ * per drawing unit, as its reach is on screen.  `key` tells edits apart for
+ * as long as they show.  Paths in `landed` have been drawn as stored since,
+ * so they're no longer previewed.
+ */
+export type EditPreview =
+  | {
+      kind: 'transform';
+      key: number;
+      ids: readonly string[];
+      copies: readonly string[];
+      matrix: AffineMatrix;
+      landed: ReadonlySet<string>;
+    }
+  | {
+      kind: 'erase';
+      key: number;
+      scale: number;
+      points: readonly number[];
+      landed: ReadonlySet<string>;
+    };
 
 /**
  * What this app sends on the changes socket, besides `v`
@@ -70,7 +135,11 @@ export type ClientMessage =
       strokeWidth: StrokeWidth;
       points: number[];
     }
-  | { type: 'strokeEnd'; pathId: string; cancelled: boolean };
+  | { type: 'strokeEnd'; pathId: string; cancelled: boolean }
+  | { type: 'edit'; ids: string[]; copies: string[] }
+  | { type: 'transform'; matrix: number[] }
+  | { type: 'erase'; scale: number; points: number[] }
+  | { type: 'editEnd'; cancelled: boolean };
 
 /**
  * Someone else on the board, by the server's ID for their connection.
@@ -97,7 +166,11 @@ export type PeerMessage =
       strokeWidth: StrokeWidth;
       points: number[];
     }
-  | { type: 'strokeEnd'; from: string; pathId: string; cancelled: boolean };
+  | { type: 'strokeEnd'; from: string; pathId: string; cancelled: boolean }
+  | { type: 'edit'; from: string; ids: string[]; copies: string[] }
+  | { type: 'transform'; from: string; matrix: AffineMatrix }
+  | { type: 'erase'; from: string; scale: number; points: number[] }
+  | { type: 'editEnd'; from: string; cancelled: boolean };
 
 /**
  * Someone else's pointer, in drawing coordinates.
@@ -172,6 +245,36 @@ interface Incoming {
 }
 
 /**
+ * A live edit, as it's made here, not yet all sent.  `announced` says
+ * the others were told of it, so its end is sent too.  A transform past
+ * `MAX_LIVE_EDIT_PATHS`, or whose paths couldn't be named, is `skipped`.
+ */
+type OutgoingEdit =
+  | {
+      kind: 'transform';
+      paths: LiveEditPaths;
+      announced: boolean;
+      skipped: boolean;
+      sent?: AffineMatrix;
+      pending?: AffineMatrix;
+    }
+  | { kind: 'erase'; scale: number; points: number[]; announced: boolean };
+
+/**
+ * A live edit, as it's made elsewhere.  A transform shows once its first
+ * `transform` comes; until then, more `edit`s add to its paths.
+ */
+type IncomingEdit = {
+  key: number;
+  from: string;
+  ended: boolean;
+  landed: Set<string>;
+} & (
+  | { kind: 'transform'; ids: string[]; copies: string[]; matrix?: number[] }
+  | { kind: 'erase'; scale: number; points: number[] }
+);
+
+/**
  * @param value - anything
  * @returns whether it's a coordinate the API takes
  */
@@ -215,6 +318,74 @@ function samePoint(a: Point, b: Point): boolean {
 }
 
 /**
+ * @param matrix - a transform
+ * @returns it rounded:  its scale and turn to millionths, and its shift to
+ *          hundredths, as path data is
+ */
+function roundMatrix(matrix: AffineMatrix): AffineMatrix {
+  /**
+   * @param value - a scale or turn
+   * @returns it, rounded
+   */
+  const fine = (value: number) => Math.round(value * 1e6) / 1e6;
+  const { a, b, c, d, e, f } = matrix;
+  return {
+    a: fine(a),
+    b: fine(b),
+    c: fine(c),
+    d: fine(d),
+    e: round(e),
+    f: round(f),
+  };
+}
+
+/**
+ * @param a - a transform
+ * @param b - another
+ * @returns whether they're the same
+ */
+function sameMatrix(a: AffineMatrix, b: AffineMatrix): boolean {
+  return (
+    a.a === b.a &&
+    a.b === b.b &&
+    a.c === b.c &&
+    a.d === b.d &&
+    a.e === b.e &&
+    a.f === b.f
+  );
+}
+
+/**
+ * @param value - anything
+ * @param min - the fewest it may hold
+ * @returns whether it's a list of `min` to `MAX_EDIT_PATHS` distinct path IDs
+ */
+function isIds(value: unknown, min: number): value is string[] {
+  return (
+    Array.isArray(value) &&
+    value.length >= min &&
+    value.length <= MAX_EDIT_PATHS &&
+    value.every((id) => typeof id === 'string' && UUID.test(id)) &&
+    new Set(value).size === value.length
+  );
+}
+
+/**
+ * @param value - anything
+ * @returns whether it's a list of points, as `[x1, y1, …]`,
+ *          as the API takes it
+ */
+function isPoints(value: unknown): value is number[] {
+  return (
+    Array.isArray(value) &&
+    value.length >= 2 &&
+    value.length <= MAX_STROKE_POINTS * 2 &&
+    value.length % 2 === 0 &&
+    value.every(isCoordinate)
+  );
+}
+
+/**
  * @param value - a coordinate
  * @returns it rounded to hundredths, as path data is
  */
@@ -251,6 +422,36 @@ export function parsePeerMessage(
     return { type, from, name, color };
   }
   if (type === 'bye' || type === 'cursorGone') return { type, from };
+  if (type === 'edit') {
+    const { ids, copies } = message;
+    return isIds(ids, 1) &&
+      isIds(copies, 0) &&
+      (copies.length === 0 || copies.length === ids.length)
+      ? { type, from, ids, copies }
+      : undefined;
+  }
+  if (type === 'transform') {
+    const { matrix } = message;
+    if (!Array.isArray(matrix) || matrix.length !== 6) return undefined;
+    if (!matrix.every(isCoordinate)) return undefined;
+    const [a, b, c, d, e, f] = matrix;
+    return { type, from, matrix: { a, b, c, d, e, f } as AffineMatrix };
+  }
+  if (type === 'erase') {
+    const { scale, points } = message;
+    return typeof scale === 'number' &&
+      scale >= MIN_ERASE_SCALE &&
+      scale <= MAX_ERASE_SCALE &&
+      isPoints(points)
+      ? { type, from, scale, points }
+      : undefined;
+  }
+  if (type === 'editEnd') {
+    const { cancelled } = message;
+    return typeof cancelled === 'boolean'
+      ? { type, from, cancelled }
+      : undefined;
+  }
   if (type === 'cursor') {
     const { x, y } = message;
     return isCoordinate(x) && isCoordinate(y)
@@ -261,13 +462,9 @@ export function parsePeerMessage(
   if (typeof pathId !== 'string') return undefined;
   if (type === 'stroke') {
     const { strokeColor, strokeWidth, points } = message;
-    const isPoints =
-      Array.isArray(points) &&
-      points.length >= 2 &&
-      points.length <= MAX_STROKE_POINTS * 2 &&
-      points.length % 2 === 0 &&
-      points.every(isCoordinate);
-    return isStrokeColor(strokeColor) && isStrokeWidth(strokeWidth) && isPoints
+    return isStrokeColor(strokeColor) &&
+      isStrokeWidth(strokeWidth) &&
+      isPoints(points)
       ? { type, from, pathId, strokeColor, strokeWidth, points }
       : undefined;
   }
@@ -299,6 +496,13 @@ export function parsePeerMessage(
  *   there's something to sweep.  A finished stroke shows until its saved path
  *   is drawn (see `landed`), so there's no gap between them; anything more of
  *   it that comes after is ignored (see `isDrawn`).
+ * - **Live edits.**  A move, scale or rotate here sends its paths' IDs once,
+ *   in `edit`s, then its transform, spaced out like the cursor, and only when
+ *   it changes; an erase sends its sweep's new points, like a stroke's.
+ *   Others' edits are kept, as `edits`, the same way:  until cancelled,
+ *   their sender leaves, or a sweep, and once finished, path by path until
+ *   each is drawn as stored (see `landed`), whichever comes first.
+ *   How they're drawn is up to the editor.
  */
 export class Presence {
   /**
@@ -322,6 +526,11 @@ export class Presence {
   @tracked previews: readonly StrokePreview[] = [];
 
   /**
+   * The others' edits, as they happen, in the order they started.
+   */
+  @tracked edits: readonly EditPreview[] = [];
+
+  /**
    * See the constructor.
    */
   private options: PresenceOptions;
@@ -342,8 +551,8 @@ export class Presence {
   private incoming = new Map<string, Incoming>();
 
   /**
-   * The cursors and strokes, as `cursor:` or `stroke:` and an ID, that have
-   * changed since the last sweep.
+   * The cursors, strokes and edits, as `cursor:`, `stroke:` or `edit:` and
+   * an ID or key, that have changed since the last sweep.
    */
   private fresh = new Set<string>();
 
@@ -376,6 +585,26 @@ export class Presence {
    * Set while sends are being spaced out.
    */
   private sendTimer?: number;
+
+  /**
+   * The live edit being made here.
+   */
+  private outEdit?: OutgoingEdit;
+
+  /**
+   * Others' edits, by key, in the order they started.
+   */
+  private incomingEdits = new Map<number, IncomingEdit>();
+
+  /**
+   * Each one's edit still in progress, by their ID.
+   */
+  private liveEdits = new Map<string, number>();
+
+  /**
+   * The last edit's key.
+   */
+  private lastEditKey = 0;
 
   /**
    * Listens for the tab's hiding and blurring at once.
@@ -463,6 +692,76 @@ export class Presence {
   };
 
   /**
+   * Sends where a move, scale or rotate has taken its paths:
+   * first, for a gesture it hasn't seen, which paths, at once
+   * (see `LiveEditPaths`); then the transform, spaced out with the cursor.
+   * A gesture with more than `MAX_LIVE_EDIT_PATHS` paths, or whose paths
+   * can't all be sent, isn't shown at all.
+   *
+   * @param paths - the gesture's
+   * @param matrix - from the paths' data as the gesture started
+   */
+  transformEdit = (paths: LiveEditPaths, matrix: AffineMatrix): void => {
+    const current = this.outEdit;
+    let edit: OutgoingEdit & { kind: 'transform' };
+    if (current?.kind === 'transform' && current.paths === paths) {
+      edit = current;
+    } else {
+      if (current) this.endEdit(true);
+      edit = this.announce(paths);
+      this.outEdit = edit;
+    }
+    if (edit.skipped) return;
+    const rounded = roundMatrix(matrix);
+    const { a, b, c, d, e, f } = rounded;
+    if (![a, b, c, d, e, f].every(isCoordinate)) return;
+    if (edit.sent && sameMatrix(edit.sent, rounded)) {
+      // Back where it was sent.
+      edit.pending = undefined;
+      return;
+    }
+    if (edit.pending && sameMatrix(edit.pending, rounded)) return;
+    edit.pending = rounded;
+    this.sendSoon();
+  };
+
+  /**
+   * Sends an erase's new point, along with any others not yet sent,
+   * as `drawStroke` does a stroke's.
+   *
+   * @param point - where the eraser has swept to, in drawing coordinates
+   * @param scale - screen pixels per drawing unit, here
+   */
+  eraseEdit = (point: Point, scale: number): void => {
+    const { x, y } = point;
+    if (!isCoordinate(x) || !isCoordinate(y)) return;
+    if (!(scale >= MIN_ERASE_SCALE && scale <= MAX_ERASE_SCALE)) return;
+    if (this.outEdit?.kind !== 'erase') {
+      if (this.outEdit) this.endEdit(true);
+      this.outEdit = { kind: 'erase', scale, points: [], announced: false };
+    }
+    const edit = this.outEdit;
+    edit.points.push(round(x), round(y));
+    if (edit.points.length >= MAX_STROKE_POINTS * 2) this.sendEdit();
+    this.sendSoon();
+  };
+
+  /**
+   * Sends the live edit's end:  first what's pending, if it's saved,
+   * so the others' previews end where it does.  Nothing, if no edit is live,
+   * or the others were never told of it.
+   *
+   * @param cancelled - whether it was taken back, rather than saved
+   */
+  endEdit = (cancelled: boolean): void => {
+    const edit = this.outEdit;
+    if (!edit) return;
+    if (!cancelled) this.sendEdit();
+    this.outEdit = undefined;
+    if (edit.announced) this.options.send({ type: 'editEnd', cancelled });
+  };
+
+  /**
    * Shows what the server says of the others.
    *
    * @param message - from the server
@@ -491,8 +790,13 @@ export class Presence {
       for (const [id, { from: sender }] of this.incoming) {
         if (sender === from) this.incoming.delete(id);
       }
+      for (const [key, edit] of this.incomingEdits) {
+        if (edit.from === from) this.incomingEdits.delete(key);
+      }
+      this.liveEdits.delete(from);
       this.showCursors();
       this.showPreviews();
+      this.showEdits();
     } else if (message.type === 'cursor') {
       const { name, color } = peer;
       const { x, y } = message;
@@ -503,6 +807,13 @@ export class Presence {
       if (this.cursorsById.delete(from)) this.showCursors();
     } else if (message.type === 'stroke') {
       this.receiveStroke(message);
+    } else if (
+      message.type === 'edit' ||
+      message.type === 'transform' ||
+      message.type === 'erase' ||
+      message.type === 'editEnd'
+    ) {
+      this.receiveEdit(message);
     } else if (this.incoming.get(message.pathId)?.from === from) {
       // A saved stroke shows until its path is drawn (see `landed`).
       if (!message.cancelled) return;
@@ -520,6 +831,18 @@ export class Presence {
    */
   landed(id: string): void {
     if (this.incoming.delete(id)) this.showPreviews();
+    let changed = false;
+    for (const edit of this.incomingEdits.values()) {
+      if (edit.landed.has(id)) continue;
+      const involves =
+        edit.kind === 'erase' ||
+        edit.ids.includes(id) ||
+        edit.copies.includes(id);
+      if (!involves) continue;
+      edit.landed.add(id);
+      changed = true;
+    }
+    if (changed) this.showEdits();
   }
 
   /**
@@ -535,6 +858,7 @@ export class Presence {
     this.sentCursor = null;
     this.outgoing = undefined;
     this.sentStroke = undefined;
+    this.outEdit = undefined;
   }
 
   /**
@@ -556,9 +880,131 @@ export class Presence {
     this.peersById.clear();
     this.cursorsById.clear();
     this.incoming.clear();
+    this.incomingEdits.clear();
+    this.liveEdits.clear();
     this.peers = [];
     this.cursors = [];
     this.previews = [];
+    this.edits = [];
+  }
+
+  /**
+   * Names a transform's paths, all at once, as `MAX_EDIT_PATHS` fit in each
+   * message, unless there are too many to show.
+   *
+   * @param paths - the gesture's
+   * @returns the outgoing edit
+   */
+  private announce(paths: LiveEditPaths): OutgoingEdit & { kind: 'transform' } {
+    const { ids, copies } = paths;
+    const edit = { kind: 'transform' as const, paths, announced: false };
+    if (ids.length === 0 || ids.length > MAX_LIVE_EDIT_PATHS) {
+      return { ...edit, skipped: true };
+    }
+    for (let start = 0; start < ids.length; start += MAX_EDIT_PATHS) {
+      const end = start + MAX_EDIT_PATHS;
+      const sent = this.options.send({
+        type: 'edit',
+        ids: ids.slice(start, end),
+        copies: copies.slice(start, end),
+      });
+      // Any part missing, and what the others are shown would be wrong.
+      if (!sent) return { ...edit, announced: start > 0, skipped: true };
+    }
+    return { ...edit, announced: true, skipped: false };
+  }
+
+  /**
+   * Sends the live edit's pending transform or points, if any.
+   */
+  private sendEdit(): void {
+    const edit = this.outEdit;
+    if (!edit) return;
+    if (edit.kind === 'transform') {
+      const matrix = edit.pending;
+      edit.pending = undefined;
+      if (!matrix || edit.skipped) return;
+      const { a, b, c, d, e, f } = matrix;
+      const sent = this.options.send({
+        type: 'transform',
+        matrix: [a, b, c, d, e, f],
+      });
+      if (sent) edit.sent = matrix;
+      return;
+    }
+    const { points, scale } = edit;
+    if (points.length === 0) return;
+    edit.points = [];
+    if (this.options.send({ type: 'erase', scale, points })) {
+      edit.announced = true;
+    }
+  }
+
+  /**
+   * @param message - about someone else's edit
+   */
+  private receiveEdit(
+    message: Extract<
+      PeerMessage,
+      { type: 'edit' | 'transform' | 'erase' | 'editEnd' }
+    >,
+  ): void {
+    const { from } = message;
+    const liveKey = this.liveEdits.get(from);
+    const live =
+      liveKey === undefined ? undefined : this.incomingEdits.get(liveKey);
+    if (message.type === 'editEnd') {
+      if (!live) return;
+      this.liveEdits.delete(from);
+      if (message.cancelled) this.incomingEdits.delete(live.key);
+      else live.ended = true;
+      this.showEdits();
+      return;
+    }
+    if (message.type === 'transform') {
+      if (live?.kind !== 'transform') return;
+      const { a, b, c, d, e, f } = message.matrix;
+      live.matrix = [a, b, c, d, e, f];
+      this.touch(`edit:${live.key}`);
+      this.showEdits();
+      return;
+    }
+    if (message.type === 'edit' && live?.kind === 'transform' && !live.matrix) {
+      // More of its paths.
+      live.ids.push(...message.ids);
+      live.copies.push(...message.copies);
+      this.touch(`edit:${live.key}`);
+      return;
+    }
+    if (message.type === 'erase' && live?.kind === 'erase') {
+      live.points.push(...message.points);
+      this.touch(`edit:${live.key}`);
+      this.showEdits();
+      return;
+    }
+    // Another edit:  any before it, left unended, is dropped.
+    if (live) this.incomingEdits.delete(live.key);
+    const key = ++this.lastEditKey;
+    const base = { key, from, ended: false, landed: new Set<string>() };
+    this.incomingEdits.set(
+      key,
+      message.type === 'edit'
+        ? {
+            ...base,
+            kind: 'transform',
+            ids: [...message.ids],
+            copies: [...message.copies],
+          }
+        : {
+            ...base,
+            kind: 'erase',
+            scale: message.scale,
+            points: [...message.points],
+          },
+    );
+    this.liveEdits.set(from, key);
+    this.touch(`edit:${key}`);
+    this.showEdits();
   }
 
   /**
@@ -609,7 +1055,12 @@ export class Presence {
    */
   private onSendTimer = (): void => {
     this.sendTimer = undefined;
-    if (this.pendingCursor || this.outgoing) this.sendSoon();
+    const edit = this.outEdit;
+    const editPending =
+      edit?.kind === 'transform'
+        ? edit.pending !== undefined
+        : (edit?.points.length ?? 0) > 0;
+    if (this.pendingCursor || this.outgoing || editPending) this.sendSoon();
   };
 
   /**
@@ -622,6 +1073,7 @@ export class Presence {
       this.sentCursor = cursor;
     }
     this.sendStroke();
+    this.sendEdit();
   }
 
   /**
@@ -678,7 +1130,19 @@ export class Presence {
       changed = true;
     }
     if (changed) this.showPreviews();
-    if (this.cursorsById.size > 0 || this.incoming.size > 0) {
+    changed = false;
+    for (const [key, { from }] of this.incomingEdits) {
+      if (fresh.has(`edit:${key}`)) continue;
+      this.incomingEdits.delete(key);
+      if (this.liveEdits.get(from) === key) this.liveEdits.delete(from);
+      changed = true;
+    }
+    if (changed) this.showEdits();
+    if (
+      this.cursorsById.size > 0 ||
+      this.incoming.size > 0 ||
+      this.incomingEdits.size > 0
+    ) {
       this.sweepTimer = this.options.platform.startTimer(
         this.sweep,
         SWEEP_INTERVAL,
@@ -691,6 +1155,33 @@ export class Presence {
    */
   private showCursors(): void {
     this.cursors = [...this.cursorsById.values()];
+  }
+
+  /**
+   * Shows the edits as they are:  transforms once they have one.
+   */
+  private showEdits(): void {
+    const edits: EditPreview[] = [];
+    for (const edit of this.incomingEdits.values()) {
+      const { key, landed } = edit;
+      if (edit.kind === 'erase') {
+        const { scale, points } = edit;
+        edits.push({ kind: 'erase', key, scale, points, landed });
+        continue;
+      }
+      const { ids, copies, matrix } = edit;
+      if (!matrix) continue;
+      const [a = 1, b = 0, c = 0, d = 1, e = 0, f = 0] = matrix;
+      edits.push({
+        kind: 'transform',
+        key,
+        ids,
+        copies,
+        matrix: { a, b, c, d, e, f },
+        landed,
+      });
+    }
+    this.edits = edits;
   }
 
   /**

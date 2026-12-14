@@ -107,9 +107,9 @@ export const HEARTBEAT_INTERVAL = 30_000;
 export const MAX_BUFFERED_BYTES = 256 * 1024;
 
 /**
- * How far a socket may fall behind, in bytes, and still be sent cursors
- * and strokes.  Well under `MAX_BUFFERED_BYTES`, so that a socket that's slow
- * only misses them, and only changes can get it dropped.
+ * How far a socket may fall behind, in bytes, and still be sent cursors,
+ * strokes and edits.  Well under `MAX_BUFFERED_BYTES`, so that a socket
+ * that's slow only misses them, and only changes can get it dropped.
  */
 export const EPHEMERAL_BUFFERED_BYTES = 64 * 1024;
 

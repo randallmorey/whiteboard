@@ -46,6 +46,7 @@ import { RETRY_DELAYS } from 'whiteboard-frontend/services/path-queue';
 import {
   SEND_INTERVAL,
   SWEEP_INTERVAL,
+  type ClientMessage,
 } from 'whiteboard-frontend/utils/presence';
 import { CLIENT_ID } from 'whiteboard-frontend/utils/client-id';
 import type { StoredPath } from 'whiteboard-frontend/services/api';
@@ -1263,6 +1264,435 @@ module('Acceptance | whiteboard', function (hooks) {
       second.welcome(ALICE);
       await settled();
       assert.deepEqual(roster(), ['Test Tab (you)', 'Brave Otter']);
+    });
+
+    module('edits', function (hooks) {
+      const [FIRST, SECOND] = STORED as [StoredPath, StoredPath];
+      const EDIT = 'svg[data-presence] g[data-edits] > path';
+      const COPY_ID = 'd4e5f6a7-b8c9-4d0e-8f12-3456789abcde';
+      const MOVED = 'M100 150L300 150';
+
+      /**
+       * What the API stores, by ID, for this test.
+       */
+      let stored: Map<string, StoredPath>;
+
+      hooks.beforeEach(function () {
+        stored = new Map(STORED.map((path) => [path.id, path]));
+        stub().respond((request) => {
+          const { call } = request;
+          if (call === LIST) {
+            return { status: 200, json: [...stored.values()] };
+          }
+          if (call.startsWith('GET /api/paths/')) {
+            const path = stored.get(call.replace('GET /api/paths/', ''));
+            return path ? { status: 200, json: path } : NOT_FOUND;
+          }
+          return answer(request);
+        });
+      });
+
+      /**
+       * @param id - a drawn path's
+       * @returns it
+       */
+      function drawnPath(id: string): Element {
+        return present(find(`svg[data-drawing] path[data-id="${id}"]`), id);
+      }
+
+      /**
+       * @param id - a drawn path's
+       * @returns whether it's hidden for someone else's edit
+       */
+      function isHidden(id: string): boolean {
+        return drawnPath(id).getAttribute('opacity') === '0';
+      }
+
+      /**
+       * @param id - a path's
+       * @returns what's shown of it:  someone else's edit of it, if any,
+       *          else the drawn path, if it isn't hidden
+       */
+      function shown(id: string): string[] {
+        const edits = findAll(`${EDIT}[data-edit="${id}"]`).map(
+          (edit) => edit.getAttribute('d') ?? '',
+        );
+        const element = find(`svg[data-drawing] path[data-id="${id}"]`);
+        const own =
+          element && element.getAttribute('opacity') !== '0'
+            ? [element.getAttribute('d') ?? '']
+            : [];
+        return [...own, ...edits];
+      }
+
+      /**
+       * @param from - who
+       * @param matrix - by how much
+       */
+      function moveFirst(from: string, matrix: number[]): void {
+        testChanges().socket.peer({ type: 'transform', from, matrix });
+      }
+
+      /**
+       * Alice starts moving the first path, 50 units down.
+       */
+      async function aliceMovesFirst(): Promise<void> {
+        const socket = testChanges().socket;
+        socket.welcome(ALICE);
+        socket.peer({
+          type: 'edit',
+          from: ALICE.id,
+          ids: [FIRST.id],
+          copies: [],
+        });
+        moveFirst(ALICE.id, [1, 0, 0, 1, 0, 50]);
+        await settled();
+      }
+
+      /**
+       * @returns what was sent of edits, in order
+       */
+      function sentEdits(): ClientMessage[] {
+        return testChanges().socket.said.filter(({ type }) =>
+          ['edit', 'transform', 'erase', 'editEnd'].includes(type),
+        );
+      }
+
+      test('a move is sent live:  its paths, then its transform, spaced out, then its end', async function (assert) {
+        await visit('/team-planning');
+        await click('[aria-label="Select"]');
+        const changes = testChanges();
+
+        const p = await press(path(0), [200, 100]);
+        await p.move(240, 130);
+        await p.move(260, 150);
+        changes.fire(SEND_INTERVAL);
+        await p.move(280, 190);
+        await p.up();
+        await settled();
+
+        assert.deepEqual(sentEdits(), [
+          { type: 'edit', ids: [FIRST.id], copies: [] },
+          // Only the latest of each interval, which the cursor opened.
+          { type: 'transform', matrix: [1, 0, 0, 1, 60, 50] },
+          { type: 'transform', matrix: [1, 0, 0, 1, 80, 90] },
+          { type: 'editEnd', cancelled: false },
+        ]);
+        assert.deepEqual(writes(), [
+          [`PATCH /api/paths/${FIRST.id}`, { d: 'M180 190L380 190' }],
+        ]);
+      });
+
+      test('Escape sends a move’s end, cancelled', async function (assert) {
+        await visit('/team-planning');
+        await click('[aria-label="Select"]');
+
+        const p = await press(path(0), [200, 100]);
+        await p.move(210, 110);
+        await triggerKeyEvent('[role="application"]', 'keydown', 'Escape');
+        await p.up();
+
+        assert.deepEqual(sentEdits().at(-1), {
+          type: 'editEnd',
+          cancelled: true,
+        });
+        assert.deepEqual(writes(), []);
+      });
+
+      test('an Alt-drag is sent with its copies’ new IDs', async function (assert) {
+        await visit('/team-planning');
+        await click('[aria-label="Select"]');
+        await drag(path(0), { altKey: true }, [200, 100], [250, 150]);
+
+        const [named] = sentEdits();
+        const [created] = writes();
+        const { id } = present(created?.[1], 'the copy') as { id: string };
+        assert.deepEqual(named, {
+          type: 'edit',
+          ids: [FIRST.id],
+          copies: [id],
+        });
+        assert.deepEqual(sentEdits().slice(1), [
+          { type: 'transform', matrix: [1, 0, 0, 1, 50, 50] },
+          { type: 'editEnd', cancelled: false },
+        ]);
+      });
+
+      test('an erase is sent as its sweep, at its scale', async function (assert) {
+        await visit('/team-planning');
+        await click('[aria-label="Eraser"]');
+        await drag([200, 50], [200, 150]);
+
+        const sent = sentEdits();
+        const scales = sent.flatMap((message) =>
+          message.type === 'erase' ? [message.scale] : [],
+        );
+        assert.true(scales.every((scale) => scale === scales[0]));
+        assert.true((scales[0] ?? 0) > 0, 'its pixels per unit');
+        const [scale = 0] = scales;
+        assert.deepEqual(sent, [
+          { type: 'erase', scale, points: [200, 50] },
+          { type: 'erase', scale, points: [200, 150] },
+          { type: 'editEnd', cancelled: false },
+        ]);
+      });
+
+      test('nothing of an edit is sent while the socket is down, nor later', async function (assert) {
+        await visit('/team-planning');
+        await click('[aria-label="Select"]');
+        const changes = testChanges();
+        const first = changes.socket;
+        first.sent = [];
+        first.drop();
+
+        await drag(path(0), [200, 100], [250, 150]);
+        changes.fire(SEND_INTERVAL);
+        changes.fire(RETRY_DELAYS[0]);
+        await settled();
+
+        assert.deepEqual(first.said, []);
+        assert.deepEqual(changes.socket.said, [
+          { type: 'hello', ...TEST_IDENTITY },
+        ]);
+      });
+
+      test('others’ moves show live, then give way to what’s saved, with no gap', async function (assert) {
+        await visit('/team-planning');
+        await aliceMovesFirst();
+        assert.true(isHidden(FIRST.id));
+        assert.deepEqual(shown(FIRST.id), [MOVED]);
+        assert.deepEqual(shown(SECOND.id), [SECOND.d]);
+
+        moveFirst(ALICE.id, [1, 0, 0, 1, 0, 60]);
+        await settled();
+        assert.deepEqual(shown(FIRST.id), ['M100 160L300 160'], 'as it moves');
+
+        moveFirst(ALICE.id, [1, 0, 0, 1, 0, 50]);
+        testChanges().socket.peer({
+          type: 'editEnd',
+          from: ALICE.id,
+          cancelled: false,
+        });
+        await settled();
+        assert.deepEqual(shown(FIRST.id), [MOVED], 'until it’s saved');
+
+        stored.set(FIRST.id, { ...FIRST, d: MOVED });
+        testChanges().socket.push({ id: FIRST.id });
+        // Polled until it lands:  a moment with both, neither, or the stored
+        // path back where it was, fails it.
+        await waitUntil(() => {
+          const now = shown(FIRST.id);
+          if (now.length !== 1 || now[0] !== MOVED) {
+            throw new Error(JSON.stringify(now));
+          }
+          return !isHidden(FIRST.id);
+        });
+        await settled();
+        assert.dom(EDIT).doesNotExist();
+        assert.deepEqual(shown(FIRST.id), [MOVED]);
+        assert.deepEqual(drawn(), [MOVED, SECOND.d]);
+      });
+
+      test('a move saved before its preview ends is never previewed again', async function (assert) {
+        await visit('/team-planning');
+        await aliceMovesFirst();
+
+        stored.set(FIRST.id, { ...FIRST, d: MOVED });
+        testChanges().socket.push({ id: FIRST.id });
+        await settled();
+        moveFirst(ALICE.id, [1, 0, 0, 1, 0, 50]);
+        testChanges().socket.peer({
+          type: 'editEnd',
+          from: ALICE.id,
+          cancelled: false,
+        });
+        await settled();
+
+        assert.false(isHidden(FIRST.id));
+        assert.dom(EDIT).doesNotExist('not moved twice');
+        assert.deepEqual(shown(FIRST.id), [MOVED]);
+      });
+
+      test('any real change ends a preview, even one putting it back, as an undo or nudge does', async function (assert) {
+        await visit('/team-planning');
+        await aliceMovesFirst();
+        testChanges().socket.peer({
+          type: 'editEnd',
+          from: ALICE.id,
+          cancelled: false,
+        });
+
+        // Saved, then undone, before this tab read it:  read as it was.
+        testChanges().socket.push({ id: FIRST.id });
+        await settled();
+        assert.dom(EDIT).doesNotExist('no stale preview');
+        assert.deepEqual(shown(FIRST.id), [FIRST.d]);
+
+        // A nudge mid-move, by anyone.
+        await aliceMovesFirst();
+        stored.set(FIRST.id, { ...FIRST, d: 'M101 100L301 100' });
+        testChanges().socket.push({ id: FIRST.id });
+        await settled();
+        assert.deepEqual(shown(FIRST.id), ['M101 100L301 100']);
+
+        moveFirst(ALICE.id, [1, 0, 0, 1, 0, 70]);
+        await settled();
+        assert.deepEqual(
+          shown(FIRST.id),
+          ['M101 100L301 100'],
+          'for the rest of that edit',
+        );
+
+        stored.delete(FIRST.id);
+        testChanges().socket.welcome(ALICE);
+        await aliceMovesFirst();
+        testChanges().socket.push({ id: FIRST.id, deleted: true });
+        await settled();
+        assert.dom(EDIT).doesNotExist('nor once it’s deleted');
+        assert.deepEqual(drawn(), [SECOND.d]);
+      });
+
+      test('a cancel, a leave, a quiet spell and a dropped socket each put the paths back', async function (assert) {
+        await visit('/team-planning');
+        const changes = testChanges();
+
+        await aliceMovesFirst();
+        changes.socket.peer({
+          type: 'editEnd',
+          from: ALICE.id,
+          cancelled: true,
+        });
+        await settled();
+        assert.deepEqual(shown(FIRST.id), [FIRST.d], 'cancelled');
+        assert.false(isHidden(FIRST.id));
+
+        await aliceMovesFirst();
+        changes.socket.peer({ type: 'bye', from: ALICE.id });
+        await settled();
+        assert.deepEqual(shown(FIRST.id), [FIRST.d], 'left');
+
+        await aliceMovesFirst();
+        changes.fire(SWEEP_INTERVAL);
+        changes.fire(SWEEP_INTERVAL);
+        await settled();
+        assert.deepEqual(shown(FIRST.id), [FIRST.d], 'quiet');
+
+        await aliceMovesFirst();
+        changes.socket.drop();
+        await settled();
+        assert.deepEqual(shown(FIRST.id), [FIRST.d], 'disconnected');
+        assert.dom(EDIT).doesNotExist();
+      });
+
+      test('others’ Alt-drags show their copies, then give way to them, saved', async function (assert) {
+        await visit('/team-planning');
+        const socket = testChanges().socket;
+        socket.welcome(ALICE);
+        socket.peer({
+          type: 'edit',
+          from: ALICE.id,
+          ids: [FIRST.id],
+          copies: [COPY_ID],
+        });
+        moveFirst(ALICE.id, [1, 0, 0, 1, 0, 50]);
+        socket.peer({ type: 'editEnd', from: ALICE.id, cancelled: false });
+        await settled();
+
+        assert.deepEqual(shown(FIRST.id), [FIRST.d], 'the original stays');
+        assert.deepEqual(shown(COPY_ID), [MOVED]);
+
+        stored.set(COPY_ID, { ...FIRST, id: COPY_ID, d: MOVED });
+        socket.push({ id: COPY_ID });
+        await settled();
+        assert.dom(EDIT).doesNotExist();
+        assert.deepEqual(drawn(), [FIRST.d, SECOND.d, MOVED]);
+      });
+
+      test('others’ erases cut as they sweep, then give way to what’s saved', async function (assert) {
+        await visit('/team-planning');
+        const socket = testChanges().socket;
+        socket.welcome(ALICE);
+        socket.peer({
+          type: 'erase',
+          from: ALICE.id,
+          scale: 0.5,
+          points: [200, 50, 200, 150],
+        });
+        await settled();
+
+        assert.true(isHidden(FIRST.id));
+        const [cut = ''] = shown(FIRST.id);
+        assert.strictEqual((cut.match(/M/g) ?? []).length, 2, 'cut in two');
+        assert.deepEqual(shown(SECOND.id), [SECOND.d]);
+
+        socket.peer({
+          type: 'erase',
+          from: ALICE.id,
+          scale: 0.5,
+          points: [200, 350],
+        });
+        socket.peer({ type: 'editEnd', from: ALICE.id, cancelled: false });
+        await settled();
+        assert.true(isHidden(SECOND.id), 'and on');
+
+        stored.set(FIRST.id, { ...FIRST, d: cut });
+        socket.push({ id: FIRST.id });
+        socket.push({ id: SECOND.id, deleted: true });
+        await settled();
+        stored.delete(SECOND.id);
+        assert.dom(EDIT).doesNotExist();
+        assert.false(isHidden(FIRST.id));
+        assert.deepEqual(drawn(), [cut]);
+      });
+
+      test('a path hidden for Alice’s edit can’t be clicked until it ends', async function (assert) {
+        await visit('/team-planning');
+        await click('[aria-label="Select"]');
+        await aliceMovesFirst();
+
+        await drag(path(0), [200, 100]);
+        assert.dom('[data-selection] [data-outline]').doesNotExist();
+
+        testChanges().socket.peer({
+          type: 'editEnd',
+          from: ALICE.id,
+          cancelled: true,
+        });
+        await settled();
+        await drag(path(0), [200, 100]);
+        assert
+          .dom('[data-selection] [data-outline]')
+          .hasAttribute('d', FIRST.d, 'clicked once it ends');
+      });
+
+      test('this tab’s own drag of a previewed path is undisturbed, and theirs shows again after', async function (assert) {
+        await visit('/team-planning');
+        await click('[aria-label="Select"]');
+
+        // Selected first, as only a selected path is hit where it's stored.
+        await drag(path(0), [200, 100]);
+        await aliceMovesFirst();
+        const p = await press(path(0), [200, 100]);
+        await p.move(210, 100);
+        moveFirst(ALICE.id, [1, 0, 0, 1, 0, 60]);
+        await settled();
+        assert.false(isHidden(FIRST.id));
+        assert.deepEqual(shown(FIRST.id), ['M110 100L310 100'], 'its own');
+        assert
+          .dom('[data-selection] [data-outline]')
+          .hasAttribute('d', 'M110 100L310 100');
+
+        await p.up();
+        await settled();
+        assert.deepEqual(
+          shown(FIRST.id),
+          ['M110 160L310 160'],
+          'theirs, from this tab’s',
+        );
+        assert
+          .dom('[data-selection] [data-outline]')
+          .hasAttribute('d', 'M110 100L310 100', 'the selection, as stored');
+      });
     });
   });
 });

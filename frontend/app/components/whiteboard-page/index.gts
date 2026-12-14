@@ -43,9 +43,10 @@ interface Signature {
  * missed, so the paths are reloaded too, but drawn in place,
  * keeping the selection and undo history.
  *
- * Who else is on the board shows in the toolbar, and their pointers and
- * strokes, as they're drawn, over the canvas (see `Presence`).  A stroke's
- * preview gives way to its saved path as that's drawn (see `landed`).
+ * Who else is on the board shows in the toolbar, and their pointers,
+ * strokes and edits, as they're made, over the canvas (see `Presence`).
+ * A stroke's or edit's preview gives way to what's saved, path by path,
+ * as each is drawn or removed (see `landed`).
  */
 export default class WhiteboardPage extends Component<Signature> {
   /**
@@ -133,13 +134,15 @@ export default class WhiteboardPage extends Component<Signature> {
        * @param path - as stored
        */
       put: (path) => {
-        this.remote?.put(path);
+        // First, so it's drawn as stored with no preview over it.
         this.presence.landed(path.id);
+        this.remote?.put(path);
       },
       /**
        * @param id - the path's
        */
       remove: (id) => {
+        this.presence.landed(id);
         this.remote?.remove(id);
       },
       onFailed: this.resync,
@@ -323,8 +326,12 @@ export default class WhiteboardPage extends Component<Signature> {
         @onCursor={{this.presence.moveCursor}}
         @onLiveStroke={{this.presence.drawStroke}}
         @onLiveStrokeEnd={{this.presence.endStroke}}
+        @onLiveTransform={{this.presence.transformEdit}}
+        @onLiveErase={{this.presence.eraseEdit}}
+        @onLiveEditEnd={{this.presence.endEdit}}
         @cursors={{this.presence.cursors}}
         @previews={{this.presence.previews}}
+        @edits={{this.presence.edits}}
       >
         <:toolbar>
           <PresenceRoster

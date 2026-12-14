@@ -1,11 +1,14 @@
 import { module, test } from 'qunit';
 import {
+  MAX_EDIT_PATHS,
+  MAX_LIVE_EDIT_PATHS,
   MAX_STROKE_POINTS,
   parsePeerMessage,
   Presence,
   SEND_INTERVAL,
   SWEEP_INTERVAL,
   type ClientMessage,
+  type LiveEditPaths,
   type LiveStroke,
   type PeerMessage,
 } from 'whiteboard-frontend/utils/presence';
@@ -19,6 +22,28 @@ const STROKE: LiveStroke = {
   strokeWidth: 8,
 };
 const OTHER_STROKE = '0a1b2c3d-4e5f-4061-8728-394a5b6c7d8e';
+const COPY = '1b2c3d4e-5f60-4172-8839-4a5b6c7d8e9f';
+const IDENTITY = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+
+/**
+ * @param count - how many
+ * @returns that many made-up path IDs
+ */
+function uuids(count: number): string[] {
+  return Array.from(
+    { length: count },
+    (_, index) => `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`,
+  );
+}
+
+/**
+ * @param dx - across
+ * @param dy - down
+ * @returns a move by that much
+ */
+function moveBy(dx: number, dy: number) {
+  return { ...IDENTITY, e: dx, f: dy };
+}
 
 /**
  * A presence, with fake timers and a socket that can be closed.
@@ -386,6 +411,149 @@ module('Unit | Utility | presence', function (hooks) {
     });
   });
 
+  module('sending a live edit', function () {
+    test('a transform names its paths once, then is sent at once, then spaced out, only as it changes', function (assert) {
+      const paths: LiveEditPaths = { ids: [STROKE.id], copies: [] };
+      h.presence.transformEdit(paths, moveBy(1.234, 0));
+      h.presence.transformEdit(paths, moveBy(2, 0));
+      h.presence.transformEdit(paths, moveBy(3, 0));
+      assert.deepEqual(h.take(), [
+        { type: 'edit', ids: [STROKE.id], copies: [] },
+        { type: 'transform', matrix: [1, 0, 0, 1, 1.23, 0] },
+      ]);
+
+      h.fire(SEND_INTERVAL);
+      assert.deepEqual(h.take(), [
+        { type: 'transform', matrix: [1, 0, 0, 1, 3, 0] },
+      ]);
+
+      h.presence.transformEdit(paths, moveBy(3.001, 0));
+      h.presence.transformEdit(paths, { ...IDENTITY, a: 0.9999999, e: 3 });
+      h.fire(SEND_INTERVAL);
+      assert.deepEqual(h.take(), [], 'unchanged, to the precision sent');
+
+      h.presence.transformEdit(paths, moveBy(4, 0));
+      h.presence.transformEdit(paths, moveBy(5, 0));
+      h.presence.endEdit(false);
+      assert.deepEqual(
+        h.take(),
+        [
+          { type: 'transform', matrix: [1, 0, 0, 1, 4, 0] },
+          { type: 'transform', matrix: [1, 0, 0, 1, 5, 0] },
+          { type: 'editEnd', cancelled: false },
+        ],
+        'what was pending, then its end',
+      );
+      h.fire(SEND_INTERVAL);
+      assert.deepEqual(h.take(), []);
+    });
+
+    test('a cancelled transform drops what was pending', function (assert) {
+      const paths: LiveEditPaths = { ids: [STROKE.id], copies: [COPY] };
+      h.presence.transformEdit(paths, moveBy(1, 1));
+      h.presence.transformEdit(paths, moveBy(2, 2));
+      h.presence.endEdit(true);
+      h.fire(SEND_INTERVAL);
+
+      assert.deepEqual(h.take(), [
+        { type: 'edit', ids: [STROKE.id], copies: [COPY] },
+        { type: 'transform', matrix: [1, 0, 0, 1, 1, 1] },
+        { type: 'editEnd', cancelled: true },
+      ]);
+      h.presence.endEdit(true);
+      assert.deepEqual(h.take(), [], 'once');
+    });
+
+    test('a long selection is named in several messages, and one too long not at all', function (assert) {
+      const ids = uuids(MAX_EDIT_PATHS * 2 + 3);
+      h.presence.transformEdit({ ids, copies: [] }, moveBy(1, 1));
+      const named = h
+        .take()
+        .filter(
+          (message): message is Extract<ClientMessage, { type: 'edit' }> =>
+            message.type === 'edit',
+        );
+      assert.deepEqual(
+        named.map((message) => message.ids.length),
+        [MAX_EDIT_PATHS, MAX_EDIT_PATHS, 3],
+      );
+      assert.deepEqual(
+        named.flatMap((message) => message.ids),
+        ids,
+      );
+      h.presence.endEdit(false);
+      h.take();
+
+      const tooMany = { ids: uuids(MAX_LIVE_EDIT_PATHS + 1), copies: [] };
+      h.presence.transformEdit(tooMany, moveBy(1, 1));
+      h.fire(SEND_INTERVAL);
+      h.presence.transformEdit(tooMany, moveBy(2, 2));
+      h.presence.endEdit(false);
+      assert.deepEqual(h.take(), [], 'only its result is seen');
+    });
+
+    test('another gesture cancels one left unended', function (assert) {
+      const first: LiveEditPaths = { ids: [STROKE.id], copies: [] };
+      const second: LiveEditPaths = { ids: [STROKE.id], copies: [] };
+      h.presence.transformEdit(first, moveBy(1, 1));
+      h.presence.transformEdit(second, moveBy(1, 1));
+
+      assert.deepEqual(
+        h.take().map(({ type }) => type),
+        ['edit', 'transform', 'editEnd', 'edit'],
+      );
+      h.fire(SEND_INTERVAL);
+      assert.deepEqual(
+        h.take().map(({ type }) => type),
+        ['transform'],
+      );
+    });
+
+    test('an erase sends its sweep’s new points, batched, with its scale', function (assert) {
+      h.presence.eraseEdit({ x: 1, y: 1 }, 0.5);
+      h.presence.eraseEdit({ x: 2, y: 2.005 }, 0.5);
+      h.presence.eraseEdit({ x: 3, y: 3 }, 0.5);
+      assert.deepEqual(h.take(), [
+        { type: 'erase', scale: 0.5, points: [1, 1] },
+      ]);
+
+      h.fire(SEND_INTERVAL);
+      assert.deepEqual(h.take(), [
+        { type: 'erase', scale: 0.5, points: [2, 2.01, 3, 3] },
+      ]);
+
+      h.presence.eraseEdit({ x: 4, y: 4 }, 0.5);
+      h.presence.endEdit(false);
+      assert.deepEqual(h.take(), [
+        { type: 'erase', scale: 0.5, points: [4, 4] },
+        { type: 'editEnd', cancelled: false },
+      ]);
+
+      h.presence.eraseEdit({ x: 1, y: 1 }, 0);
+      h.presence.eraseEdit({ x: 1e8, y: 1 }, 0.5);
+      h.presence.endEdit(true);
+      assert.deepEqual(h.take(), [], 'nothing out of range');
+    });
+
+    test('nothing of an edit is queued while the socket is closed', function (assert) {
+      h.isOpen = false;
+      const paths: LiveEditPaths = { ids: [STROKE.id], copies: [] };
+      h.presence.transformEdit(paths, moveBy(1, 1));
+      h.isOpen = true;
+      h.presence.transformEdit(paths, moveBy(2, 2));
+      h.fire(SEND_INTERVAL);
+      h.presence.endEdit(false);
+      assert.deepEqual(h.take(), [], 'its paths were never named');
+
+      h.isOpen = false;
+      h.presence.eraseEdit({ x: 1, y: 1 }, 1);
+      h.isOpen = true;
+      h.fire(SEND_INTERVAL);
+      h.presence.endEdit(false);
+      assert.deepEqual(h.take(), []);
+    });
+  });
+
   module('showing the others', function () {
     test('welcome, hello and bye make the roster', function (assert) {
       h.receive({ type: 'welcome', peers: [ALICE] });
@@ -533,6 +701,95 @@ module('Unit | Utility | presence', function (hooks) {
     });
   });
 
+  module('showing others’ edits', function (hooks) {
+    hooks.beforeEach(function () {
+      h.receive({ type: 'welcome', peers: [ALICE, BOB] });
+    });
+
+    test('a transform shows once it has one, with every path named before it', function (assert) {
+      h.receive({ type: 'edit', from: ALICE.id, ids: [STROKE.id], copies: [] });
+      h.receive({
+        type: 'edit',
+        from: ALICE.id,
+        ids: [OTHER_STROKE],
+        copies: [],
+      });
+      assert.deepEqual(h.presence.edits, [], 'not yet');
+
+      h.receive({ type: 'transform', from: ALICE.id, matrix: moveBy(5, 6) });
+      const [edit] = h.presence.edits;
+      if (edit?.kind !== 'transform') throw new Error('Expected a transform');
+      assert.deepEqual(edit.ids, [STROKE.id, OTHER_STROKE]);
+      assert.deepEqual(edit.matrix, moveBy(5, 6));
+
+      h.receive({ type: 'transform', from: BOB.id, matrix: moveBy(1, 1) });
+      assert.strictEqual(h.presence.edits.length, 1, 'not without its paths');
+    });
+
+    test('an edit goes as it is cancelled, or its sender leaves, and stays once saved', function (assert) {
+      h.receive({ type: 'edit', from: ALICE.id, ids: [STROKE.id], copies: [] });
+      h.receive({ type: 'transform', from: ALICE.id, matrix: moveBy(5, 6) });
+      h.receive({ type: 'editEnd', from: ALICE.id, cancelled: true });
+      assert.deepEqual(h.presence.edits, [], 'cancelled');
+
+      h.receive({ type: 'erase', from: BOB.id, scale: 0.5, points: [1, 1] });
+      h.receive({ type: 'erase', from: BOB.id, scale: 0.5, points: [2, 2] });
+      h.receive({ type: 'editEnd', from: BOB.id, cancelled: false });
+      assert.deepEqual(
+        h.presence.edits.map((edit) => edit.kind === 'erase' && edit.points),
+        [[1, 1, 2, 2]],
+        'saved',
+      );
+
+      h.receive({ type: 'erase', from: BOB.id, scale: 0.5, points: [9, 9] });
+      assert.strictEqual(h.presence.edits.length, 2, 'and another after it');
+
+      h.receive({ type: 'bye', from: BOB.id });
+      assert.deepEqual(h.presence.edits, [], 'left');
+    });
+
+    test('an edit left unended gives way to its sender’s next', function (assert) {
+      h.receive({ type: 'edit', from: ALICE.id, ids: [STROKE.id], copies: [] });
+      h.receive({ type: 'transform', from: ALICE.id, matrix: moveBy(5, 6) });
+      h.receive({ type: 'erase', from: ALICE.id, scale: 1, points: [1, 1] });
+
+      assert.deepEqual(
+        h.presence.edits.map(({ kind }) => kind),
+        ['erase'],
+      );
+    });
+
+    test('its paths, as each is drawn as stored, are no longer previewed', function (assert) {
+      h.receive({
+        type: 'edit',
+        from: ALICE.id,
+        ids: [STROKE.id, OTHER_STROKE],
+        copies: [],
+      });
+      h.receive({ type: 'transform', from: ALICE.id, matrix: moveBy(5, 6) });
+      h.presence.landed(STROKE.id);
+      h.presence.landed(COPY);
+
+      assert.deepEqual([...(h.presence.edits[0]?.landed ?? [])], [STROKE.id]);
+    });
+
+    test('edits are swept once quiet, and forgotten as the socket closes', function (assert) {
+      h.receive({ type: 'edit', from: ALICE.id, ids: [STROKE.id], copies: [] });
+      h.receive({ type: 'transform', from: ALICE.id, matrix: moveBy(5, 6) });
+      h.fire(SWEEP_INTERVAL);
+      assert.strictEqual(h.presence.edits.length, 1);
+      h.fire(SWEEP_INTERVAL);
+      assert.deepEqual(h.presence.edits, [], 'quiet');
+
+      h.receive({ type: 'transform', from: ALICE.id, matrix: moveBy(1, 1) });
+      assert.deepEqual(h.presence.edits, [], 'and done with');
+
+      h.receive({ type: 'erase', from: ALICE.id, scale: 1, points: [1, 1] });
+      h.presence.reset();
+      assert.deepEqual(h.presence.edits, []);
+    });
+  });
+
   test('it reads only well-formed peer messages', function (assert) {
     const { id: pathId, strokeColor, strokeWidth } = STROKE;
     const valid: Record<string, unknown>[] = [
@@ -553,6 +810,11 @@ module('Unit | Utility | presence', function (hooks) {
         points: [1, 2],
       },
       { type: 'strokeEnd', from: 'a', pathId, cancelled: false },
+      { type: 'edit', from: 'a', ids: [pathId], copies: [] },
+      { type: 'edit', from: 'a', ids: [pathId], copies: [COPY] },
+      { type: 'transform', from: 'a', matrix: [1, 0, 0, 1, 2, 3] },
+      { type: 'erase', from: 'a', scale: 0.5, points: [1, 2] },
+      { type: 'editEnd', from: 'a', cancelled: true },
     ];
     for (const message of valid) {
       assert.notStrictEqual(
@@ -610,6 +872,16 @@ module('Unit | Utility | presence', function (hooks) {
       },
       { type: 'stroke', from: 'a', strokeColor, strokeWidth, points: [1, 2] },
       { type: 'strokeEnd', from: 'a', pathId, cancelled: 'no' },
+      { type: 'edit', from: 'a', ids: [], copies: [] },
+      { type: 'edit', from: 'a', ids: ['x'], copies: [] },
+      { type: 'edit', from: 'a', ids: [pathId, pathId], copies: [] },
+      { type: 'edit', from: 'a', ids: [pathId], copies: [COPY, pathId] },
+      { type: 'edit', from: 'a', ids: uuids(MAX_EDIT_PATHS + 1), copies: [] },
+      { type: 'transform', from: 'a', matrix: [1, 0, 0, 1, 2] },
+      { type: 'transform', from: 'a', matrix: [1, 0, 0, 1, 2, 1e8] },
+      { type: 'erase', from: 'a', scale: 0, points: [1, 2] },
+      { type: 'erase', from: 'a', scale: 0.5, points: [1] },
+      { type: 'editEnd', from: 'a' },
     ];
     for (const message of invalid) {
       assert.strictEqual(

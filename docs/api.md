@@ -367,7 +367,7 @@ A message is sent only after its write is stored, so the GET always sees it. Mes
 
 ### Presence
 
-The same socket carries who's on the board, where their pointers are, and their strokes while they're being drawn. None of it is stored, replayed or queued: it's relayed to the board's other sockets as it comes, and lost to any socket that's closed.
+The same socket carries who's on the board, where their pointers are, their strokes while they're being drawn, and their moves, scales, rotations, Alt-drag copies and erases while they're being made. None of it is stored, replayed or queued: it's relayed to the board's other sockets as it comes, and lost to any socket that's closed.
 
 **Client messages** are JSON text frames, each an object with `"v":1`, a `type`, and exactly that type's fields. Coordinates are in drawing units, like path data.
 
@@ -378,6 +378,10 @@ The same socket carries who's on the board, where their pointers are, and their 
 | `{"v":1,"type":"cursorGone"}` | Its pointer left the canvas, or the tab was hidden or blurred |
 | `{"v":1,"type":"stroke","pathId":"<uuid>","strokeColor":"text-foreground","strokeWidth":4,"points":[100,100,110,104]}` | New points of a marker stroke being drawn, as `x, y` pairs, raw (unsmoothed). Only the points since the last `stroke`; the first starts the stroke. `pathId` is the ID its path will be created with. |
 | `{"v":1,"type":"strokeEnd","pathId":"<uuid>","cancelled":false}` | The stroke ended: saved (its path is being created), or `cancelled` (taken off, never saved) |
+| `{"v":1,"type":"edit","ids":["<uuid>",…],"copies":[]}` | Paths this client is moving, scaling or rotating. For an Alt-drag, `copies` holds the ID each copy will be created with, in the order of `ids`; otherwise it's empty. The first `edit` after none, or after an `editEnd`, starts an edit; more before its first `transform` add to it, so a selection of more than 40 paths is named in several, sent together. |
+| `{"v":1,"type":"transform","matrix":[1,0,0,1,30,40]}` | Where the edit's paths are: one affine transform `[a,b,c,d,e,f]`, as in SVG, from their stored data. For an Alt-drag it places the copies; the originals stay put. |
+| `{"v":1,"type":"erase","scale":0.5,"points":[200,50,200,150]}` | New points of an eraser's sweep, as for `stroke`. The first starts the edit, a spot where it was pressed. `scale` is the sender's screen pixels per drawing unit, as the eraser's reach (8 px) and its sampling are on screen. |
+| `{"v":1,"type":"editEnd","cancelled":false}` | The edit ended: saved (its writes follow), or `cancelled` (put back, or nothing changed, so nothing is written) |
 
 **Validation** is strict. A frame is valid only if all of these hold, and is otherwise refused as below:
 
@@ -385,12 +389,16 @@ The same socket carries who's on the board, where their pointers are, and their 
 | --- | --- |
 | The frame | Text (binary closes with `1003`), at most 4096 bytes (more closes with `1009`), a JSON object |
 | `v` | `1` |
-| `type` | One of the five above, with exactly its fields: no more, no fewer |
+| `type` | One of the nine above, with exactly its fields: no more, no fewer |
 | `name` | A string of 1 to 40 characters, with no control characters and no space at either end |
 | `color` | `#rrggbb`, lowercase hex |
 | `x`, `y`, each of `points` | A finite number of at most 9,999,999.99 either way |
 | `points` | An array of 1 to 128 `x, y` pairs (2 to 256 numbers) |
 | `pathId` | A lowercase UUID |
+| `ids` | An array of 1 to 40 distinct lowercase UUIDs |
+| `copies` | Empty, or an array of as many distinct lowercase UUIDs as `ids`, none of them in `ids` |
+| `matrix` | An array of 6 numbers, each as for `x` |
+| `scale` | A number from 0.001 to 1000 |
 | `strokeColor`, `strokeWidth` | As for a path (§2) |
 | `cancelled` | `true` or `false` |
 
@@ -402,12 +410,12 @@ A socket's first message must be `hello`, and it must say it only once. Anything
 | --- | --- | --- |
 | `{"type":"welcome","peers":[{"from":"<id>","name":"…","color":"…"}]}` | The sender of a `hello`, at once | Who else is on the board, in the order they came. Replaces whatever the client knew. |
 | `{"type":"hello","from":"<id>","name":"…","color":"…"}` | Everyone else | Someone joined |
-| `{"type":"bye","from":"<id>"}` | Everyone else | Someone who said `hello` left: closed, dropped, or timed out. Their cursor and strokes are gone with them. |
-| `{"type":"cursor","from":"<id>","x":…,"y":…}`, `{"type":"cursorGone","from":"<id>"}`, `{"type":"stroke","from":"<id>",…}`, `{"type":"strokeEnd","from":"<id>",…}` | Everyone else | As the client message, with `from` |
+| `{"type":"bye","from":"<id>"}` | Everyone else | Someone who said `hello` left: closed, dropped, or timed out. Their cursor, strokes and edits are gone with them. |
+| `{"type":"cursor","from":"<id>","x":…,"y":…}`, and `cursorGone`, `stroke`, `strokeEnd`, `edit`, `transform`, `erase` and `editEnd` likewise | Everyone else | As the client message, with `from` |
 
 Connection IDs are made up per connection, so two tabs, even with the same client ID, are two people, and a reconnect is someone new.
 
-**Backpressure.** Presence never gets a socket dropped. `cursor`, `cursorGone`, `stroke` and `strokeEnd` are skipped for any socket more than 64 KiB behind, so only change messages count towards the 256 KiB limit. `welcome`, `hello` and `bye` are always sent, as each comes once per connection.
+**Backpressure.** Presence never gets a socket dropped. Everything but `welcome`, `hello` and `bye` is skipped for any socket more than 64 KiB behind, so only change messages count towards the 256 KiB limit. `welcome`, `hello` and `bye` are always sent, as each comes once per connection.
 
 **Client rules**
 
@@ -416,6 +424,10 @@ Connection IDs are made up per connection, so two tabs, even with the same clien
 - **Reconnecting** says `hello` again, and the `welcome` gives a fresh roster. As the socket closes, the client forgets everyone else, and their cursors and strokes.
 - **Showing.** Others' cursors are drawn at a constant size on screen, with their names in their colors; their strokes, as previews. Neither is part of the drawing: never selected, hit, erased, undone or exported. A cursor or preview that hasn't changed for 5 to 10 s is taken off.
 - **Handoff.** A saved stroke's preview stays until its path, read through the usual change message, is drawn, and goes in the same update, so it's never shown twice or not at all. A `stroke` for a path that's already drawn is ignored, so it doesn't matter which arrives first.
+- **Sending edits.** A move, scale or rotate names its paths in `edit`s as it first moves them, then sends its `transform`, spaced out with the cursor and only when it changes (scale and turn to the millionth, shift to the hundredth). One of more than 400 paths isn't sent at all, nor one whose `edit`s couldn't all be sent: the others see only the result, as it's saved. An erase sends its sweep like a stroke's points. `editEnd` comes just before the edit's writes, with whatever was pending first, unless it's cancelled. A click that changes nothing sends nothing.
+- **Showing edits.** Others' edits are drawn over the canvas in place of the paths they change: each changed path is made transparent and is out of reach where it's stored: a click there passes to whatever is beneath it, and the marquee, Select all and this tab's eraser all skip it. It's still exported as stored. Its edit is drawn apart from the drawing, as stroke previews are, and can't be clicked either. Once the edit ends, however it ends, the path can be reached again at once. A transform is applied to each path's data as drawn here; an Alt-drag's copies are drawn by their new IDs, the originals left be. An erase is replayed over the drawn paths at the sender's scale, with the same geometry, so it cuts what it cuts for the sender: pieces where a path is cut, nothing where it's erased whole.
+- **Edits' handoff.** An edit shows until it's cancelled, its sender leaves, the socket closes, or 5 to 10 s pass with no message about it. Once saved, it shows path by path until each path is drawn or removed through the usual change flow, then that path shows as stored. Any real change to a path does that, mid-edit or after, even one that puts it back, such as an undo, or one by someone else, such as a nudge or a delete: a real change always wins, and later messages of that edit leave the path be. So it doesn't matter whether the change or the rest of the edit arrives first, and no preview outlives what's stored. A copy that's already drawn isn't drawn again.
+- **Conflicts.** This tab's own gesture always shows over others' edits: the paths it's moving, scaling or rotating, and the paths its eraser can reach, which are those that weren't hidden when it started. Others' edits of those paths show again once the gesture ends, from the data it left. Changes read from the API wait for the gesture, as ever. A path this tab had selected when someone else's edit of it began stays selected, and stays within reach where it's stored, where its outline still frames it: a click there grabs it, and this tab's drag wins. Select all keeps it, but adds no other hidden path. Once it's deselected, it's out of reach until the edit ends. A selection keeps framing the stored path while someone else's edit of it shows elsewhere, until their change lands. Where two others edit one path, the later edit shows.
 
 ## 7. How the editor uses the API
 
@@ -430,10 +442,11 @@ Connection IDs are made up per connection, so two tabs, even with the same clien
 | Move the pointer over the canvas | None; `cursor` messages on the socket, and `cursorGone` as it leaves (§6, *Presence*) |
 | Change color / width with a selection | One `PATCH` per selected path whose value differs: `{strokeColor}` / `{strokeWidth}` |
 | Change color / width with no selection | None; it sets the next stroke's style |
-| Move, scale or rotate a selection | On release, one `PATCH {d}` per path whose `d` changed; none if nothing moved |
+| Move, scale or rotate a selection | While dragging, `edit` then `transform` messages on the socket (§6, *Presence*). On release, `editEnd`, then one `PATCH {d}` per path whose `d` changed; none if nothing moved, and the `editEnd` is cancelled |
+| Alt-drag a selection | While dragging, `edit` (with the copies' new IDs) then `transform` messages. On release, `editEnd`, then one `POST /api/paths` per copy |
 | Delete a selection | One `DELETE` per path |
 | Select, deselect, marquee, choose a tool | None |
-| *(not built now)* Erase | `PATCH {d}` if ink is left, else `DELETE`. ember-notes keeps the pieces as subpaths of the **same** path, so erasing never creates one. |
+| Erase | While dragging, `erase` messages with the sweep (§6, *Presence*). On release, `editEnd`, then per path erased, `PATCH {d}` if ink is left, else `DELETE`. As in ember-notes, the pieces stay subpaths of the **same** path, so erasing never creates one. |
 | Undo/redo | Of a create: `DELETE` / `POST` with the same `id`. Of a delete: `POST` with the same `id` (goes on top) / `DELETE`. Of an edit: `PATCH` with the earlier or later values, one per path, only for the fields that differ. |
 
 **Ordering.** One first-in-first-out queue, one request in flight at a time, for all path writes. That alone gives correct order per path (a create always lands before its edits) and correct z-order. No debouncing or coalescing is needed.

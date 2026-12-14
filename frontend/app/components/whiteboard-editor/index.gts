@@ -83,6 +83,8 @@ import {
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/export';
 import { randomUuid } from 'whiteboard-frontend/utils/uuid';
 import type {
+  EditPreview,
+  LiveEditPaths,
   LiveStroke,
   RemoteCursor,
   StrokePreview,
@@ -459,6 +461,10 @@ interface TransformBase {
    * applies at once, without a move.
    */
   last: ScreenPoint;
+  /**
+   * Its paths, once reported live (see `reportTransform`).
+   */
+  live?: LiveEditPaths;
 }
 
 /**
@@ -515,6 +521,10 @@ interface MoveDrag {
    * Once the copies are made, the paths they copy, which stay put.
    */
   originals?: SVGPathElement[];
+  /**
+   * Its paths, once reported live (see `reportTransform`).
+   */
+  live?: LiveEditPaths;
 }
 
 /**
@@ -546,6 +556,93 @@ interface EraseDrag {
   tool: 'eraser';
   last: Point;
   items: EraseItem[];
+}
+
+/**
+ * Someone else's erase, replayed here over the drawn paths
+ * (see `renderEdits`):  how many of its points have been swept, and each path
+ * as it erases it, from that path's data as it was when first swept,
+ * so a path whose data changes since is swept again from the start.
+ */
+interface EraseReplay {
+  swept: number;
+  items: Map<SVGPathElement, EraseItem>;
+}
+
+/**
+ * @param path - a drawn path
+ * @returns whether it's hidden for someone else's edit (see `renderEdits`)
+ */
+function isPreviewed(path: SVGPathElement): boolean {
+  return path.hasAttribute('data-previewed');
+}
+
+/**
+ * @param path - a drawn path
+ * @returns it, for the eraser, nothing erased yet
+ */
+function eraseItem(path: SVGPathElement): EraseItem {
+  const original = dataOf(path);
+  const shape = parseShape(original);
+  return {
+    path,
+    original,
+    shape,
+    width: Number(path.getAttribute('stroke-width')),
+    bounds: pathBounds(shape),
+    erased: false,
+  };
+}
+
+/**
+ * Sweeps the eraser over the paths from one point to the next, as `eraseTo`
+ * describes, changing only the items, not the paths they're of.
+ *
+ * @param items - the paths it may reach
+ * @param last - where it swept from, in drawing coordinates
+ * @param point - where it sweeps to, in drawing coordinates
+ * @param toScreen - from drawing coordinates to the screen's, whose scale
+ *                   sets the eraser's reach
+ * @param to - `point` on screen, if known exactly
+ * @returns each item it changed, with its new data
+ */
+function sweepEraser(
+  items: readonly EraseItem[],
+  last: Point,
+  point: Point,
+  toScreen: AffineMatrix,
+  to: Point = applyMatrix(toScreen, point),
+): { item: EraseItem; data: string }[] {
+  const scale = toScreen.a;
+  const from = applyMatrix(toScreen, last);
+  // In drawing units, for the paths' bounds.
+  const sweep = inflateRect(
+    rectFromPoints(last, point),
+    (ERASER_RADIUS_PX + 1) / scale,
+  );
+  const swept = rectFromPoints(from, to);
+  const changed = [];
+  for (const item of items) {
+    const { bounds, width } = item;
+    if (!bounds || !rectsIntersect(inflateRect(bounds, width / 2), sweep)) {
+      continue;
+    }
+    const reach = ERASER_RADIUS_PX + (width * scale) / 2;
+    const shape = eraseShape(
+      item.shape,
+      toScreen,
+      (spot) => distanceToSegment(spot, from, to) <= reach,
+      inflateRect(swept, reach + 1),
+    );
+    if (shape === item.shape) continue;
+    const data = formatShape(shape);
+    if (shape.length > 0 && !isPathData(data)) continue;
+    item.shape = shape;
+    item.bounds = shape.length > 0 ? pathBounds(shape) : undefined;
+    item.erased = true;
+    changed.push({ item, data });
+  }
+  return changed;
 }
 
 /**
@@ -992,6 +1089,28 @@ interface Signature {
      * Others' strokes as they're drawn, over the canvas.
      */
     previews?: readonly StrokePreview[];
+    /**
+     * Called as a move, scale or rotate moves its paths, with them, the same
+     * object throughout the gesture, and the transform from their data as
+     * it started.  An Alt-drag's are its copies' (see `LiveEditPaths`).
+     */
+    onLiveTransform?: (paths: LiveEditPaths, matrix: AffineMatrix) => void;
+    /**
+     * Called as the eraser sweeps, with where to, in drawing coordinates,
+     * and screen pixels per drawing unit, as its reach is on screen.
+     */
+    onLiveErase?: (point: Point, scale: number) => void;
+    /**
+     * Called as a move, scale, rotate or erase ends:  saved, just before its
+     * edits are reported, or cancelled, as by Escape, or as it
+     * changed nothing.
+     */
+    onLiveEditEnd?: (cancelled: boolean) => void;
+    /**
+     * Others' edits as they happen, drawn over the canvas in place of
+     * the paths they change (see `renderEdits`).
+     */
+    edits?: readonly EditPreview[];
   };
   Blocks: {
     /**
@@ -1066,6 +1185,14 @@ interface Signature {
  * What this tab's pointer and marker do is reported for the others as it
  * happens (`@onCursor`, `@onLiveStroke` and `@onLiveStrokeEnd`).
  *
+ * So are its moves, scales, rotates, Alt-drags and erases
+ * (`@onLiveTransform`, `@onLiveErase` and `@onLiveEditEnd`), and others' are
+ * drawn over the canvas (`@edits`) in place of the paths they change,
+ * which are made transparent, and can't be clicked, marqueed, erased or
+ * selected with all until the edit ends, unless they're selected already
+ * (see `canHit`), but are otherwise left as stored, and exported so
+ * (see `renderEdits`).  This tab's own gesture always shows over them.
+ *
  * The live SVG element is the source of truth, edited in place so strokes
  * needn't re-render on every move; tracked state is only for the UI around it.
  */
@@ -1095,6 +1222,34 @@ export default class WhiteboardEditor extends Component<Signature> {
    * Drawing units per screen pixel, for others' pointers (see `measure`).
    */
   @tracked pixel = 1;
+
+  /**
+   * Where others' edits are drawn, once it's there (see `showEdits`).
+   */
+  private editLayer?: SVGGElement;
+
+  /**
+   * `@edits`, as last drawn, untracked, so redrawing them as the drawing
+   * changes, even from a modifier such as `mount`, doesn't make that
+   * depend on them.
+   */
+  private lastEdits: readonly EditPreview[] = [];
+
+  /**
+   * Others' edits' paths, drawn in the edit layer, by ID.
+   */
+  private editElements = new Map<string, SVGPathElement>();
+
+  /**
+   * Others' erases, replayed here, by their keys.
+   */
+  private eraseReplays = new Map<number, EraseReplay>();
+
+  /**
+   * Each drawn path's shape, as last parsed for others' edits,
+   * with the data it's of.
+   */
+  private shapes = new WeakMap<SVGPathElement, { d: string; shape: Shape }>();
 
   /**
    * For the grabbing cursor.
@@ -1202,6 +1357,7 @@ export default class WhiteboardEditor extends Component<Signature> {
     if (!samePaths(this.previous, selections)) this.boxAngle = 0;
     this.previous = selections;
     this.selected = selections;
+    this.syncHittable();
   }
 
   /**
@@ -1382,6 +1538,12 @@ export default class WhiteboardEditor extends Component<Signature> {
     const gesture = this.gesture;
     if (gesture?.tool === 'marker') {
       this.args.onLiveStrokeEnd?.(gesture.drawn.id, true);
+    } else if (
+      gesture &&
+      gesture.tool !== 'pan' &&
+      gesture.tool !== 'marquee'
+    ) {
+      this.args.onLiveEditEnd?.(true);
     }
     this.gesture = undefined;
     this.marquee = null;
@@ -1390,6 +1552,7 @@ export default class WhiteboardEditor extends Component<Signature> {
     this.undone = [];
     svg.replaceChildren(...paths.map(createPath));
     this.countPaths();
+    this.renderEdits();
   });
 
   /**
@@ -1415,6 +1578,18 @@ export default class WhiteboardEditor extends Component<Signature> {
   });
 
   /**
+   * Draws others' edits as they change (see `renderEdits`),
+   * into the layer it's on.
+   */
+  showEdits = modifier(
+    (layer: SVGGElement, [edits]: [readonly EditPreview[] | undefined]) => {
+      this.editLayer = layer;
+      this.lastEdits = edits ?? [];
+      this.renderEdits();
+    },
+  );
+
+  /**
    * Hands the parent `remotePaths` once the drawing is there.
    */
   ready = modifier(
@@ -1435,6 +1610,7 @@ export default class WhiteboardEditor extends Component<Signature> {
       this.draw(path, this.drawnPaths());
       this.countPaths();
       this.refreshSelection();
+      this.renderEdits();
     },
     /**
      * @param id - the path's
@@ -1443,6 +1619,7 @@ export default class WhiteboardEditor extends Component<Signature> {
       this.drawnPaths().get(id)?.remove();
       this.countPaths();
       this.refreshSelection();
+      this.renderEdits();
     },
     /**
      * @param id - the path's
@@ -1467,6 +1644,7 @@ export default class WhiteboardEditor extends Component<Signature> {
       }
       this.countPaths();
       this.refreshSelection();
+      this.renderEdits();
     },
   };
 
@@ -1642,6 +1820,7 @@ export default class WhiteboardEditor extends Component<Signature> {
       for (const { path, original, erased } of gesture.items) {
         if (erased) path.setAttribute('d', original);
       }
+      this.args.onLiveEditEnd?.(true);
     } else if (gesture.tool === 'pan') {
       this.viewBox = gesture.start;
     } else if (gesture.tool === 'marquee') {
@@ -1649,6 +1828,7 @@ export default class WhiteboardEditor extends Component<Signature> {
       this.selections = gesture.base;
       this.showStyleOf(this.selections);
     } else if (gesture.tool === 'move' && gesture.originals) {
+      this.args.onLiveEditEnd?.(true);
       // The box framed the copies as it did the originals (see `startCopies`).
       const angle = this.boxAngle;
       for (const { path } of gesture.items) path.remove();
@@ -1656,12 +1836,14 @@ export default class WhiteboardEditor extends Component<Signature> {
       this.selections = gesture.originals.map(selectPath);
       this.boxAngle = angle;
     } else {
+      this.args.onLiveEditEnd?.(true);
       for (const { path, original } of gesture.items) {
         path.setAttribute('d', original);
       }
       this.selections = gesture.items.map(({ path }) => selectPath(path));
       if ('box' in gesture) this.boxAngle = gesture.box.angle;
     }
+    this.renderEdits();
   }
 
   /**
@@ -1837,12 +2019,15 @@ export default class WhiteboardEditor extends Component<Signature> {
 
   /**
    * Selects every path, as a marquee around them all would.  Mid-drag it does
-   * nothing, like undo.
+   * nothing, like undo.  Paths hidden for others' edits are skipped,
+   * unless they're selected already (see `canHit`).
    */
   @action
   selectAll(): void {
     if (this.gesture) return;
-    const all = [...this.drawing.querySelectorAll('path')];
+    const all = [...this.drawing.querySelectorAll('path')].filter((path) =>
+      this.canHit(path),
+    );
     if (all.length > 0) this.selectAs(all);
   }
 
@@ -2025,6 +2210,7 @@ export default class WhiteboardEditor extends Component<Signature> {
     if (changes.length === 0) return;
     this.done = [...this.done, { changes, angles }].slice(-HISTORY_DEPTH);
     this.undone = [];
+    this.renderEdits();
   }
 
   /**
@@ -2064,6 +2250,272 @@ export default class WhiteboardEditor extends Component<Signature> {
       selections.every(({ path }) => ids.has(idOf(path)));
     if (step.angles && sameItems) this.boxAngle = step.angles[side];
     this.showStyleOf(selections);
+    this.renderEdits();
+  }
+
+  /**
+   * A path hidden for someone else's edit can't be clicked, marqueed,
+   * erased or selected with all, as it isn't seen there, unless it's selected
+   * already:  then its outline shows where it's stored, so it can be grabbed
+   * there, and dragged, as before the edit started.
+   *
+   * @param path - a drawn path
+   * @returns whether a click can hit it
+   */
+  private canHit(path: SVGPathElement): boolean {
+    return (
+      !isPreviewed(path) ||
+      this.previous.some((selection) => selection.path === path)
+    );
+  }
+
+  /**
+   * Keeps the browser's hit-testing in step with `canHit`, so a click on
+   * a hidden path falls through to what's beneath.
+   */
+  private syncHittable(): void {
+    const svg = this.svg;
+    if (!svg) return;
+    for (const path of svg.querySelectorAll<SVGPathElement>(
+      'path[data-previewed]',
+    )) {
+      if (this.canHit(path)) path.removeAttribute('pointer-events');
+      else path.setAttribute('pointer-events', 'none');
+    }
+  }
+
+  /**
+   * The browser already skips paths that can't be hit (see `syncHittable`);
+   * this checks again, for an event sent to one anyway, and then
+   * looks beneath it.
+   *
+   * @param event - a press
+   * @param svg - the drawing
+   * @returns the drawn path it hits, if any
+   */
+  private pathAt(
+    event: PointerEvent,
+    svg: SVGSVGElement,
+  ): SVGPathElement | undefined {
+    /**
+     * @param element - anything
+     * @returns whether it's a drawn path a click can hit
+     */
+    const hits = (element: unknown): element is SVGPathElement =>
+      element instanceof SVGPathElement &&
+      svg.contains(element) &&
+      this.canHit(element);
+    const { target, clientX, clientY } = event;
+    if (hits(target)) return target;
+    if (!(target instanceof SVGPathElement && svg.contains(target))) {
+      return undefined;
+    }
+    return document.elementsFromPoint(clientX, clientY).find(hits);
+  }
+
+  /**
+   * Reports where a move, scale or rotate has taken its paths, naming them
+   * once for the whole gesture.
+   *
+   * @param gesture - the move, scale or rotate
+   * @param matrix - from its paths' data as it started
+   */
+  private reportTransform(
+    gesture: MoveDrag | ScaleDrag | RotateDrag,
+    matrix: AffineMatrix,
+  ): void {
+    const report = this.args.onLiveTransform;
+    if (!report) return;
+    const ids = gesture.items.map(({ path }) => idOf(path));
+    gesture.live ??=
+      gesture.tool === 'move' && gesture.originals
+        ? { ids: gesture.originals.map(idOf), copies: ids }
+        : { ids, copies: [] };
+    report(gesture.live, matrix);
+  }
+
+  /**
+   * Others' edits never show over this tab's own:  the paths it's moving,
+   * scaling or rotating, or that its eraser may reach (those not hidden for
+   * others' edits as it started).  An Alt-drag's originals stay put,
+   * so they're not its own.
+   *
+   * @returns the paths this tab's gesture is changing
+   */
+  private ownPaths(): Set<SVGPathElement> {
+    const gesture = this.gesture;
+    if (
+      gesture?.tool === 'move' ||
+      gesture?.tool === 'scale' ||
+      gesture?.tool === 'rotate' ||
+      gesture?.tool === 'eraser'
+    ) {
+      return new Set(gesture.items.map(({ path }) => path));
+    }
+    return new Set();
+  }
+
+  /**
+   * @param path - a drawn path
+   * @returns its shape, parsed once for each data it has
+   */
+  private shapeOf(path: SVGPathElement): Shape {
+    const d = dataOf(path);
+    const cached = this.shapes.get(path);
+    if (cached?.d === d) return cached.shape;
+    const shape = parseShape(d);
+    this.shapes.set(path, { d, shape });
+    return shape;
+  }
+
+  /**
+   * Draws others' edits, as they are now, over the drawing:  each path they
+   * change hidden (made transparent, and out of reach, as `canHit` says,
+   * but still exported as stored), and drawn in the edit layer as they
+   * change it.  A transform maps each path's data as it's drawn here;
+   * an Alt-drag's copies are drawn by their new IDs, their originals left be.
+   * An erase is replayed over the drawn paths (see `replayErase`), so it cuts
+   * what it cuts for its sender.  A path drawn as stored since
+   * (see `EditPreview.landed`), or one this tab's gesture is changing
+   * (see `ownPaths`), shows as it is here; a copy already drawn isn't
+   * drawn again.  Where two edits change one path, the later shows.
+   *
+   * Nothing here is state:  it's redrawn from `@edits` and the drawing
+   * whenever either changes.
+   */
+  private renderEdits(): void {
+    const edits = this.lastEdits;
+    const layer = this.editLayer;
+    const svg = this.svg;
+    if (!layer || !svg) return;
+    const drawn = this.drawnPaths();
+    const own = this.ownPaths();
+    const shown = new Map<string, Path>();
+    const hidden = new Set<SVGPathElement>();
+    const keys = new Set<number>();
+    for (const edit of edits) {
+      keys.add(edit.key);
+      const { landed } = edit;
+      if (edit.kind === 'transform') {
+        const { copies, ids, matrix } = edit;
+        ids.forEach((id, index) => {
+          const path = drawn.get(id);
+          if (!path || own.has(path)) return;
+          const copy = copies[index];
+          const previewId = copy ?? id;
+          if (landed.has(previewId) || (copy && drawn.has(copy))) return;
+          const d = formatShape(mapNodes(this.shapeOf(path), matrix));
+          shown.set(previewId, { ...pathWith(path, d), id: previewId });
+          if (!copy) hidden.add(path);
+        });
+        continue;
+      }
+      for (const { path, shape } of this.replayErase(edit, drawn)) {
+        const id = idOf(path);
+        if (landed.has(id) || own.has(path)) continue;
+        hidden.add(path);
+        shown.delete(id);
+        if (shape.length > 0) {
+          shown.set(id, pathWith(path, formatShape(shape)));
+        }
+      }
+    }
+    for (const key of this.eraseReplays.keys()) {
+      if (!keys.has(key)) this.eraseReplays.delete(key);
+    }
+    for (const path of drawn.values()) {
+      if (hidden.has(path)) {
+        path.setAttribute('data-previewed', '');
+        path.setAttribute('opacity', '0');
+      } else if (isPreviewed(path)) {
+        path.removeAttribute('data-previewed');
+        path.removeAttribute('opacity');
+        path.removeAttribute('pointer-events');
+      }
+    }
+    this.syncHittable();
+    for (const [id, element] of this.editElements) {
+      if (shown.has(id)) continue;
+      element.remove();
+      this.editElements.delete(id);
+    }
+    for (const [id, path] of shown) {
+      let element = this.editElements.get(id);
+      if (element) {
+        element.setAttribute('d', path.d);
+        element.setAttribute('class', path.strokeColor);
+        element.setAttribute('stroke-width', String(path.strokeWidth));
+      } else {
+        element = createPath(path);
+        // Not a drawn path, so nothing looking for those finds it.
+        element.removeAttribute('data-id');
+        element.dataset['edit'] = id;
+        this.editElements.set(id, element);
+      }
+      // In order, as moving it to the end puts it on top.
+      layer.append(element);
+    }
+  }
+
+  /**
+   * Sweeps someone else's eraser over the drawn paths, from where it last got
+   * to, as their eraser does (see `sweepEraser`), at their scale.  A path new
+   * since, or whose data has changed, is swept from the start.
+   *
+   * @param edit - their erase
+   * @param drawn - every drawn path, by ID
+   * @returns the paths it has erased, with what's left of each
+   */
+  private replayErase(
+    edit: Extract<EditPreview, { kind: 'erase' }>,
+    drawn: Map<string, SVGPathElement>,
+  ): EraseItem[] {
+    let replay = this.eraseReplays.get(edit.key);
+    if (!replay) {
+      replay = { swept: 0, items: new Map() };
+      this.eraseReplays.set(edit.key, replay);
+    }
+    const { items } = replay;
+    const { points, scale } = edit;
+    const toScreen = { a: scale, b: 0, c: 0, d: scale, e: 0, f: 0 };
+    /**
+     * @param index - a point's
+     * @returns it
+     */
+    const pointAt = (index: number): Point => ({
+      x: points[index * 2] ?? 0,
+      y: points[index * 2 + 1] ?? 0,
+    });
+    /**
+     * Sweeps from one point to another, the first a spot.
+     *
+     * @param sweeping - the paths
+     * @param start - the first point's index
+     * @param end - past the last's
+     */
+    const sweep = (sweeping: EraseItem[], start: number, end: number) => {
+      for (let index = start; index < end; index++) {
+        const last = pointAt(Math.max(0, index - 1));
+        sweepEraser(sweeping, last, pointAt(index), toScreen);
+      }
+    };
+    const fresh: EraseItem[] = [];
+    const current = new Set(drawn.values());
+    for (const path of items.keys()) {
+      if (!current.has(path)) items.delete(path);
+    }
+    for (const path of current) {
+      const item = items.get(path);
+      if (item?.original === dataOf(path)) continue;
+      const replaced = eraseItem(path);
+      items.set(path, replaced);
+      fresh.push(replaced);
+    }
+    sweep(fresh, 0, replay.swept);
+    const count = points.length / 2;
+    sweep([...items.values()], replay.swept, count);
+    replay.swept = count;
+    return [...items.values()].filter(({ erased }) => erased);
   }
 
   /**
@@ -2210,9 +2662,9 @@ export default class WhiteboardEditor extends Component<Signature> {
       this.startTransform(event, hit);
       return;
     }
-    const { target } = event;
-    if (target instanceof SVGPathElement && svg.contains(target)) {
-      this.grab(event, svg, target);
+    const path = this.pathAt(event, svg);
+    if (path) {
+      this.grab(event, svg, path);
     } else {
       this.startMarquee(event, svg);
     }
@@ -2292,7 +2744,9 @@ export default class WhiteboardEditor extends Component<Signature> {
       MIN_SCALE_PX / screen.a,
     );
     gesture.last = { clientX: at.clientX, clientY: at.clientY };
-    this.selections = transform(items, scaleMatrix(box, corner, kx, ky));
+    const matrix = scaleMatrix(box, corner, kx, ky);
+    this.selections = transform(items, matrix);
+    this.reportTransform(gesture, matrix);
     this.dragCursor = {
       kind: 'scale',
       angle: cursorAngle(box, corner, kx, ky),
@@ -2317,7 +2771,9 @@ export default class WhiteboardEditor extends Component<Signature> {
       rotationBetween(box.center, from, point, ROTATE_CENTER_PX / screen.a) ??
       gesture.theta;
     const theta = snap ? snapAngle(gesture.theta) : gesture.theta;
-    this.selections = transform(items, rotationAbout(box.center, theta));
+    const matrix = rotationAbout(box.center, theta);
+    this.selections = transform(items, matrix);
+    this.reportTransform(gesture, matrix);
     this.boxAngle = normalizeAngle(box.angle + theta);
     this.dragCursor = {
       kind: 'rotate',
@@ -2419,7 +2875,9 @@ export default class WhiteboardEditor extends Component<Signature> {
    * @param originals - the paths they copy
    */
   private endCopies(gesture: MoveDrag, originals: SVGPathElement[]): void {
-    if (movedItems(gesture.items).length === 0) {
+    const moved = movedItems(gesture.items).length > 0;
+    this.args.onLiveEditEnd?.(!moved);
+    if (!moved) {
       for (const { path } of gesture.items) path.remove();
       this.countPaths();
       this.selections = originals.map(selectPath);
@@ -2449,6 +2907,7 @@ export default class WhiteboardEditor extends Component<Signature> {
     const candidates = [...svg.querySelectorAll('path')]
       .filter((path) => !base.some((selection) => selection.path === path))
       .map((path) => ({ selection: selectPath(path) }));
+    // Others' edits are checked as it moves, as they come and go meanwhile.
     this.gesture = {
       tool: 'marquee',
       press: pressAt(event),
@@ -2557,18 +3016,10 @@ export default class WhiteboardEditor extends Component<Signature> {
     const gesture: EraseDrag = {
       tool: 'eraser',
       last: toDrawing(event, screenMatrix(svg).inverse()),
-      items: [...svg.querySelectorAll('path')].map((path) => {
-        const original = dataOf(path);
-        const shape = parseShape(original);
-        return {
-          path,
-          original,
-          shape,
-          width: Number(path.getAttribute('stroke-width')),
-          bounds: pathBounds(shape),
-          erased: false,
-        };
-      }),
+      // Not those hidden for others' edits, which it can't be seen to touch.
+      items: [...svg.querySelectorAll('path')]
+        .filter((path) => !isPreviewed(path))
+        .map(eraseItem),
     };
     this.gesture = gesture;
     this.eraseTo(gesture, event);
@@ -2597,37 +3048,15 @@ export default class WhiteboardEditor extends Component<Signature> {
     // Plain, as a `DOMMatrix` is read through the DOM.
     const { a, b, c, d, e, f } = screen;
     const toScreen = { a, b, c, d, e, f };
-    const scale = screen.a;
-    const from = applyMatrix(toScreen, gesture.last);
-    const to = { x: at.clientX, y: at.clientY };
     const point = toDrawing(at, screen.inverse());
-    // In drawing units, for the paths' bounds.
-    const sweep = inflateRect(
-      rectFromPoints(gesture.last, point),
-      (ERASER_RADIUS_PX + 1) / scale,
-    );
+    const changed = sweepEraser(gesture.items, gesture.last, point, toScreen, {
+      x: at.clientX,
+      y: at.clientY,
+    });
     gesture.last = point;
-    const swept = rectFromPoints(from, to);
-    for (const item of gesture.items) {
-      const { bounds, width } = item;
-      if (!bounds || !rectsIntersect(inflateRect(bounds, width / 2), sweep)) {
-        continue;
-      }
-      const reach = ERASER_RADIUS_PX + (width * scale) / 2;
-      const shape = eraseShape(
-        item.shape,
-        toScreen,
-        (spot) => distanceToSegment(spot, from, to) <= reach,
-        inflateRect(swept, reach + 1),
-      );
-      if (shape === item.shape) continue;
-      const data = formatShape(shape);
-      if (shape.length > 0 && !isPathData(data)) continue;
-      item.shape = shape;
-      item.bounds = shape.length > 0 ? pathBounds(shape) : undefined;
-      item.erased = true;
-      item.path.setAttribute('d', data);
-    }
+    for (const { item, data } of changed) item.path.setAttribute('d', data);
+    // The sweep itself, so the others can replay it (see `renderEdits`).
+    this.args.onLiveErase?.(point, screen.a);
   }
 
   /**
@@ -2638,6 +3067,7 @@ export default class WhiteboardEditor extends Component<Signature> {
    * @param gesture - the erase
    */
   private endErase(gesture: EraseDrag): void {
+    this.args.onLiveEditEnd?.(!gesture.items.some(({ erased }) => erased));
     const changes = gesture.items
       .filter(({ erased }) => erased)
       .map(({ path, original, shape }): PathChange => {
@@ -2706,6 +3136,8 @@ export default class WhiteboardEditor extends Component<Signature> {
       canvas.focus({ preventScroll: true });
       this.startSelect(event, svg);
     }
+    // Others' edits of its paths give way to it.
+    this.renderEdits();
   }
 
   /**
@@ -2744,10 +3176,9 @@ export default class WhiteboardEditor extends Component<Signature> {
       if (gesture.copy && !gesture.originals) this.startCopies(gesture);
       const { inverse, items, origin } = gesture;
       const point = toDrawing(event, inverse);
-      this.selections = transform(
-        items,
-        translation(point.x - origin.x, point.y - origin.y),
-      );
+      const matrix = translation(point.x - origin.x, point.y - origin.y);
+      this.selections = transform(items, matrix);
+      this.reportTransform(gesture, matrix);
     } else if (gesture.tool === 'scale') {
       this.scaleTo(gesture, event, event.shiftKey);
     } else if (gesture.tool === 'rotate') {
@@ -2764,7 +3195,11 @@ export default class WhiteboardEditor extends Component<Signature> {
       this.selections = [
         ...base,
         ...candidates
-          .filter((candidate) => touchesMarquee(candidate, marquee, tolerance))
+          .filter(
+            (candidate) =>
+              !isPreviewed(candidate.selection.path) &&
+              touchesMarquee(candidate, marquee, tolerance),
+          )
           .map(({ selection }) => selection),
       ];
     }
@@ -2813,6 +3248,7 @@ export default class WhiteboardEditor extends Component<Signature> {
       this.endCopies(gesture, gesture.originals);
     } else if (gesture.tool !== 'pan') {
       const moved = movedItems(gesture.items);
+      this.args.onLiveEditEnd?.(moved.length === 0);
       // A turn back to the start undoes the pointer's drift, too.
       if (gesture.tool === 'rotate' && moved.length === 0) {
         this.boxAngle = gesture.box.angle;
@@ -2842,6 +3278,8 @@ export default class WhiteboardEditor extends Component<Signature> {
         },
       );
     }
+    // Others' edits of its paths show again.
+    this.renderEdits();
   }
 
   /**
@@ -3240,7 +3678,7 @@ export default class WhiteboardEditor extends Component<Signature> {
             </g>
           {{/if}}
         </svg>
-        {{! Others' pointers and strokes, over everything, and apart from
+        {{! Others' pointers, strokes and edits, over everything, and apart from
             the drawing and overlay, so they're never selected, hit or
             exported.  Shares the drawing's box and viewBox, so it lines up. }}
         <svg
@@ -3251,6 +3689,8 @@ export default class WhiteboardEditor extends Component<Signature> {
           viewBox={{this.viewBoxAttribute}}
           {{this.measure}}
         >
+          {{! Others' edits, drawn imperatively (see `renderEdits`). }}
+          <g data-edits {{this.showEdits @edits}}></g>
           {{#each @previews key="id" as |preview|}}
             <path
               d={{preview.d}}
