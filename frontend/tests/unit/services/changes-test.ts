@@ -1,6 +1,11 @@
 import { module, test } from 'qunit';
 import { setupTest } from 'whiteboard-frontend/tests/helpers';
-import { setupChanges } from 'whiteboard-frontend/tests/helpers/changes';
+import {
+  ALICE,
+  BOB,
+  setupChanges,
+  TEST_IDENTITY,
+} from 'whiteboard-frontend/tests/helpers/changes';
 import {
   changesUrl,
   GONE,
@@ -10,6 +15,7 @@ import {
   type Changes,
 } from 'whiteboard-frontend/services/changes';
 import { RETRY_DELAYS } from 'whiteboard-frontend/services/path-queue';
+import { SEND_INTERVAL } from 'whiteboard-frontend/utils/presence';
 import { CLIENT_ID } from 'whiteboard-frontend/utils/client-id';
 
 /**
@@ -103,9 +109,80 @@ module('Unit | Service | changes', function (hooks) {
       id: 'a',
       deleted: true,
     });
-    for (const data of ['', 'nope', 'null', '[]', '{"id":1}', '{}', null]) {
+    for (const data of [
+      '',
+      'nope',
+      'null',
+      '[]',
+      '{"id":1}',
+      '{}',
+      null,
+      '{"type":"cursor","id":"a"}',
+    ]) {
       assert.strictEqual(parseChange(data), undefined, String(data));
     }
+  });
+
+  test('it says hello on every open, and sends nothing while closed', function (assert) {
+    const changes = connect();
+    changes.presence.moveCursor({ x: 1, y: 2 });
+    const first = service().socket;
+    first.open();
+    changes.presence.moveCursor({ x: 3, y: 4 });
+    service().fire(SEND_INTERVAL);
+    first.drop();
+    changes.presence.moveCursor({ x: 5, y: 6 });
+    service().fire();
+    service().socket.open();
+
+    const hello = { type: 'hello' as const, ...TEST_IDENTITY };
+    assert.deepEqual(first.said, [hello, { type: 'cursor', x: 3, y: 4 }]);
+    assert.deepEqual(service().socket.said, [hello], 'nothing queued');
+    assert.strictEqual(changes.presence.identity, TEST_IDENTITY);
+  });
+
+  test('messages with a type are about the others, not changes', function (assert) {
+    const changes = connect();
+    changes.attach(recorder(reports));
+    service().socket.open();
+    service().socket.welcome(ALICE);
+    service().socket.peer({
+      type: 'hello',
+      from: BOB.id,
+      name: BOB.name,
+      color: BOB.color,
+    });
+    service().socket.peer({
+      type: 'cursor',
+      from: BOB.id,
+      x: 1,
+      y: 2,
+      id: 'a',
+    });
+    service().socket.peer({ type: 'later', from: BOB.id, id: 'a' });
+
+    assert.deepEqual(reports, [['open', false]]);
+    assert.deepEqual(changes.presence.peers, [ALICE, BOB]);
+    assert.deepEqual(changes.presence.cursors, [{ ...BOB, x: 1, y: 2 }]);
+  });
+
+  test('the others are forgotten as the socket closes, until its next welcome', function (assert) {
+    const changes = connect();
+    service().socket.open();
+    service().socket.welcome(ALICE, BOB);
+    service().socket.peer({ type: 'cursor', from: BOB.id, x: 1, y: 2 });
+    service().socket.drop();
+
+    assert.deepEqual(changes.presence.peers, []);
+    assert.deepEqual(changes.presence.cursors, []);
+
+    service().fire();
+    service().socket.open();
+    service().socket.welcome(BOB);
+    assert.deepEqual(changes.presence.peers, [BOB], 'a fresh roster');
+
+    changes.close();
+    assert.deepEqual(changes.presence.peers, [], 'and once closed');
   });
 
   test('it reports changes and opens, once attached, buffering until then', function (assert) {

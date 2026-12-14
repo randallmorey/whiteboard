@@ -2,6 +2,27 @@ import { getContext, type TestContext } from '@ember/test-helpers';
 import ChangesService, {
   type ChangeSocket,
 } from 'whiteboard-frontend/services/changes';
+import type { Identity } from 'whiteboard-frontend/utils/identity';
+import type { ClientMessage } from 'whiteboard-frontend/utils/presence';
+
+/**
+ * Every test tab's identity.
+ */
+export const TEST_IDENTITY: Identity = { name: 'Test Tab', color: '#0369a1' };
+
+/**
+ * Someone else on a board, by the ID the server made up for their connection.
+ */
+export const ALICE = {
+  id: 'conn-alice',
+  name: 'Brave Otter',
+  color: '#b91c1c',
+};
+
+/**
+ * Someone else again (see `ALICE`).
+ */
+export const BOB = { id: 'conn-bob', name: 'Calm Heron', color: '#15803d' };
 
 /**
  * A stand-in for a changes socket, driven by hand.
@@ -16,6 +37,11 @@ export class FakeSocket extends EventTarget implements ChangeSocket {
    * Whether the app closed it.
    */
   isClosed = false;
+
+  /**
+   * What the app sent, oldest first.
+   */
+  sent: string[] = [];
 
   /**
    * @param url - where it connects
@@ -43,6 +69,52 @@ export class FakeSocket extends EventTarget implements ChangeSocket {
     this.dispatchEvent(
       new MessageEvent('message', { data: JSON.stringify(message) }),
     );
+  }
+
+  /**
+   * As the server relays a message about the others on the board.
+   *
+   * @param message - sent as JSON, with a `type`
+   */
+  peer(message: { type: string } & Record<string, unknown>): void {
+    this.dispatchEvent(
+      new MessageEvent('message', { data: JSON.stringify(message) }),
+    );
+  }
+
+  /**
+   * As the server tells it who's there, and each of them says hello.
+   *
+   * @param peers - who's there
+   */
+  welcome(...peers: { id: string; name: string; color: string }[]): void {
+    this.peer({
+      type: 'welcome',
+      peers: peers.map(({ id: from, name, color }) => ({ from, name, color })),
+    });
+  }
+
+  /**
+   * @returns what the app sent, parsed, without the version
+   */
+  get said(): ClientMessage[] {
+    return this.sent.map((data) => {
+      const { v, ...message } = JSON.parse(data) as {
+        v: number;
+      } & ClientMessage;
+      if (v !== 1) throw new Error(`Expected version 1, not ${v}`);
+      return message;
+    });
+  }
+
+  /**
+   * As the app sends a message.
+   *
+   * @param data - what it sends
+   */
+  send(data: string | ArrayBufferLike | Blob | ArrayBufferView): void {
+    if (typeof data !== 'string') throw new Error('Expected text');
+    this.sent.push(data);
   }
 
   /**
@@ -120,16 +192,24 @@ export class TestChangesService extends ChangesService {
   }
 
   /**
-   * Fires the pending timers.
+   * Fires the pending timers, but not those they start.
    *
    * @param delay - only those that wait this long, if given
    */
   fire(delay?: number): void {
-    for (const [id, timer] of this.timers) {
+    for (const [id, timer] of [...this.timers]) {
       if (delay !== undefined && timer.delay !== delay) continue;
-      this.timers.delete(id);
+      // Stopped by one fired before it.
+      if (!this.timers.delete(id)) continue;
       timer.callback();
     }
+  }
+
+  /**
+   * @returns the same for every test, so nothing touches storage
+   */
+  protected loadIdentity(): Identity {
+    return TEST_IDENTITY;
   }
 
   /**

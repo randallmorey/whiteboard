@@ -160,6 +160,15 @@ export class TestSocket {
   }
 
   /**
+   * Sends a message as a client does, with the current version.
+   *
+   * @param message the message, without `v`
+   */
+  say(message: Record<string, unknown>): void {
+    this.socket.send(JSON.stringify({ v: 1, ...message }));
+  }
+
+  /**
    * Closes the socket.
    *
    * @returns the close code

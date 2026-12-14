@@ -7,8 +7,11 @@ import { WebSocket } from 'ws';
 
 import {
   ChangeHub,
+  EPHEMERAL_BUFFERED_BYTES,
   HEARTBEAT_INTERVAL,
   MAX_BUFFERED_BYTES,
+  RATE_BURST,
+  RATE_LIMIT,
 } from './changes.js';
 import {
   assertError,
@@ -260,14 +263,183 @@ test('an upgrade is refused for a bad client ID, board or path', async () => {
   );
 });
 
-test('a socket that sends a message is closed with 1003', async (t) => {
+test('a socket that sends an invalid message is closed with 1008', async (t) => {
   const { id: whiteboardId, slug } = await api.createWhiteboard();
   const socket = await connect(t, slug);
 
   socket.socket.send('{}');
 
-  assert.equal(await socket.closed, 1003);
+  assert.equal(await socket.closed, 1008);
   await waitFor(() => !api.hub.rooms.has(whiteboardId));
+});
+
+/**
+ * Opens a socket on a whiteboard and says hello on it, then reads its welcome.
+ *
+ * @param t the test
+ * @param slug the slug of the whiteboard
+ * @param name the display name
+ * @returns the socket, and the peers that it was welcomed with
+ */
+async function join(
+  t: TestContext,
+  slug: string,
+  name: string,
+): Promise<{ socket: TestSocket; peers: unknown }> {
+  const socket = await connect(t, slug);
+
+  socket.say({ type: 'hello', name, color: '#0e7490' });
+
+  const welcome = (await socket.next()) as { type: string; peers: unknown };
+
+  assert.equal(welcome.type, 'welcome');
+
+  return { socket, peers: welcome.peers };
+}
+
+/**
+ * Reads a hello, and the connection ID that it was stamped with.
+ *
+ * @param socket the socket that it was relayed to
+ * @param name the name it should have
+ * @returns the connection ID
+ */
+async function helloFrom(socket: TestSocket, name: string): Promise<string> {
+  const hello = (await socket.next()) as Record<string, unknown>;
+  const { from } = hello;
+
+  assert.deepEqual(hello, { type: 'hello', from, name, color: '#0e7490' });
+  assert.ok(typeof from === 'string' && from.length > 0);
+
+  return from;
+}
+
+test('a hello is welcomed with the peers already there, and announced to them', async (t) => {
+  const { slug } = await api.createWhiteboard();
+  const a = await join(t, slug, 'Brave Otter');
+
+  assert.deepEqual(a.peers, []);
+
+  const b = await join(t, slug, 'Calm Heron');
+  const bFrom = await helloFrom(a.socket, 'Calm Heron');
+  const c = await join(t, slug, 'Quick Fox');
+  const cFrom = await helloFrom(a.socket, 'Quick Fox');
+
+  assert.equal(await helloFrom(b.socket, 'Quick Fox'), cFrom);
+  assert.equal((b.peers as unknown[]).length, 1);
+
+  const [aPeer] = b.peers as { from: string }[];
+
+  assert.deepEqual(c.peers, [
+    { from: aPeer?.from, name: 'Brave Otter', color: '#0e7490' },
+    { from: bFrom, name: 'Calm Heron', color: '#0e7490' },
+  ]);
+  assert.notEqual(aPeer?.from, bFrom);
+
+  for (const { socket } of [a, b, c]) {
+    await socket.expectNone();
+  }
+});
+
+test('cursors and strokes reach the other peers, stamped with their sender, and never the sender', async (t) => {
+  const { slug } = await api.createWhiteboard();
+  const a = await join(t, slug, 'Brave Otter');
+  const b = await join(t, slug, 'Calm Heron');
+  const aFrom = (b.peers as { from: string }[])[0]?.from;
+
+  await helloFrom(a.socket, 'Calm Heron');
+
+  const pathId = randomUUID();
+  const messages = [
+    { type: 'cursor', x: 10, y: 20.5 },
+    { type: 'cursorGone' },
+    {
+      type: 'stroke',
+      pathId,
+      strokeColor: 'text-primary-500',
+      strokeWidth: 4,
+      points: [1, 2, 3, 4],
+    },
+    { type: 'strokeEnd', pathId, cancelled: true },
+  ];
+
+  for (const message of messages) {
+    a.socket.say(message);
+    assert.deepEqual(await b.socket.next(), { ...message, from: aFrom });
+  }
+
+  await a.socket.expectNone();
+});
+
+test('a socket that never said hello is told nothing about peers, but still gets changes', async (t) => {
+  const { id: whiteboardId, slug } = await api.createWhiteboard();
+  const quiet = await connect(t, slug);
+  const a = await join(t, slug, 'Brave Otter');
+
+  a.socket.say({ type: 'cursor', x: 1, y: 2 });
+  await quiet.expectNone();
+
+  const path = await api.createPath(whiteboardId);
+
+  assert.deepEqual(await quiet.next(), { id: path.id });
+  assert.deepEqual(await a.socket.next(), { id: path.id });
+
+  // Nor is anyone told when it leaves.
+  await quiet.close();
+  await a.socket.expectNone();
+});
+
+test('a peer that leaves is announced, however it goes', async (t) => {
+  const { id: whiteboardId, slug } = await api.createWhiteboard();
+  const a = await join(t, slug, 'Brave Otter');
+  const b = await join(t, slug, 'Calm Heron');
+  const bFrom = await helloFrom(a.socket, 'Calm Heron');
+
+  await b.socket.close();
+  assert.deepEqual(await a.socket.next(), { type: 'bye', from: bFrom });
+
+  await join(t, slug, 'Quick Fox');
+  const cFrom = await helloFrom(a.socket, 'Quick Fox');
+
+  // Dropped, as by the heartbeat.
+  for (const client of api.hub.rooms.get(whiteboardId) ?? []) {
+    if (client.connectionId === cFrom) {
+      client.socket.terminate();
+    }
+  }
+
+  assert.deepEqual(await a.socket.next(), { type: 'bye', from: cFrom });
+});
+
+test('a socket is closed for anything but a valid message after one hello', async (t) => {
+  const { slug } = await api.createWhiteboard();
+  const cases: [string, (socket: TestSocket) => void, number][] = [
+    ['binary', (socket) => socket.socket.send(Buffer.from('{}')), 1003],
+    ['not JSON', (socket) => socket.socket.send('hello'), 1008],
+    [
+      'a spoofed sender',
+      (socket) => socket.say({ type: 'cursorGone', from: randomUUID() }),
+      1008,
+    ],
+    ['too large', (socket) => socket.socket.send('x'.repeat(4097)), 1009],
+    [
+      'before hello',
+      (socket) => socket.say({ type: 'cursor', x: 1, y: 2 }),
+      1008,
+    ],
+  ];
+
+  for (const [name, send, code] of cases) {
+    const socket = await connect(t, slug);
+
+    send(socket);
+    assert.equal(await socket.closed, code, name);
+  }
+
+  const { socket } = await join(t, slug, 'Brave Otter');
+
+  socket.say({ type: 'hello', name: 'Calm Heron', color: '#0e7490' });
+  assert.equal(await socket.closed, 1008, 'a second hello');
 });
 
 test('deleting the whiteboard closes its sockets with 4404', async (t) => {
@@ -350,6 +522,31 @@ class FakeSocket extends EventEmitter {
   constructor(bufferedAmount = 0) {
     super();
     this.bufferedAmount = bufferedAmount;
+  }
+
+  /**
+   * Receives a message, as the client sends it.
+   *
+   * @param message the message, without `v`
+   * @returns the socket
+   */
+  says(message: Record<string, unknown>): this {
+    this.emit(
+      'message',
+      Buffer.from(JSON.stringify({ v: 1, ...message })),
+      false,
+    );
+
+    return this;
+  }
+
+  /**
+   * @returns the messages sent to it, parsed
+   */
+  get received(): unknown[] {
+    return this.send.mock.calls.map(
+      ({ arguments: [data] }) => JSON.parse(data) as unknown,
+    );
   }
 
   /**
@@ -465,4 +662,102 @@ test('close drops every socket', () => {
     1,
   );
   assert.equal(hub.rooms.size, 0);
+});
+
+const HELLO = { type: 'hello', name: 'Brave Otter', color: '#0e7490' };
+
+test('a client over the rate limit has its messages dropped, not its socket', (t) => {
+  let now = 0;
+  const hub = new ChangeHub({
+    /**
+     * Reads the fake time.
+     *
+     * @returns the time, in milliseconds
+     */
+    now: () => now,
+  });
+  t.after(() => hub.close());
+
+  const whiteboardId = randomUUID();
+  const sender = new FakeSocket().joins(hub, whiteboardId).says(HELLO);
+  const other = new FakeSocket().joins(hub, whiteboardId).says(HELLO);
+  const cursor = { type: 'cursor', x: 1, y: 2 };
+
+  other.send.mock.resetCalls();
+
+  // The hello took one token.
+  for (let i = 0; i < RATE_BURST; i++) {
+    sender.says(cursor);
+  }
+
+  assert.equal(other.send.mock.callCount(), RATE_BURST - 1);
+
+  // Tokens come back at `RATE_LIMIT` a second.
+  now += 1000 / RATE_LIMIT;
+  sender.says(cursor).says(cursor);
+  assert.equal(other.send.mock.callCount(), RATE_BURST);
+
+  now += 1000;
+  for (let i = 0; i < RATE_BURST + 5; i++) {
+    sender.says(cursor);
+  }
+
+  assert.equal(other.send.mock.callCount(), RATE_BURST * 2);
+  assert.equal(sender.close.mock.callCount(), 0);
+  assert.equal(sender.terminate.mock.callCount(), 0);
+});
+
+test('cursors and strokes skip a socket that has fallen behind, which is never dropped for them', (t) => {
+  const hub = new ChangeHub();
+  t.after(() => hub.close());
+
+  const whiteboardId = randomUUID();
+  const sender = new FakeSocket().joins(hub, whiteboardId);
+  const behind = new FakeSocket(EPHEMERAL_BUFFERED_BYTES + 1)
+    .joins(hub, whiteboardId)
+    .says(HELLO);
+  const atLimit = new FakeSocket(EPHEMERAL_BUFFERED_BYTES)
+    .joins(hub, whiteboardId)
+    .says(HELLO);
+
+  behind.send.mock.resetCalls();
+  atLimit.send.mock.resetCalls();
+  sender.says(HELLO).says({ type: 'cursor', x: 1, y: 2 });
+
+  // The hello still goes, as there's one per connection.
+  assert.deepEqual(
+    behind.received.map((message) => (message as { type: string }).type),
+    ['hello'],
+  );
+  assert.deepEqual(
+    atLimit.received.map((message) => (message as { type: string }).type),
+    ['hello', 'cursor'],
+  );
+  assert.equal(behind.terminate.mock.callCount(), 0);
+
+  // So does the bye.
+  sender.emit('close');
+  assert.deepEqual(
+    behind.received.map((message) => (message as { type: string }).type),
+    ['hello', 'bye'],
+  );
+});
+
+test('each connection gets its own ID, even with the same client ID', (t) => {
+  const hub = new ChangeHub();
+  t.after(() => hub.close());
+
+  const whiteboardId = randomUUID();
+  const clientId = randomUUID();
+  const first = new FakeSocket().joins(hub, whiteboardId, clientId).says(HELLO);
+  const second = new FakeSocket()
+    .joins(hub, whiteboardId, clientId)
+    .says(HELLO);
+  const [welcome] = second.received as { peers: { from: string }[] }[];
+  const [hello] = first.received.slice(1) as { from: string }[];
+
+  assert.equal(welcome?.peers.length, 1);
+  assert.ok(hello?.from);
+  assert.notEqual(welcome?.peers[0]?.from, hello?.from);
+  assert.notEqual(hello?.from, clientId);
 });

@@ -6,6 +6,7 @@ import { service } from '@ember/service';
 import { registerDestructor } from '@ember/destroyable';
 import { pageTitle } from 'ember-page-title';
 import NotFound from 'whiteboard-frontend/components/not-found';
+import PresenceRoster from 'whiteboard-frontend/components/presence-roster';
 import WhiteboardEditor from 'whiteboard-frontend/components/whiteboard-editor';
 import RemoteChanges from 'whiteboard-frontend/components/whiteboard-page/remote-changes';
 import { statusOf } from 'whiteboard-frontend/services/api';
@@ -16,6 +17,7 @@ import type { StoredPath } from 'whiteboard-frontend/services/api';
 import type PathQueueService from 'whiteboard-frontend/services/path-queue';
 import type { LoadedWhiteboard } from 'whiteboard-frontend/routes/whiteboard';
 import type { Path, PathChanges } from 'whiteboard-frontend/utils/drawing';
+import type { Presence } from 'whiteboard-frontend/utils/presence';
 
 /**
  * The component's types.
@@ -40,6 +42,10 @@ interface Signature {
  * (see `reconcile`).  Once the live changes reconnect, some may have been
  * missed, so the paths are reloaded too, but drawn in place,
  * keeping the selection and undo history.
+ *
+ * Who else is on the board shows in the toolbar, and their pointers and
+ * strokes, as they're drawn, over the canvas (see `Presence`).  A stroke's
+ * preview gives way to its saved path as that's drawn (see `landed`).
  */
 export default class WhiteboardPage extends Component<Signature> {
   /**
@@ -84,6 +90,11 @@ export default class WhiteboardPage extends Component<Signature> {
   private remoteChanges: RemoteChanges;
 
   /**
+   * Who else is on the board, and what they're doing.
+   */
+  readonly presence: Presence;
+
+  /**
    * Draws changes made elsewhere, once the editor has mounted.
    */
   private remote?: RemotePaths;
@@ -107,6 +118,7 @@ export default class WhiteboardPage extends Component<Signature> {
     const { changes, isStale, paths } = args.loaded;
     this.paths = paths;
     this.isStale = isStale;
+    this.presence = changes.presence;
     this.remoteChanges = new RemoteChanges({
       api: this.api,
       pathQueue: this.pathQueue,
@@ -122,6 +134,7 @@ export default class WhiteboardPage extends Component<Signature> {
        */
       put: (path) => {
         this.remote?.put(path);
+        this.presence.landed(path.id);
       },
       /**
        * @param id - the path's
@@ -157,6 +170,11 @@ export default class WhiteboardPage extends Component<Signature> {
       onGone: () => {
         this.isMissing = true;
       },
+      /**
+       * @param id - a path's
+       * @returns whether it's drawn
+       */
+      isDrawn: (id) => this.remote?.has(id) ?? false,
     });
     // The queue may have emptied as the whiteboard loaded.
     void this.reconcile();
@@ -277,6 +295,7 @@ export default class WhiteboardPage extends Component<Signature> {
         this.needsResync = false;
         if (isStale || !remote) this.paths = paths;
         else remote.sync(paths);
+        for (const { id } of paths) this.presence.landed(id);
       }
     } catch (error) {
       if (this.isDestroying) return;
@@ -301,7 +320,19 @@ export default class WhiteboardPage extends Component<Signature> {
         @onDelete={{this.onDelete}}
         @onDragChange={{this.onDragChange}}
         @onReady={{this.onReady}}
-      />
+        @onCursor={{this.presence.moveCursor}}
+        @onLiveStroke={{this.presence.drawStroke}}
+        @onLiveStrokeEnd={{this.presence.endStroke}}
+        @cursors={{this.presence.cursors}}
+        @previews={{this.presence.previews}}
+      >
+        <:toolbar>
+          <PresenceRoster
+            @identity={{this.presence.identity}}
+            @peers={{this.presence.peers}}
+          />
+        </:toolbar>
+      </WhiteboardEditor>
       {{! Over the canvas, as resizing it mid-stroke would move the pointer on
           it.  Always there, so changes are announced. }}
       <div

@@ -9,6 +9,7 @@ import {
   settled,
   triggerEvent,
   triggerKeyEvent,
+  waitUntil,
 } from '@ember/test-helpers';
 import { tracked } from '@glimmer/tracking';
 import { present, setupRenderingTest } from 'whiteboard-frontend/tests/helpers';
@@ -57,6 +58,11 @@ import {
   lightColors,
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/export';
 import DownloadsService from 'whiteboard-frontend/services/downloads';
+import type {
+  LiveStroke,
+  RemoteCursor,
+  StrokePreview,
+} from 'whiteboard-frontend/utils/presence';
 import {
   clipboardMarkup,
   parseClipboard,
@@ -3341,6 +3347,45 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       assert.deepEqual(edits, [], 'exporting is no edit');
     });
 
+    test('others’ pointers and strokes are never exported', async function (assert) {
+      const previews: StrokePreview[] = [
+        {
+          id: '6f9c1b2a-3d4e-4f50-8a61-7b8c9d0e1f23',
+          strokeColor: 'text-danger-500',
+          strokeWidth: 8,
+          d: 'M500 500L900 800',
+        },
+      ];
+      const cursors: RemoteCursor[] = [
+        { id: 'a', name: 'Brave Otter', color: '#b91c1c', x: 900, y: 800 },
+      ];
+      await render(
+        <template>
+          <WhiteboardEditor
+            class="h-250 w-400"
+            @paths={{TWO_PATHS}}
+            @onCreate={{onCreate}}
+            @onUpdate={{onUpdate}}
+            @onDelete={{onDelete}}
+            @cursors={{cursors}}
+            @previews={{previews}}
+          />
+        </template>,
+      );
+      assert.dom('svg[data-presence] path[data-preview]').exists();
+      assert.dom('svg[data-presence] g[data-cursor]').exists();
+
+      await exportAs('SVG');
+      const svg = await exportedSvg();
+      assert.deepEqual(
+        strokes(svg).map(([d]) => d),
+        ['M100 100L200 100', 'M100 300L200 300'],
+      );
+      assert.strictEqual(svg.querySelector('text'), null);
+      // Framed by the drawing's paths alone.
+      assert.strictEqual(svg.getAttribute('viewBox'), '64 64 172 270');
+    });
+
     test('the default color exports black, even in dark mode', async function (assert) {
       document.documentElement.classList.add('dark');
       await setup(drawingOf('M100 100L200 100'));
@@ -5556,6 +5601,318 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       assert.dom(DRAWING).hasAttribute('viewBox', '0 -200 1600 900');
       assert.dom(path(0)).hasAttribute('d', LEVEL);
       await settledWithNoEdits(assert);
+    });
+  });
+
+  module('others on the board', function () {
+    const PRESENCE = 'svg[data-presence]';
+    const PREVIEW = `${PRESENCE} > path[data-preview]`;
+    const CURSOR = `${PRESENCE} > g[data-cursor]`;
+    const STROKE_ID = '6f9c1b2a-3d4e-4f50-8a61-7b8c9d0e1f23';
+    const PREVIEWS: StrokePreview[] = [
+      {
+        id: STROKE_ID,
+        strokeColor: 'text-danger-500',
+        strokeWidth: 8,
+        d: 'M100 500L300 500',
+      },
+    ];
+    const CURSORS: RemoteCursor[] = [
+      {
+        id: 'conn-alice',
+        name: 'Brave Otter',
+        color: '#b91c1c',
+        x: 150,
+        y: 120,
+      },
+    ];
+
+    /**
+     * What the editor reported for the others, and its edits, in order.
+     */
+    type Live =
+      | ['cursor', Point | null]
+      | ['stroke', LiveStroke, Point]
+      | ['end', string, boolean]
+      | ['create', string];
+
+    /**
+     * The editor's args for the others.
+     */
+    class Others {
+      /**
+       * See the editor's.
+       */
+      @tracked paths: readonly Path[] = [];
+
+      /**
+       * See the editor's.
+       */
+      @tracked cursors: readonly RemoteCursor[] = [];
+
+      /**
+       * See the editor's.
+       */
+      @tracked previews: readonly StrokePreview[] = [];
+
+      /**
+       * The editor's size classes.
+       */
+      @tracked size = 'h-250 w-400';
+
+      /**
+       * What it reported.
+       */
+      log: Live[] = [];
+
+      /**
+       * Its handle, once ready.
+       */
+      remote?: RemotePaths;
+    }
+
+    /**
+     * Renders the editor with the others' args.
+     *
+     * @param given - the paths
+     * @returns its args, to change
+     */
+    async function setupOthers(given: readonly Path[] = []): Promise<Others> {
+      const others = new Others();
+      others.paths = given;
+      /**
+       * @param point - where the pointer is
+       * @returns how many reports there are
+       */
+      const onCursor = (point: Point | null) =>
+        others.log.push(['cursor', point]);
+      /**
+       * @param stroke - the stroke
+       * @param point - its new point
+       * @returns how many reports there are
+       */
+      const onLiveStroke = (stroke: LiveStroke, point: Point) =>
+        others.log.push(['stroke', stroke, point]);
+      /**
+       * @param id - the stroke's
+       * @param cancelled - whether it's cancelled
+       * @returns how many reports there are
+       */
+      const onLiveStrokeEnd = (id: string, cancelled: boolean) =>
+        others.log.push(['end', id, cancelled]);
+      /**
+       * @param created - the path
+       * @returns how many reports there are
+       */
+      const onCreated = (created: Path) =>
+        others.log.push(['create', created.id]);
+      /**
+       * @param remote - the handle
+       */
+      const onReady = (remote: RemotePaths) => {
+        others.remote = remote;
+      };
+      await render(
+        <template>
+          <WhiteboardEditor
+            class={{others.size}}
+            @paths={{others.paths}}
+            @onCreate={{onCreated}}
+            @onUpdate={{onUpdate}}
+            @onDelete={{onDelete}}
+            @onReady={{onReady}}
+            @onCursor={{onCursor}}
+            @onLiveStroke={{onLiveStroke}}
+            @onLiveStrokeEnd={{onLiveStrokeEnd}}
+            @cursors={{others.cursors}}
+            @previews={{others.previews}}
+          >
+            <:toolbar>
+              <span data-test-roster>Here</span>
+            </:toolbar>
+          </WhiteboardEditor>
+        </template>,
+      );
+      return others;
+    }
+
+    /**
+     * @param point - a point
+     * @returns it rounded to hundredths
+     */
+    function round(point: Point): Point {
+      const { x, y } = point;
+      return { x: Math.round(x * 100) / 100, y: Math.round(y * 100) / 100 };
+    }
+
+    test('it reports where the pointer is, in drawing units, and as it leaves', async function (assert) {
+      const others = await setupOthers();
+      await hover([150, 120]);
+      await click('[aria-label="Select"]');
+      await drag([200, 200], [250, 220]);
+      await triggerEvent(canvas(), 'pointerleave');
+
+      const cursors = others.log
+        .filter(([kind]) => kind === 'cursor')
+        .map(([, point]) => (point ? round(point as Point) : point));
+      assert.deepEqual(cursors, [{ x: 150, y: 120 }, { x: 250, y: 220 }, null]);
+    });
+
+    test('a marker stroke is reported point by point, and its end just before it is saved', async function (assert) {
+      const others = await setupOthers();
+      await drag([100, 100], [150, 120], [200, 100]);
+
+      const id = present(paths()[0]?.dataset['id'], 'its ID');
+      const stroke: LiveStroke = {
+        id,
+        strokeColor: 'text-foreground',
+        strokeWidth: 4,
+      };
+      assert.deepEqual(
+        others.log
+          .filter(([kind]) => kind !== 'cursor')
+          .map((entry) =>
+            entry[0] === 'stroke'
+              ? ['stroke', entry[1], round(entry[2])]
+              : entry,
+          ),
+        [
+          ['stroke', stroke, { x: 100, y: 100 }],
+          ['stroke', stroke, { x: 150, y: 120 }],
+          ['stroke', stroke, { x: 200, y: 100 }],
+          ['end', id, false],
+          ['create', id],
+        ],
+      );
+    });
+
+    test('a stroke cancelled by Escape, or dropped by other paths, ends cancelled', async function (assert) {
+      const others = await setupOthers();
+      let p = await press([100, 100]);
+      await p.move(200, 100);
+      await pressKey(canvas(), 'Escape');
+      await p.up();
+
+      p = await press([100, 200]);
+      others.paths = drawingOf('M0 0L5 5');
+      await settled();
+      await p.up();
+
+      const ends = others.log.filter(
+        ([kind]) => kind !== 'cursor' && kind !== 'stroke',
+      );
+      assert.strictEqual(ends.length, 2);
+      assert.deepEqual(
+        ends.map(([kind, , cancelled]) => [kind, cancelled]),
+        [
+          ['end', true],
+          ['end', true],
+        ],
+      );
+    });
+
+    test('others’ strokes are drawn as they come, apart from the drawing', async function (assert) {
+      const others = await setupOthers(TWO_PATHS);
+      await click('[aria-label="Select"]');
+      others.previews = PREVIEWS;
+      await settled();
+
+      assert.dom(PRESENCE).hasAria('hidden', 'true');
+      assert.dom(PRESENCE).hasClass('pointer-events-none');
+      assert.dom(PRESENCE).hasAttribute('viewBox', '0 0 1600 900');
+      assert.dom(PREVIEW).hasAttribute('data-preview', STROKE_ID);
+      assert.dom(PREVIEW).hasAttribute('d', 'M100 500L300 500');
+      assert.dom(PREVIEW).hasClass('text-danger-500');
+      assert.dom(PREVIEW).hasAttribute('stroke-width', '8');
+      assert.strictEqual(paths().length, 2, 'not drawn');
+      assert.false(others.remote?.has(STROKE_ID), 'nor known to the drawing');
+
+      const { clientX, clientY } = client(drawing(), 200, 500);
+      assert.false(
+        find(PRESENCE)?.contains(document.elementFromPoint(clientX, clientY)),
+        'not under the pointer',
+      );
+      await pressShortcut('a', MOD, canvas());
+      assert.strictEqual(findAll(OUTLINE).length, 2, 'nor selected with all');
+      assert.deepEqual(edits, []);
+
+      others.previews = [];
+      await settled();
+      assert.dom(PREVIEW).doesNotExist();
+    });
+
+    test('others’ pointers are drawn with their names, the same size whatever the scale', async function (assert) {
+      const others = await setupOthers();
+      others.cursors = CURSORS;
+      await settled();
+
+      /**
+       * @returns the arrow
+       */
+      const arrow = () =>
+        present(
+          find(`${CURSOR} > path[data-arrow]`),
+          'the arrow',
+        ) as SVGPathElement;
+      /**
+       * @returns the arrow's size on screen, to the pixel
+       */
+      const arrowSize = () => {
+        const { width, height } = arrow().getBoundingClientRect();
+        return [Math.round(width), Math.round(height)];
+      };
+      /**
+       * @returns where the arrow's tip is, in drawing units
+       */
+      const tip = () => {
+        const matrix = present(arrow().getScreenCTM(), 'its screen matrix');
+        const { x, y } = new DOMPoint(0, 0).matrixTransform(
+          DOMMatrix.fromMatrix(matrix),
+        );
+        return toDrawingAt(x, y);
+      };
+      const scale = pxPerUnit();
+
+      assert.dom(CURSOR).hasAttribute('data-cursor', 'conn-alice');
+      assert.dom(`${CURSOR} > text`).hasText('Brave Otter');
+      assert.dom(`${CURSOR} > text`).hasAttribute('fill', '#b91c1c');
+      assert.dom(`${CURSOR} > path`).hasAttribute('fill', '#b91c1c');
+      assert.deepEqual(tip(), { x: 150, y: 120 });
+      const size = arrowSize();
+
+      others.size = 'h-125 w-200';
+      await waitUntil(
+        () => pxPerUnit() !== scale && arrowSize()[0] === size[0],
+      );
+      // Not quite half, as the toolbar keeps its height.
+      assert.true(pxPerUnit() < scale * 0.6, 'the drawing is about half');
+      assert.deepEqual(arrowSize(), size, 'the pointer is not');
+      assert.deepEqual(tip(), { x: 150, y: 120 }, 'and still points there');
+
+      others.cursors = [];
+      await settled();
+      assert.dom(CURSOR).doesNotExist();
+    });
+
+    test('the toolbar block goes before the export menu, which it pushes right', async function (assert) {
+      await setupOthers();
+      const roster = present(find('[data-test-roster]'), 'the roster');
+      const group = present(roster.parentElement, 'its group');
+      const exportGroup = present(group.nextElementSibling, 'the export menu');
+
+      assert.dom(group).hasClass('ml-auto');
+      assert.dom(exportGroup).doesNotHaveClass('ml-auto');
+      assert.true(exportGroup.textContent.includes('Export'));
+    });
+
+    test('the handle says whether a path is drawn', async function (assert) {
+      const others = await setupOthers(TWO_PATHS);
+      const remote = present(others.remote, 'the handle');
+
+      assert.true(remote.has('p0'));
+      assert.false(remote.has(STROKE_ID));
+      remote.put({ ...(TWO_PATHS[0] as Path), id: STROKE_ID });
+      assert.true(remote.has(STROKE_ID));
     });
   });
 });
