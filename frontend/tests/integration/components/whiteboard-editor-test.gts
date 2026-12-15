@@ -2033,21 +2033,97 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       assert.strictEqual(edits.length, 1, 'reported once');
     });
 
-    test('one undo takes a shape away, and redo draws it again', async function (assert) {
+    /**
+     * @param points - a stroke, in drawing units
+     * @returns its data, smoothed as the editor smooths it:  mapped to
+     *          the screen and back, as the editor sees it, at the test
+     *          container's scale
+     */
+    function smoothed(points: [number, number][]): string {
+      const screen = DOMMatrix.fromMatrix(
+        drawing().getScreenCTM() ?? undefined,
+      );
+      const mapped = points.map(([x, y]) => {
+        const { clientX, clientY } = client(drawing(), x, y);
+        const at = new DOMPoint(clientX, clientY).matrixTransform(
+          screen.inverse(),
+        );
+        return { x: at.x, y: at.y };
+      });
+      return formatPath(smoothPath(mapped, 6 / 0.5, 1 / 0.5));
+    }
+
+    test('one undo turns a shape back into the smoothed stroke, and a second takes it away', async function (assert) {
       await setup();
-      await drag(...circle(400, 300, 120));
+      const stroke = circle(400, 300, 120);
+      await drag(...stroke);
       const [, created] = present(edits[0], 'the create') as ['create', Path];
+      const freehand = smoothed(stroke);
+      assert.false(freehand.includes('Z'), `the stroke is open: ${freehand}`);
+      assert.notStrictEqual(created.d, freehand, 'unlike the shape');
+      await select('[aria-label="Color"]', 'text-danger-500');
       edits = [];
 
       await click('[aria-label="Undo"]');
-      assert.strictEqual(paths().length, 0, 'gone');
-      assert.deepEqual(edits, [['delete', created.id]]);
-      assert.dom('[aria-label="Undo"]').isDisabled('in one step');
+      assert.strictEqual(paths().length, 1, 'still there');
+      assert.dom(path(0)).hasAttribute('d', freehand);
+      assert.dom(path(0)).hasAttribute('data-id', created.id);
+      assert.dom(path(0)).hasClass('text-foreground', 'its own color');
+      assert.dom(path(0)).hasAttribute('stroke-width', '4');
+      assert.deepEqual(edits, [['update', created.id, { d: freehand }]]);
+      assert.dom('[aria-label="Undo"]').isEnabled('one more step');
 
       edits = [];
-      await click('[aria-label="Redo"]');
+      await click('[aria-label="Undo"]');
+      assert.strictEqual(paths().length, 0, 'gone');
+      assert.deepEqual(edits, [['delete', created.id]]);
+      assert.dom('[aria-label="Undo"]').isDisabled('in two steps');
+    });
+
+    test('redo draws the smoothed stroke again, then the shape', async function (assert) {
+      await setup();
+      const stroke = circle(400, 300, 120);
+      await drag(...stroke);
+      const [, created] = present(edits[0], 'the create') as ['create', Path];
+      const freehand = smoothed(stroke);
+      await undoKey();
+      await undoKey();
+      edits = [];
+
+      assert.true(await redoKey());
+      assert.dom(path(0)).hasAttribute('d', freehand);
+      assert.deepEqual(edits, [['create', { ...created, d: freehand }]]);
+      assert.dom('[aria-label="Redo"]').isEnabled('one more step');
+
+      edits = [];
+      assert.true(await redoKey());
+      assert.strictEqual(paths().length, 1);
       assert.dom(path(0)).hasAttribute('d', created.d);
-      assert.deepEqual(edits, [['create', created]]);
+      assert.deepEqual(edits, [['update', created.id, { d: created.d }]]);
+      assert.dom('[aria-label="Redo"]').isDisabled('in two steps');
+    });
+
+    test('a shape is reported once, as the shape, though it is two steps', async function (assert) {
+      await setup();
+
+      await drag(...circle(400, 300, 120));
+
+      assert.strictEqual(edits.length, 1);
+      const [kind, created] = present(edits[0], 'the create');
+      assert.strictEqual(kind, 'create');
+      assert.strictEqual((created as Path).d, path(0).getAttribute('d'));
+      assert.true((created as Path).d.endsWith('Z'), 'closed');
+    });
+
+    test('an unrecognized stroke still takes one undo', async function (assert) {
+      await setup();
+      await drag(...lShape());
+      edits = [];
+
+      await click('[aria-label="Undo"]');
+      assert.strictEqual(paths().length, 0);
+      assert.strictEqual(edits.length, 1);
+      assert.dom('[aria-label="Undo"]').isDisabled('in one step');
     });
 
     test('an open stroke is smoothed as ever', async function (assert) {

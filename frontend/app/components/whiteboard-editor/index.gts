@@ -1176,17 +1176,18 @@ interface Signature {
  * Selecting isn't an edit.
  *
  * Each edit is one step of the undo history (see `undo` and `redo`), as in
- * ember-notes:  Mod-z undoes, Shift-Mod-z and Mod-y redo, wherever focus is
- * (see `historyCommand`), and the toolbar has buttons for both.  Undo and
- * redo report what they change as edits too, so they're saved like any other.
- * A path that comes back, whether undeleted or redrawn, goes on top,
- * as the API stores a re-created path.  The selection survives undo and redo,
- * keeping the paths still drawn, and the box turns back and forth with
- * a rotate.  Mid-drag, both are ignored.  Other `@paths` clear the history,
- * as the paths it changed may be gone.  Changes made elsewhere don't:
- * they're drawn in place through `@onReady`'s handle (see `RemotePaths`),
- * and undo over one writes the earlier values back, as the API
- * is last-write-wins.
+ * ember-notes, but for a stroke replaced with a shape, which is two:
+ * the stroke, then the shape (see `endStroke`).  Mod-z undoes,
+ * Shift-Mod-z and Mod-y redo, wherever focus is (see `historyCommand`),
+ * and the toolbar has buttons for both.  Undo and redo report what they
+ * change as edits too, so they're saved like any other.  A path that comes
+ * back, whether undeleted or redrawn, goes on top, as the API stores
+ * a re-created path.  The selection survives undo and redo, keeping the paths
+ * still drawn, and the box turns back and forth with a rotate.
+ * Mid-drag, both are ignored.  Other `@paths` clear the history, as the paths
+ * it changed may be gone.  Changes made elsewhere don't:  they're drawn in
+ * place through `@onReady`'s handle (see `RemotePaths`), and undo over one
+ * writes the earlier values back, as the API is last-write-wins.
  *
  * The bounding box (see `box`) scales from the opposite corner by its handles,
  * freely with Shift, mirroring past it, and rotates from just outside
@@ -3313,10 +3314,12 @@ export default class WhiteboardEditor extends Component<Signature> {
   /**
    * Smooths the stroke, and reports it.  A closed stroke that's clearly
    * an ellipse, a rectangle or a triangle (see `recognizeShape`) is replaced
-   * with that shape instead, as the stroke's only edit:  it's what's saved,
-   * and what one undo takes away.  It's recognized on screen, as it's
-   * smoothed, so it works alike at any zoom, and the shape is mapped back
-   * into the drawing.
+   * with that shape, which is what's shown and saved.  It's still two steps
+   * of the history, the smoothed stroke and then the shape, so one undo turns
+   * it back into the smoothed stroke, with the same ID, color and width,
+   * and a second takes it away.  Undo and redo report each step as any other
+   * (see `replay`).  It's recognized on screen, as it's smoothed, so it works
+   * alike at any zoom, and the shape is mapped back into the drawing.
    *
    * @param gesture - the marker stroke
    */
@@ -3324,20 +3327,30 @@ export default class WhiteboardEditor extends Component<Signature> {
     const { drawn, path, points } = gesture;
     const screen = screenMatrix(this.drawing);
     const scale = screen.a;
+    const smoothed: Path = {
+      ...drawn,
+      d: formatPath(
+        smoothPath(points, SIMPLIFY_TOLERANCE_PX / scale, 1 / scale),
+      ),
+    };
     const shape = recognizeShape(
       points.map((point) => applyMatrix(screen, point)),
     );
-    const d = shape
-      ? formatShape(mapNodes(outlineOf(shape), screen.inverse()))
-      : formatPath(
-          smoothPath(points, SIMPLIFY_TOLERANCE_PX / scale, 1 / scale),
-        );
-    path.setAttribute('d', d);
-    const created = { ...drawn, d };
+    const created = shape
+      ? {
+          ...drawn,
+          d: formatShape(mapNodes(outlineOf(shape), screen.inverse())),
+        }
+      : smoothed;
+    path.setAttribute('d', created.d);
     this.countPaths();
     this.args.onLiveStrokeEnd?.(created.id, false);
     this.args.onCreate(created);
-    this.record([{ id: created.id, before: null, after: created }]);
+    const { id } = created;
+    this.record([{ id, before: null, after: smoothed }]);
+    if (created !== smoothed) {
+      this.record([{ id, before: smoothed, after: created }]);
+    }
   }
 
   <template>

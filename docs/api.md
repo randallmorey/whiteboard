@@ -438,7 +438,7 @@ Connection IDs are made up per connection, so two tabs, even with the same clien
 | Another client changes a path | `GET /api/paths/{id}` per `{id}` message; none for `{id, deleted}` (§6) |
 | The changes socket reconnects | `GET /api/whiteboards/{slug}/paths`, applied in place |
 | Draw with the marker | No request while drawing: the socket streams the stroke's raw points as `stroke` messages (§6, *Presence*) |
-| Finish a marker stroke (a dot too) | A `strokeEnd` message, then one `POST /api/paths` with the same new `id` and the **smoothed** `d`, or, for a stroke recognized as a triangle, rectangle, square, circle or ellipse, that shape's closed `d` |
+| Finish a marker stroke (a dot too) | A `strokeEnd` message, then one `POST /api/paths` with the same new `id` and the **smoothed** `d`, or, for a stroke recognized as a triangle, rectangle, square, circle or ellipse, that shape's closed `d`. A recognized shape is two undo steps: the smoothed stroke, then the shape (see *Undo/redo*) |
 | Move the pointer over the canvas | None; `cursor` messages on the socket, and `cursorGone` as it leaves (§6, *Presence*) |
 | Change color / width with a selection | One `PATCH` per selected path whose value differs: `{strokeColor}` / `{strokeWidth}` |
 | Change color / width with no selection | None; it sets the next stroke's style |
@@ -453,7 +453,7 @@ Connection IDs are made up per connection, so two tabs, even with the same clien
 | Escape during a drag | None, as a drag only writes when it ends: a stroke's `strokeEnd` or an edit's `editEnd` is sent cancelled (§6, *Presence*) |
 | Select, deselect, select all, marquee, choose a tool (by its button or key), pan | None |
 | Erase | While dragging, `erase` messages with the sweep (§6, *Presence*). On release, `editEnd`, then per path erased, `PATCH {d}` if ink is left, else `DELETE`. As in ember-notes, the pieces stay subpaths of the **same** path, so erasing never creates one. |
-| Undo/redo | Of a create: `DELETE` / `POST` with the same `id`. Of a delete: `POST` with the same `id` (goes on top) / `DELETE`. Of an edit: `PATCH` with the earlier or later values, one per path, only for the fields that differ. |
+| Undo/redo | Of a create: `DELETE` / `POST` with the same `id`. Of a delete: `POST` with the same `id` (goes on top) / `DELETE`. Of an edit: `PATCH` with the earlier or later values, one per path, only for the fields that differ. Of a recognized shape: the first undo sends `PATCH {d}` with the smoothed stroke's `d`, and the second a `DELETE`; the first redo sends a `POST` with the smoothed `d`, and the second a `PATCH {d}` with the shape's. |
 
 **Ordering.** One first-in-first-out queue, one request in flight at a time, for all path writes. That alone gives correct order per path (a create always lands before its edits) and correct z-order. No debouncing or coalescing is needed.
 

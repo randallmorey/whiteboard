@@ -28,6 +28,7 @@ import {
   type ApiRequest,
 } from 'whiteboard-frontend/tests/helpers/api';
 import {
+  circle,
   drag,
   dragNow,
   hover,
@@ -460,6 +461,40 @@ module('Acceptance | whiteboard', function (hooks) {
         paths().map((element) => element.dataset['id']),
         [first.id, second.id, created.id],
       );
+    });
+
+    test('a shape is sent as the shape, and its two undo steps as edits', async function (assert) {
+      await visit('/team-planning');
+      await drag(...circle(400, 300, 120));
+      assert.strictEqual(writes().length, 1, 'one request');
+      const [call, created] = present(writes()[0], 'the create') as [
+        string,
+        StoredPath,
+      ];
+      const url = `/api/paths/${created.id}`;
+      assert.strictEqual(call, 'POST /api/paths');
+      assert.true(created.d.endsWith('Z'), `the shape: ${created.d}`);
+      assert.strictEqual(created.d, drawn()[2], 'what is shown is sent');
+
+      await click('[aria-label="Undo"]');
+      const freehand = drawn()[2] ?? '';
+      assert.false(freehand.includes('Z'), `the stroke: ${freehand}`);
+      assert.true(D.test(freehand), freehand);
+      assert.deepEqual(writes().slice(1), [[`PATCH ${url}`, { d: freehand }]]);
+
+      await click('[aria-label="Undo"]');
+      assert.strictEqual(paths().length, 2, 'gone');
+      assert.deepEqual(writes().slice(2), [[`DELETE ${url}`]]);
+
+      await click('[aria-label="Redo"]');
+      assert.strictEqual(drawn()[2], freehand);
+      assert.deepEqual(writes().slice(3), [
+        ['POST /api/paths', { ...created, d: freehand }],
+      ]);
+
+      await click('[aria-label="Redo"]');
+      assert.strictEqual(drawn()[2], created.d);
+      assert.deepEqual(writes().slice(4), [[`PATCH ${url}`, { d: created.d }]]);
     });
 
     test('a slow create blocks no drawing, and its edits wait for it', async function (assert) {
