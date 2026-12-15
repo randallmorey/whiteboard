@@ -125,6 +125,43 @@ export function distanceToSegment(point: Point, a: Point, b: Point): number {
 }
 
 /**
+ * As in ember-notes.  A lone point counts, as it renders as a dot.
+ *
+ * @param point - the point
+ * @param points - in order
+ * @returns the distance, or `Infinity` for no points
+ */
+export function distanceToPolyline(
+  point: Point,
+  points: readonly Point[],
+): number {
+  // The first point pairs with itself, so a lone point counts.
+  return points.reduce(
+    (nearest, end, index) =>
+      Math.min(
+        nearest,
+        distanceToSegment(point, points[index - 1] ?? end, end),
+      ),
+    Infinity,
+  );
+}
+
+/**
+ * Unlike the middle of the bounds, it leans toward where most points are.
+ *
+ * @param points - at least one
+ * @returns their mean
+ */
+export function centroid(points: readonly Point[]): Point {
+  assert('A centroid needs at least one point', points.length > 0);
+  const sum = points.reduce(
+    (total, { x, y }) => ({ x: total.x + x, y: total.y + y }),
+    { x: 0, y: 0 },
+  );
+  return { x: sum.x / points.length, y: sum.y / points.length };
+}
+
+/**
  * A 2D affine matrix (`x' = a·x + c·y + e`, `y' = b·x + d·y + f`), named as
  * in `DOMMatrix` so one can be passed in without this module needing the DOM.
  */

@@ -2,6 +2,8 @@ import { module, test } from 'qunit';
 import {
   applyMatrix,
   boundsOfPoints,
+  centroid,
+  distanceToPolyline,
   distanceToSegment,
   inflateRect,
   multiplyMatrices,
@@ -165,6 +167,27 @@ module('Unit | Utility | geometry', function () {
     });
   });
 
+  module('distanceToPolyline', function () {
+    test('it measures to the nearest of its segments', function (assert) {
+      const line = [
+        { x: 0, y: 0 },
+        { x: 10, y: 0 },
+        { x: 10, y: 10 },
+      ];
+      assert.strictEqual(distanceToPolyline({ x: 5, y: 3 }, line), 3);
+      assert.strictEqual(distanceToPolyline({ x: 13, y: 6 }, line), 3);
+      assert.strictEqual(distanceToPolyline({ x: 13, y: -4 }, line), 5);
+    });
+
+    test('a lone point counts, and no points are infinitely far', function (assert) {
+      assert.strictEqual(
+        distanceToPolyline({ x: 3, y: 4 }, [{ x: 0, y: 0 }]),
+        5,
+      );
+      assert.strictEqual(distanceToPolyline({ x: 3, y: 4 }, []), Infinity);
+    });
+  });
+
   module('affine matrices', function () {
     /**
      * A point mapped by a matrix, rounded off float error.
@@ -272,9 +295,21 @@ module('Unit | Utility | geometry', function () {
       );
     });
 
+    test("centroid is the points' mean, not the middle of their bounds", function (assert) {
+      assert.deepEqual(
+        centroid([
+          { x: 0, y: 0 },
+          { x: 0, y: 0 },
+          { x: 9, y: 3 },
+        ]),
+        { x: 3, y: 1 },
+      );
+    });
+
     test('they need something to hold', function (assert) {
       assert.throws(() => boundsOfPoints([]), /at least one point/);
       assert.throws(() => unionRects([]), /at least one rectangle/);
+      assert.throws(() => centroid([]), /at least one point/);
     });
   });
 });

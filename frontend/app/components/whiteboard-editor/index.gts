@@ -38,6 +38,10 @@ import {
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/path-geometry';
 import { smoothPath } from 'whiteboard-frontend/components/whiteboard-editor/utils/smooth-path';
 import {
+  outlineOf,
+  recognizeShape,
+} from 'whiteboard-frontend/components/whiteboard-editor/utils/recognize-shape';
+import {
   applyMatrix,
   distanceToSegment,
   inflateRect,
@@ -1145,7 +1149,9 @@ interface Signature {
 
 /**
  * An SVG whiteboard editor:  marker, eraser, select and pan tools,
- * with stroke color and size.
+ * with stroke color and size.  A marker stroke is smoothed as it ends, or,
+ * if it's clearly an ellipse, a rectangle or a triangle, replaced with that
+ * shape (see `endStroke`).
  *
  * V, H, M and E choose the tools (see `toolShortcut`).  Holding Space pans
  * with any tool, as does dragging with the middle button (see `onDragStart`).
@@ -3305,16 +3311,27 @@ export default class WhiteboardEditor extends Component<Signature> {
   }
 
   /**
-   * Smooths the stroke, and reports it.
+   * Smooths the stroke, and reports it.  A closed stroke that's clearly
+   * an ellipse, a rectangle or a triangle (see `recognizeShape`) is replaced
+   * with that shape instead, as the stroke's only edit:  it's what's saved,
+   * and what one undo takes away.  It's recognized on screen, as it's
+   * smoothed, so it works alike at any zoom, and the shape is mapped back
+   * into the drawing.
    *
    * @param gesture - the marker stroke
    */
   private endStroke(gesture: StrokeDrag): void {
     const { drawn, path, points } = gesture;
-    const scale = screenMatrix(this.drawing).a;
-    const d = formatPath(
-      smoothPath(points, SIMPLIFY_TOLERANCE_PX / scale, 1 / scale),
+    const screen = screenMatrix(this.drawing);
+    const scale = screen.a;
+    const shape = recognizeShape(
+      points.map((point) => applyMatrix(screen, point)),
     );
+    const d = shape
+      ? formatShape(mapNodes(outlineOf(shape), screen.inverse()))
+      : formatPath(
+          smoothPath(points, SIMPLIFY_TOLERANCE_PX / scale, 1 / scale),
+        );
     path.setAttribute('d', d);
     const created = { ...drawn, d };
     this.countPaths();

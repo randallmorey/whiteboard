@@ -14,6 +14,7 @@ import {
 import { tracked } from '@glimmer/tracking';
 import { present, setupRenderingTest } from 'whiteboard-frontend/tests/helpers';
 import {
+  circle,
   client,
   clipboardEvent,
   copyAndPaste,
@@ -36,6 +37,7 @@ import {
   isPathData,
   mapNodes,
   parseShape,
+  type Node,
   type Point,
 } from 'whiteboard-frontend/utils/path-data';
 import { smoothPath } from 'whiteboard-frontend/components/whiteboard-editor/utils/smooth-path';
@@ -1877,6 +1879,212 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       await click('[aria-label="Redo"]');
       assert.strictEqual(paths().length, 1, 'the stroke is redone');
       assert.dom(DRAWING).hasAttribute('viewBox', '-200 -100 1600 900');
+    });
+  });
+
+  module('shapes', function () {
+    /**
+     * A hand-drawn polygon:  through the corners and back to the first,
+     * every `step` units, wobbling a unit off each side,
+     * alternately either way.  As in ember-notes.
+     *
+     * @param corners - in order round it
+     * @param step - how far apart the points are
+     * @returns the points
+     */
+    function polygon(corners: Point[], step = 10): [number, number][] {
+      const points: [number, number][] = [];
+      corners.forEach((a, index) => {
+        const b = present(corners[(index + 1) % corners.length], 'a corner');
+        const length = Math.hypot(b.x - a.x, b.y - a.y);
+        const count = Math.round(length / step);
+        for (let i = 0; i < count; i++) {
+          const off = i % 2 ? 1 : -1;
+          points.push([
+            a.x + ((b.x - a.x) * i) / count + (off * (a.y - b.y)) / length,
+            a.y + ((b.y - a.y) * i) / count + (off * (b.x - a.x)) / length,
+          ]);
+        }
+      });
+      const first = present(corners[0], 'a corner');
+      return [...points, [first.x, first.y]];
+    }
+
+    // A rectangle from (100, 100) to (400, 260).
+    const RECTANGLE = polygon([
+      { x: 100, y: 100 },
+      { x: 400, y: 100 },
+      { x: 400, y: 260 },
+      { x: 100, y: 260 },
+    ]);
+
+    /**
+     * @returns the only path's anchors
+     */
+    function nodes(): Node[] {
+      return allNodes(parseShape(path(0).getAttribute('d') ?? ''));
+    }
+
+    /**
+     * Asserts the only path is a circle:  four anchors, each with handles,
+     * in one closed subpath, its data as the API takes it.
+     *
+     * @param assert - QUnit's
+     * @param center - where it should be
+     * @param r - its radius
+     * @param within - how far off an anchor may be
+     */
+    function assertCircle(
+      assert: Assert,
+      center: Point,
+      r: number,
+      within: number,
+    ) {
+      const d = path(0).getAttribute('d') ?? '';
+      const shape = parseShape(d);
+      assert.strictEqual(shape.length, 1, 'one subpath');
+      assert.true(shape[0]?.closed, 'closed');
+      assert.true(D.test(d), `data the API takes: ${d}`);
+      assert.strictEqual(formatShape(shape), d, 'canonical');
+      const anchors = nodes();
+      assert.strictEqual(anchors.length, 4, 'four anchors');
+      assert.true(
+        anchors.every((node) => node.in && node.out),
+        'each with handles',
+      );
+      for (const { point } of anchors) {
+        const distance = Math.hypot(point.x - center.x, point.y - center.y);
+        assert.true(
+          Math.abs(distance - r) <= within,
+          `an anchor on the circle: ${distance} ≈ ${r}`,
+        );
+      }
+    }
+
+    test('a drawn circle is replaced with one, which is what is reported', async function (assert) {
+      await setup();
+
+      await drag(...circle(400, 300, 120));
+
+      assert.strictEqual(paths().length, 1);
+      assertCircle(assert, { x: 400, y: 300 }, 120, 3);
+      assert.dom(path(0)).hasAttribute('fill', 'none');
+      assert.dom(path(0)).hasAttribute('stroke', 'currentColor');
+      assert.dom(path(0)).hasAttribute('stroke-width', '4');
+      assert.dom(path(0)).hasClass('text-foreground');
+      const id = path(0).dataset['id'] ?? '';
+      assert.deepEqual(edits, [
+        [
+          'create',
+          {
+            id,
+            strokeColor: 'text-foreground',
+            strokeWidth: 4,
+            d: path(0).getAttribute('d') ?? '',
+          },
+        ],
+      ]);
+    });
+
+    test('a drawn rectangle is replaced with a level one', async function (assert) {
+      await setup();
+
+      await drag(...RECTANGLE);
+
+      const d = path(0).getAttribute('d') ?? '';
+      assert.true(/^M[^A-Z]+(L[^A-Z]+){3}Z$/.test(d), `lines, closed: ${d}`);
+      assert.true(D.test(d), 'data the API takes');
+      const [a, b, c, e] = nodes().map(({ point }) => point);
+      assert.true(!!(a && b && c && e), 'four anchors');
+      assert.strictEqual(a?.y, b?.y, 'a level top');
+      assert.strictEqual(c?.y, e?.y, 'a level bottom');
+      assert.strictEqual(b?.x, c?.x, 'an upright side');
+      assert.strictEqual(e?.x, a?.x, 'and another');
+      const xs = nodes().map(({ point }) => point.x);
+      const ys = nodes().map(({ point }) => point.y);
+      assert.true(Math.abs(Math.min(...xs) - 100) < 3, 'its left');
+      assert.true(Math.abs(Math.max(...xs) - 400) < 3, 'its right');
+      assert.true(Math.abs(Math.min(...ys) - 100) < 3, 'its top');
+      assert.true(Math.abs(Math.max(...ys) - 260) < 3, 'its bottom');
+      assert.strictEqual(edits.length, 1, 'reported once');
+    });
+
+    test('a drawn triangle is replaced with one', async function (assert) {
+      await setup();
+      const corners = [
+        { x: 200, y: 500 },
+        { x: 400, y: 100 },
+        { x: 640, y: 480 },
+      ];
+
+      await drag(...polygon(corners));
+
+      const d = path(0).getAttribute('d') ?? '';
+      assert.true(/^M[^A-Z]+(L[^A-Z]+){2}Z$/.test(d), `lines, closed: ${d}`);
+      for (const corner of corners) {
+        assert.true(
+          nodes().some(
+            ({ point }) =>
+              Math.hypot(point.x - corner.x, point.y - corner.y) < 6,
+          ),
+          `a corner near (${corner.x}, ${corner.y})`,
+        );
+      }
+      assert.strictEqual(edits.length, 1, 'reported once');
+    });
+
+    test('one undo takes a shape away, and redo draws it again', async function (assert) {
+      await setup();
+      await drag(...circle(400, 300, 120));
+      const [, created] = present(edits[0], 'the create') as ['create', Path];
+      edits = [];
+
+      await click('[aria-label="Undo"]');
+      assert.strictEqual(paths().length, 0, 'gone');
+      assert.deepEqual(edits, [['delete', created.id]]);
+      assert.dom('[aria-label="Undo"]').isDisabled('in one step');
+
+      edits = [];
+      await click('[aria-label="Redo"]');
+      assert.dom(path(0)).hasAttribute('d', created.d);
+      assert.deepEqual(edits, [['create', created]]);
+    });
+
+    test('an open stroke is smoothed as ever', async function (assert) {
+      await setup();
+
+      // Three quarters of a circle:  a C.
+      await drag(...circle(400, 300, 120).slice(0, 46));
+
+      const d = path(0).getAttribute('d') ?? '';
+      assert.false(d.includes('Z'), `open: ${d}`);
+      assert.true(/^M\S+ [^L]+$/.test(d), 'smoothed into curves');
+      assert.strictEqual(edits.length, 1);
+    });
+
+    // 20 units across is 10px in the test container, too small on screen to
+    // tell from a letter's loop.
+    test('a loop too small on screen is smoothed as ever', async function (assert) {
+      await setup();
+
+      await drag(...circle(400, 300, 20));
+
+      assert.false(
+        (path(0).getAttribute('d') ?? '').includes('Z'),
+        'not a shape',
+      );
+      assert.strictEqual(edits.length, 1);
+    });
+
+    test('a shape is recognized where it was drawn once panned', async function (assert) {
+      await setup([], 'Pan');
+      await drag([800, 450], [600, 350]);
+      assert.dom(DRAWING).hasAttribute('viewBox', '200 100 1600 900');
+      await click('[aria-label="Marker"]');
+
+      await drag(...circle(600, 400, 120));
+
+      assertCircle(assert, { x: 600, y: 400 }, 120, 3);
     });
   });
 

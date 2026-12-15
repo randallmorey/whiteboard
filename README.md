@@ -13,6 +13,8 @@ view, edit and delete it.
 ## What it does
 
 - Draw with a marker. Strokes are smoothed when you finish them.
+- Draw a triangle, rectangle, square, circle or ellipse in one stroke, ending
+  where you started, and it's replaced with a clean one when you finish.
 - Rub out strokes with the eraser. It erases only what it passes over, so it
   can cut a stroke in two; a stroke erased completely is deleted.
 - Pan around the board by dragging with the hand tool, by dragging with any

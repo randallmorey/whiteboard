@@ -110,6 +110,26 @@ export function lShape(): [number, number][] {
 }
 
 /**
+ * Every point round a circle, every 6° from its right, a little past where it
+ * started, as a hand closes one, wobbling by 2% of its radius either way.
+ * As in ember-notes.
+ *
+ * @param cx - its center's x
+ * @param cy - its center's y
+ * @param r - its radius
+ * @returns the points
+ */
+export function circle(cx: number, cy: number, r: number): [number, number][] {
+  const points: [number, number][] = [];
+  for (let degrees = 0; degrees <= 380; degrees += 6) {
+    const angle = (degrees * Math.PI) / 180;
+    const radius = r * (1 + 0.02 * Math.sin(3 * angle));
+    points.push([cx + radius * Math.cos(angle), cy + radius * Math.sin(angle)]);
+  }
+  return points;
+}
+
+/**
  * The modifier keys (or anything else) held during a pointer event,
  * e.g. `{ shiftKey: true }`.
  */

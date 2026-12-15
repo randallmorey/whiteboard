@@ -438,7 +438,7 @@ Connection IDs are made up per connection, so two tabs, even with the same clien
 | Another client changes a path | `GET /api/paths/{id}` per `{id}` message; none for `{id, deleted}` (§6) |
 | The changes socket reconnects | `GET /api/whiteboards/{slug}/paths`, applied in place |
 | Draw with the marker | No request while drawing: the socket streams the stroke's raw points as `stroke` messages (§6, *Presence*) |
-| Finish a marker stroke (a dot too) | A `strokeEnd` message, then one `POST /api/paths` with the same new `id` and the **smoothed** `d` |
+| Finish a marker stroke (a dot too) | A `strokeEnd` message, then one `POST /api/paths` with the same new `id` and the **smoothed** `d`, or, for a stroke recognized as a triangle, rectangle, square, circle or ellipse, that shape's closed `d` |
 | Move the pointer over the canvas | None; `cursor` messages on the socket, and `cursorGone` as it leaves (§6, *Presence*) |
 | Change color / width with a selection | One `PATCH` per selected path whose value differs: `{strokeColor}` / `{strokeWidth}` |
 | Change color / width with no selection | None; it sets the next stroke's style |
