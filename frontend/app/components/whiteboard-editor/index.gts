@@ -696,13 +696,13 @@ const cursor = modifier(
 
 /**
  * A pointer's arrow, in screen pixels, after the macOS one:  a head with
- * a vertical left edge and a 45° right one, and a tail that leans right.  Every
- * corner is a circular arc:  the tip just slightly, at 0.5, and the others as
- * round as their edges allow up to 2:  the head's base and the tail's end are
- * too short for 2 at both ends, so their arcs meet, at 1.2 to 1.4.  It's set
- * so its outline, 2 wide and painted under the fill (half of it showing),
- * comes to its point at the origin:  the outermost point of the tip's arc,
- * along the tip's bisector.
+ * a vertical left edge and a 45° right one, and a tail that leans right.
+ * Every corner is a circular arc:  the tip just slightly, at 0.5,
+ * and the others as round as their edges allow up to 2:  the head's base and
+ * the tail's end are too short for 2 at both ends, so their arcs meet, at 1.2
+ * to 1.4.  It's set so its outline, 2 wide and painted under the fill
+ * (half of it showing), comes to its point at the origin:  the outermost
+ * point of the tip's arc, along the tip's bisector.
  */
 const CURSOR_ARROW_PATH =
   'M0.07 1.39L0.07 12.59A1.33 1.33 0 0 0 2.32 13.55' +
@@ -711,8 +711,8 @@ const CURSOR_ARROW_PATH =
   'A1.19 1.19 0 0 0 9.03 9.14L0.93 1.03A0.5 0.5 0 0 0 0.07 1.39Z';
 
 /**
- * The arrow's transform:  a little larger than its path, about its tip, so
- * the tip stays on the cursor's point.
+ * The arrow's transform:  a little larger than its path, about its tip,
+ * so the tip stays on the cursor's point.
  */
 const CURSOR_ARROW_TRANSFORM = 'scale(1.2)';
 
