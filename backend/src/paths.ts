@@ -38,15 +38,32 @@ export interface Path extends PathInput {
 }
 
 /**
- * The columns of a `Path`.
+ * A path as the database returns it, with its groups as JSON.
+ */
+type PathRow = Omit<Path, 'groupIds'> & { groupIds: string };
+
+/**
+ * The columns of a `PathRow`.
  */
 const COLUMNS = `
   paths.id,
   paths.whiteboard_id AS "whiteboardId",
   paths.stroke_color AS "strokeColor",
   paths.stroke_width AS "strokeWidth",
-  paths.d
+  paths.d,
+  paths.group_ids AS "groupIds"
 `;
+
+/**
+ * Parses the groups of a path that the database returned.
+ *
+ * @param row the row, if there is one
+ * @returns the path, or `undefined` if there is no row
+ */
+function toPath(row: PathRow | undefined): Path | undefined {
+  // The column's check makes it an array, and the API's rules, of IDs.
+  return row && { ...row, groupIds: JSON.parse(row.groupIds) as string[] };
+}
 
 /**
  * Finds a path.
@@ -56,7 +73,9 @@ const COLUMNS = `
  * @returns the path, or `undefined` if there is none
  */
 function find(db: Database, id: string): Path | undefined {
-  return queryOne<Path>(db, `SELECT ${COLUMNS} FROM paths WHERE id = ?1`, id);
+  return toPath(
+    queryOne<PathRow>(db, `SELECT ${COLUMNS} FROM paths WHERE id = ?1`, id),
+  );
 }
 
 /**
@@ -74,17 +93,21 @@ function insert(
   input: NewPathInput,
 ): Path | undefined {
   try {
-    return queryOne<Path>(
-      db,
-      `INSERT INTO paths (id, whiteboard_id, stroke_color, stroke_width, d)
-       VALUES (?1, ?2, ?3, ?4, ?5)
-       ON CONFLICT (id) DO NOTHING
-       RETURNING ${COLUMNS}`,
-      id,
-      input.whiteboardId,
-      input.strokeColor,
-      input.strokeWidth,
-      input.d,
+    return toPath(
+      queryOne<PathRow>(
+        db,
+        `INSERT INTO paths
+           (id, whiteboard_id, stroke_color, stroke_width, d, group_ids)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT (id) DO NOTHING
+         RETURNING ${COLUMNS}`,
+        id,
+        input.whiteboardId,
+        input.strokeColor,
+        input.strokeWidth,
+        input.d,
+        JSON.stringify(input.groupIds ?? []),
+      ),
     );
   } catch (error) {
     throw isSqliteError(error, SQLITE_ERROR.foreignKeyViolation)
@@ -114,7 +137,7 @@ export function addPathRoutes(
 
     // There are no rows if the whiteboard doesn't exist, and one row of nulls
     // if it's empty.
-    const rows = queryAll<Path | { id: null }>(
+    const rows = queryAll<PathRow | { id: null }>(
       db,
       `SELECT ${COLUMNS}
        FROM whiteboards
@@ -128,7 +151,7 @@ export function addPathRoutes(
       throw notFound('whiteboard');
     }
 
-    res.json(rows.filter(({ id }) => id !== null));
+    res.json(rows.flatMap((row) => (row.id === null ? [] : [toPath(row)])));
   });
 
   router.post('/paths', parseBody, (req, res) => {
@@ -179,18 +202,22 @@ export function addPathRoutes(
     }
 
     const changes = validatePathChanges(body);
-    const path = queryOne<Path>(
-      db,
-      `UPDATE paths SET
-         stroke_color = COALESCE(?2, stroke_color),
-         stroke_width = COALESCE(?3, stroke_width),
-         d = COALESCE(?4, d)
-       WHERE id = ?1
-       RETURNING ${COLUMNS}`,
-      id,
-      changes.strokeColor,
-      changes.strokeWidth,
-      changes.d,
+    const path = toPath(
+      queryOne<PathRow>(
+        db,
+        `UPDATE paths SET
+           stroke_color = COALESCE(?2, stroke_color),
+           stroke_width = COALESCE(?3, stroke_width),
+           d = COALESCE(?4, d),
+           group_ids = COALESCE(?5, group_ids)
+         WHERE id = ?1
+         RETURNING ${COLUMNS}`,
+        id,
+        changes.strokeColor,
+        changes.strokeWidth,
+        changes.d,
+        changes.groupIds && JSON.stringify(changes.groupIds),
+      ),
     );
 
     if (!path) {

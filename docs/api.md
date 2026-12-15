@@ -40,8 +40,19 @@ If a create omits `slug`, the server generates 12 characters from `23456789abcde
 | `strokeColor` | string | no | create (required), update | One of the five values below. |
 | `strokeWidth` | number | no | create (required), update | `2`, `4`, `8` or `16`, as a JSON number. |
 | `d` | string | no | create (required), update | Grammar below, 1–100,000 characters. |
+| `groupIds` | array of string UUIDs | no | create (optional, default `[]`), update | The groups the path is in, **outermost first**. At most 100 distinct lowercase UUIDs. `[]` for none. Always returned. |
 
-The only field beyond the user's list is `id`. Clients generate it so a stroke can be drawn and edited before its create returns, and so a retried create is harmless. There are deliberately no timestamps, fill, opacity, transform, group or z-index.
+The only fields beyond the user's list are `id` and `groupIds`. Clients generate `id` so a stroke can be drawn and edited before its create returns, and so a retried create is harmless. There are deliberately no timestamps, fill, opacity, transform or z-index.
+
+**Groups** are stored on their paths, not as a resource of their own. A group is the set of paths whose `groupIds` contain its ID; it exists while any path does, so deleting a group's last path leaves nothing behind, and there's nothing to create, delete or keep in step. Clients make group IDs up, like path IDs. Grouping and ungrouping are ordinary `PATCH {groupIds}` of each path involved, so they're saved, queued, retried, streamed (§6) and undone exactly like any other edit, and stay last-write-wins per field.
+
+- **Nesting.** A group grouped with others is nested in the new one, as `<g>`s nest in SVG: grouping prepends the new group's ID to each path's `groupIds`, and ungrouping removes the first. A path's outermost group, `groupIds[0]`, is the **item** the select tool takes whole: selecting any of its paths selects them all. A path with `[]` is an item on its own.
+- **Reading.** Groups are read by prefix: two paths are in the same group at depth *n* only if their first *n* + 1 IDs are equal. So concurrent edits that leave paths disagreeing about a group's parent still read as a tree, never a cycle.
+- **Validation.** Only the shape of `groupIds` is checked: an array of at most 100 distinct lowercase UUIDs. The server doesn't interpret it, so an ID needn't be on any other path.
+- **Order.** Grouping never restacks anything (see *Order* below), so a group's paths needn't be adjacent, and other paths may sit between them.
+- **Copies** (paste, duplicate, Alt-drag) are put in new groups: each group copied gets a fresh ID, the same on every copy in it, so the copies keep their structure but never join the originals' groups, even pasted into another board.
+
+Why not a `groups` table with `parentId`? It would need its own endpoints, change messages, ordering against path creates, and clean-up of empty groups, and a group and its paths could fall out of step between requests. On the path, grouping is one more mutable field, and an empty group can't exist. A single nullable `groupId` would be smaller, but couldn't nest groups as ember-notes does.
 
 **`strokeColor`**, copied from ember-notes' `app/utils/drawing.ts` lines 22–58 (`COLORS[].stroke`):
 
@@ -76,7 +87,7 @@ Valid: `M10 20L10 20` (a dot), `M-5 -3L4.25 8`, `M0 0L9 0L9 9Z`, `M0 0L1 1M5 5L6
 
 **Rendering.** Every client draws a path as `<path d="…" class="{strokeColor}" stroke="currentColor" stroke-width="{strokeWidth}" fill="none" stroke-linecap="round" stroke-linejoin="round">`. Moving, scaling and rotating rewrite `d` and never add a `transform`.
 
-**Order (z-order).** Paths stack in the order the server first stored them, later ones on top. Lists are returned bottom to top. Order isn't a field and updates never change it. Clients must send creates one at a time, in drawing order. A path deleted and re-created with the same `id` goes on top.
+**Order (z-order).** Paths stack in the order the server first stored them, later ones on top. Lists are returned bottom to top. Order isn't a field and updates never change it, `groupIds` included. Clients must send creates one at a time, in drawing order. A path deleted and re-created with the same `id` goes on top.
 
 ## 3. Endpoints
 
@@ -89,7 +100,7 @@ Valid: `M10 20L10 20` (a dot), `M-5 -3L4.25 8`, `M0 0L9 0L9 9Z`, `M0 0L1 1M5 5L6
 | `GET /api/whiteboards/:slug/paths` | List its paths, bottom to top | 200 Path[] | 404 |
 | `POST /api/paths` | Create | 201 Path, or 200 if already stored | 400, 404, 409 `id_taken`, 413, 422 |
 | `GET /api/paths/:id` | Read | 200 Path | 404 |
-| `PATCH /api/paths/:id` | Change color, width and/or `d` | 200 Path | 400, 404, 413, 422 |
+| `PATCH /api/paths/:id` | Change color, width, `d` and/or `groupIds` | 200 Path | 400, 404, 413, 422 |
 | `DELETE /api/paths/:id` | Delete | 204 | none |
 | `GET /api/whiteboards/:slug/changes` | WebSocket: the board's path changes (§6) | 101 | refused before the upgrade |
 
@@ -215,14 +226,16 @@ GET /api/whiteboards/team-planning/paths
     "whiteboardId": "0b0f7c9e-6f1a-4c55-9a39-1f2d4c3b7a10",
     "strokeColor": "text-foreground",
     "strokeWidth": 4,
-    "d": "M100 100L300 100L300 300"
+    "d": "M100 100L300 100L300 300",
+    "groupIds": []
   },
   {
     "id": "a3f1de7c-92bd-4e0b-8a8e-5f3fb6f0c9d2",
     "whiteboardId": "0b0f7c9e-6f1a-4c55-9a39-1f2d4c3b7a10",
     "strokeColor": "text-primary-500",
     "strokeWidth": 8,
-    "d": "M40 60C48.5 71.25 90 120 140 118"
+    "d": "M40 60C48.5 71.25 90 120 140 118",
+    "groupIds": ["7d1c2b3a-4e5f-4a6b-8c7d-9e0f1a2b3c4d"]
   }
 ]
 ```
@@ -241,7 +254,7 @@ POST /api/paths
   "d": "M100 100L300 100L300 300"
 }
 ```
-201 with the same object (200 if it was already stored). Errors:
+201 with the same object and `"groupIds": []` (200 if it was already stored). A create may give `groupIds`, as an undo or a paste of grouped paths does. Errors:
 ```http
 404 Not Found
 
@@ -287,8 +300,15 @@ PATCH /api/paths/5f0c7a52-3d0f-4f0e-8a67-0a3c1c8f2b11
   "whiteboardId": "0b0f7c9e-6f1a-4c55-9a39-1f2d4c3b7a10",
   "strokeColor": "text-danger-500",
   "strokeWidth": 4,
-  "d": "M100 100L300 100L300 300"
+  "d": "M100 100L300 100L300 300",
+  "groupIds": []
 }
+```
+Grouping, `{ "groupIds": ["7d1c2b3a-4e5f-4a6b-8c7d-9e0f1a2b3c4d"] }`, gives 200 likewise; `{ "groupIds": [] }` ungroups. Invalid, `{ "groupIds": ["7D1C2B3A-4E5F-4A6B-8C7D-9E0F1A2B3C4D"] }`:
+```http
+422 Unprocessable Content
+
+{ "error": { "code": "validation_failed", "message": "The request is invalid.", "fields": { "groupIds": "Must be an array of at most 100 distinct lowercase UUIDs." } } }
 ```
 An immutable field, `{ "whiteboardId": "…" }`:
 ```http
@@ -333,7 +353,7 @@ The server adds the socket to the board **before** the client sees it open. So a
 
 | Message | Meaning | Client does |
 | --- | --- | --- |
-| `{"id":"<pathId>"}` | The path was created or edited | `GET /api/paths/:id`, then draws it: in place if it's already drawn, else on top. A 404 means it was deleted since. |
+| `{"id":"<pathId>"}` | The path was created or edited, including grouped or ungrouped | `GET /api/paths/:id`, then draws it: in place if it's already drawn, else on top, in the groups it reads. A 404 means it was deleted since. |
 | `{"id":"<pathId>","deleted":true}` | The path was deleted | Removes it, with no request |
 
 | Request | Tells the board's other sockets |
@@ -443,17 +463,21 @@ Connection IDs are made up per connection, so two tabs, even with the same clien
 | Change color / width with a selection | One `PATCH` per selected path whose value differs: `{strokeColor}` / `{strokeWidth}` |
 | Change color / width with no selection | None; it sets the next stroke's style |
 | Move, scale or rotate a selection | While dragging, `edit` then `transform` messages on the socket (§6, *Presence*). On release, `editEnd`, then one `PATCH {d}` per path whose `d` changed; none if nothing moved, and the `editEnd` is cancelled |
-| Alt-drag a selection | While dragging, `edit` (with the copies' new IDs) then `transform` messages. On release, `editEnd`, then one `POST /api/paths` per copy |
+| Alt-drag a selection | While dragging, `edit` (with the copies' new IDs) then `transform` messages. On release, `editEnd`, then one `POST /api/paths` per copy, in new groups as for a duplicate |
 | Delete a selection | One `DELETE` per path |
-| Copy a selection | None; the paths go to the system clipboard |
+| Copy a selection | None; the paths go to the system clipboard, their groups as nested `<g>` elements, without IDs |
 | Cut a selection | As copying, then as deleting it: one `DELETE` per path |
-| Paste paths | One `POST /api/paths` per pasted path, bottom to top, each with a new `id`, so they go on top in their order |
-| Duplicate a selection (Cmd/Ctrl+D) | As pasting it: one `POST /api/paths` per path, bottom to top, each with a new `id`; the clipboard is left alone |
+| Paste paths | One `POST /api/paths` per pasted path, bottom to top, each with a new `id`, so they go on top in their order, and `groupIds` with a new ID for each group pasted, if any (§2, *Groups*). A group whose paths weren't adjacent pastes with them adjacent |
+| Duplicate a selection (Cmd/Ctrl+D) | As pasting it: one `POST /api/paths` per path, bottom to top, each with a new `id` and new group IDs; the clipboard is left alone |
 | Nudge a selection with the arrow keys | One `PATCH {d}` per selected path on each press. A run of presses is one undo step, so undoing it sends one `PATCH {d}` per path, back to its data before the run |
 | Escape during a drag | None, as a drag only writes when it ends: a stroke's `strokeEnd` or an edit's `editEnd` is sent cancelled (§6, *Presence*) |
-| Select, deselect, select all, marquee, choose a tool (by its button or key), pan | None |
-| Erase | While dragging, `erase` messages with the sweep (§6, *Presence*). On release, `editEnd`, then per path erased, `PATCH {d}` if ink is left, else `DELETE`. As in ember-notes, the pieces stay subpaths of the **same** path, so erasing never creates one. |
-| Undo/redo | Of a create: `DELETE` / `POST` with the same `id`. Of a delete: `POST` with the same `id` (goes on top) / `DELETE`. Of an edit: `PATCH` with the earlier or later values, one per path, only for the fields that differ. Of a recognized shape: the first undo sends `PATCH {d}` with the smoothed stroke's `d`, and the second a `DELETE`; the first redo sends a `POST` with the smoothed `d`, and the second a `PATCH {d}` with the shape's. |
+| Select, deselect, select all, marquee, choose a tool (by its button or key), pan | None. A click or marquee that reaches a grouped path selects every path of its outermost group |
+| Group a selection (Cmd/Ctrl+G, two or more items) | One `PATCH {groupIds}` per path of the selected items, bottom to top, each with one new group ID prepended. Nothing is restacked |
+| Ungroup a selection (Shift+Cmd/Ctrl+G, a group selected) | One `PATCH {groupIds}` per path of the selected groups, bottom to top, each with its first group ID removed (`[]` once in none) |
+| Erase | While dragging, `erase` messages with the sweep (§6, *Presence*). On release, `editEnd`, then per path erased, `PATCH {d}` if ink is left, else `DELETE`. As in ember-notes, the pieces stay subpaths of the **same** path, so erasing never creates one, and they stay in its groups. |
+| Undo/redo | Of a create: `DELETE` / `POST` with the same `id`. Of a delete: `POST` with the same `id` (goes on top) / `DELETE`. Of an edit: `PATCH` with the earlier or later values, one per path, only for the fields that differ. Of a recognized shape: the first undo sends `PATCH {d}` with the smoothed stroke's `d`, and the second a `DELETE`; the first redo sends a `POST` with the smoothed `d`, and the second a `PATCH {d}` with the shape's. A path that comes back is created with the `groupIds` it had. |
+| Undo/redo a group | One step. Undo: one `PATCH {groupIds}` per path with its groups before (`[]` if none). Redo: the same paths' `PATCH {groupIds}` with the **same** new group ID again |
+| Undo/redo an ungroup | One step. Undo: one `PATCH {groupIds}` per path, putting the removed group ID back first. Redo: the same `PATCH`es as the ungroup |
 
 **Ordering.** One first-in-first-out queue, one request in flight at a time, for all path writes. That alone gives correct order per path (a create always lands before its edits) and correct z-order. No debouncing or coalescing is needed.
 
@@ -496,8 +520,13 @@ CREATE TABLE paths (
 ) STRICT;
 
 CREATE INDEX paths_whiteboard_id_position_idx ON paths (whiteboard_id, position);
+
+-- 002_group_ids.sql:  the groups a path is in, outermost first, as a JSON
+-- array; existing paths are in none.
+ALTER TABLE paths ADD COLUMN group_ids TEXT NOT NULL DEFAULT '[]'
+  CHECK (json_valid(group_ids) AND json_type(group_ids) = 'array');
 ```
 
-Reserved slugs and the `d` grammar are enforced in the application. Foreign keys are turned on for every connection.
+Reserved slugs, the `d` grammar and the rules for group IDs are enforced in the application. Foreign keys are turned on for every connection.
 
-Migrations are numbered plain SQL files in `backend/migrations/` (`001_init.sql`), applied in name order at server start and test setup. Each runs in a `BEGIN IMMEDIATE` transaction and is recorded in `schema_migrations (name TEXT NOT NULL PRIMARY KEY) STRICT`. Forward only; no migration library or ORM.
+Migrations are numbered plain SQL files in `backend/migrations/` (`001_init.sql`, `002_group_ids.sql`), applied in name order at server start and test setup. Each runs in a `BEGIN IMMEDIATE` transaction and is recorded in `schema_migrations (name TEXT NOT NULL PRIMARY KEY) STRICT`. Forward only; no migration library or ORM.

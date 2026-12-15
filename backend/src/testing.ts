@@ -410,18 +410,22 @@ export async function startTestApi(siteDir?: string): Promise<TestApi> {
 }
 
 /**
- * Creates valid fields for a new path.
+ * Creates valid fields for a new path, in no group.  Its groups are given,
+ * though they're optional, so that it's what the API returns.
  *
  * @param whiteboardId the ID of its whiteboard
  * @returns the fields
  */
-export function newPath(whiteboardId: string): NewPathInput & { id: string } {
+export function newPath(
+  whiteboardId: string,
+): NewPathInput & { id: string; groupIds: string[] } {
   return {
     id: randomUUID(),
     whiteboardId,
     strokeColor: 'text-foreground',
     strokeWidth: 4,
     d: 'M100 100L300 100L300 300',
+    groupIds: [],
   };
 }
 

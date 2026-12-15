@@ -76,6 +76,12 @@ import {
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/cursors';
 import { samePaths } from 'whiteboard-frontend/components/whiteboard-editor/utils/selection';
 import {
+  MAX_GROUP_DEPTH,
+  copyGroups,
+  itemOf,
+  withGroups,
+} from 'whiteboard-frontend/components/whiteboard-editor/utils/groups';
+import {
   clipboardMarkup,
   parseClipboard,
   type CopiedPath,
@@ -306,11 +312,18 @@ export function historyCommand(
 }
 
 /**
+ * What an editing shortcut does (see `editCommand`).
+ */
+export type EditCommand = 'duplicate' | 'selectAll' | 'group' | 'ungroup';
+
+/**
  * Reads the editing shortcuts as `historyCommand` reads its own, and as
- * ember-notes reads its group shortcut:  Mod-d duplicates and Mod-a selects
- * every path, where Mod is ⌘ on Apple platforms and Ctrl elsewhere.
- * Shift, Alt or the other platform's modifier makes it another shortcut.
- * Shift may uppercase the key, so case doesn't matter.
+ * ember-notes reads its group shortcut:  Mod-d duplicates, Mod-a selects
+ * every path, and as in ember-notes and Illustrator, Mod-g groups and
+ * Shift-Mod-g ungroups, where Mod is ⌘ on Apple platforms and Ctrl elsewhere.
+ * Alt or the other platform's modifier makes it another shortcut, and so does
+ * Shift, but for ungrouping.  Shift may uppercase the key, so case
+ * doesn't matter.
  *
  * @param event - a `keydown`
  * @param apple - whether ⌘ is the modifier
@@ -319,11 +332,13 @@ export function historyCommand(
 export function editCommand(
   event: ShortcutKeys,
   apple = IS_APPLE,
-): 'duplicate' | 'selectAll' | undefined {
+): EditCommand | undefined {
   const mod = apple ? event.metaKey : event.ctrlKey;
   const other = apple ? event.ctrlKey : event.metaKey;
-  if (!mod || other || event.altKey || event.shiftKey) return undefined;
+  if (!mod || other || event.altKey) return undefined;
   const key = event.key.toLowerCase();
+  if (key === 'g') return event.shiftKey ? 'ungroup' : 'group';
+  if (event.shiftKey) return undefined;
   if (key === 'd') return 'duplicate';
   if (key === 'a') return 'selectAll';
   return undefined;
@@ -440,13 +455,15 @@ interface MarqueeGeometry {
 }
 
 /**
- * A path a marquee may select.  `geometry` is found from its data the first
- * time a move tests it, not as the marquee starts, so a press stays quick
- * however long the strokes.  It's kept from then on, as nothing changes it
- * meanwhile (see `touchesMarquee`).
+ * A path a marquee may select, and its item (see `itemOf`), all of whose
+ * paths a marquee touching it selects.  `geometry` is found from its data
+ * the first time a move tests it, not as the marquee starts, so a press stays
+ * quick however long the strokes.  It's kept from then on, as nothing changes
+ * it meanwhile (see `touchesMarquee`).
  */
 interface MarqueeCandidate {
   selection: Selection;
+  item: string;
   geometry?: MarqueeGeometry;
 }
 
@@ -805,6 +822,7 @@ function isDragging(press: Press, event: PointerEvent): boolean {
 function createPath(path: Path): SVGPathElement {
   const element = document.createElementNS(SVG_NS, 'path');
   element.dataset['id'] = path.id;
+  setGroups(element, path.groupIds);
   element.setAttribute('d', path.d);
   element.setAttribute('class', path.strokeColor);
   element.setAttribute('stroke', 'currentColor');
@@ -840,6 +858,43 @@ function dataOf(path: SVGPathElement): string {
 }
 
 /**
+ * Where a drawn path's groups are, outermost first, space-separated, as IDs
+ * have no spaces.  Left off a path in none.
+ */
+const GROUPS_ATTRIBUTE = 'data-groups';
+
+/**
+ * @param path - a drawn path
+ * @returns the groups it's in, outermost first (see `itemOf`)
+ */
+function groupsOf(path: SVGPathElement): string[] {
+  return path.getAttribute(GROUPS_ATTRIBUTE)?.split(' ') ?? [];
+}
+
+/**
+ * @param path - a drawn path, or one being made
+ * @param groupIds - the groups it's in now, outermost first
+ */
+function setGroups(
+  path: SVGPathElement,
+  groupIds: readonly string[] = [],
+): void {
+  if (groupIds.length > 0) {
+    path.setAttribute(GROUPS_ATTRIBUTE, groupIds.join(' '));
+  } else {
+    path.removeAttribute(GROUPS_ATTRIBUTE);
+  }
+}
+
+/**
+ * @param path - a drawn path
+ * @returns its item, which the select tool takes whole (see `itemOf`)
+ */
+function itemOfPath(path: SVGPathElement): string {
+  return itemOf({ id: idOf(path), groupIds: groupsOf(path) });
+}
+
+/**
  * @param path - a drawn path
  * @returns what it draws now
  */
@@ -850,16 +905,19 @@ function pathOf(path: SVGPathElement): Path {
 /**
  * @param path - a drawn path
  * @param d - other data, such as what it drew before an erase (see `endErase`)
- * @returns it, with its color and width, but that data
+ * @returns it, with its color, width and groups, but that data
  */
 function pathWith(path: SVGPathElement, d: string): Path {
-  return {
-    id: idOf(path),
-    // The editor only ever sets these to a stroke color and width.
-    strokeColor: path.getAttribute('class') as StrokeColor,
-    strokeWidth: Number(path.getAttribute('stroke-width')) as StrokeWidth,
-    d,
-  };
+  return withGroups<Path>(
+    {
+      id: idOf(path),
+      // The editor only ever sets these to a stroke color and width.
+      strokeColor: path.getAttribute('class') as StrokeColor,
+      strokeWidth: Number(path.getAttribute('stroke-width')) as StrokeWidth,
+      d,
+    },
+    groupsOf(path),
+  );
 }
 
 /**
@@ -1166,13 +1224,26 @@ interface Signature {
  * (see `selectAll`).  Delete and Backspace delete the selection,
  * and the arrow keys nudge it (see `nudge`).
  *
+ * Groups work as ember-notes' do, but are stored on their paths, as a board
+ * is a flat list (see `itemOf`):  Mod-g groups two or more selected items,
+ * nesting groups in the new one, and Shift-Mod-g ungroups each selected group
+ * one level (see `group` and `ungroup`).  Neither restacks anything,
+ * as the API never reorders paths, so a group's paths may have others
+ * between them.  The select tool takes whole items:  a click, a Shift-click
+ * or a marquee that reaches a grouped path takes every path of its outermost
+ * group (see `wholeItems`), so moving, scaling, rotating, restyling,
+ * deleting and copying act on whole groups.  The eraser ignores groups, as in
+ * ember-notes:  pieces stay in their path's groups, and a group goes once its
+ * last path does.  Copies, however made, are grouped as what they copy,
+ * in new groups of their own (see `copyGroups`).
+ *
  * The eraser rubs out whatever ink it sweeps over, as in ember-notes
  * (see `eraseTo`), splitting strokes where it cuts them:  their pieces stay
  * one path, with its ID, color and width.  A path erased whole is deleted.
  * Its outline, at its reach, is the cursor (see `eraser`).
  *
- * Every edit (stroke, erase, move, nudge, scale, rotate, restyle, delete, cut,
- * paste, duplicate) is reported at once, path by path.
+ * Every edit (stroke, erase, move, nudge, scale, rotate, restyle, group,
+ * ungroup, delete, cut, paste, duplicate) is reported at once, path by path.
  * Selecting isn't an edit.
  *
  * Each edit is one step of the undo history (see `undo` and `redo`), as in
@@ -2011,7 +2082,8 @@ export default class WhiteboardEditor extends Component<Signature> {
 
   /**
    * One edit, for a paste and a duplicate.  Each path is drawn anew,
-   * with a new ID, on top, in the order given, and reported as created,
+   * with a new ID, in new groups grouped as the copied ones are
+   * (see `copyGroups`), on top, in the order given, and reported as created,
    * so it's saved like a stroke.  They become the selection, switching to
    * the select tool, which is the only one that keeps one, and focusing
    * the canvas, so Delete and the arrow keys act on them at once
@@ -2024,7 +2096,7 @@ export default class WhiteboardEditor extends Component<Signature> {
   private addCopies(copied: readonly CopiedPath[]): boolean {
     const shapes = copied.map(({ d }) => parseShape(d));
     const offset = this.pasteOffset(shapes);
-    const created: Path[] = copied.map((path, index) => {
+    const created: Path[] = copyGroups(copied).map((path, index) => {
       const shape = shapes[index];
       assert('Each copied path has a shape', shape);
       const d = formatShape(mapNodes(shape, offset));
@@ -2058,6 +2130,116 @@ export default class WhiteboardEditor extends Component<Signature> {
       this.canHit(path),
     );
     if (all.length > 0) this.selectAs(all);
+  }
+
+  /**
+   * Read from the drawing, so it's only as fresh as the selection,
+   * which grouping and ungrouping replace too.
+   *
+   * @returns whether grouping is possible, which needs two or more items
+   *          selected (see `itemOf`), as one is already one thing to select,
+   *          even a group
+   */
+  get canGroup(): boolean {
+    return (
+      new Set(this.selections.map(({ path }) => itemOfPath(path))).size > 1
+    );
+  }
+
+  /**
+   * @returns whether ungrouping is possible, which needs a group selected
+   */
+  get canUngroup(): boolean {
+    return this.selections.some(({ path }) => groupsOf(path).length > 0);
+  }
+
+  /**
+   * One edit:  puts every path of the selected items (see `itemsOf`) in a new
+   * group, inside the groups each was in, so a group grouped with others is
+   * nested in the new one, as in ember-notes.  Each path is reported with its
+   * new groups, and stays where it's stacked.  The whole group becomes
+   * the selection, which it already was if the select tool chose it,
+   * so the box keeps its angle.  If it would put a path in more than
+   * `MAX_GROUP_DEPTH` groups, as the API takes, nothing is grouped.
+   *
+   * Mod-g (see `onEditKey`) comes here, checking `canGroup` first.
+   * Mid-drag it does nothing, like undo.
+   */
+  @action
+  group(): void {
+    if (this.gesture || !this.canGroup) return;
+    const paths = this.itemsOf(this.selections.map(({ path }) => path));
+    if (paths.some((path) => groupsOf(path).length >= MAX_GROUP_DEPTH)) return;
+    const groupId = randomUuid();
+    this.regroup(paths, (groupIds) => [groupId, ...groupIds]);
+    this.selections = paths.map(selectPath);
+  }
+
+  /**
+   * One edit:  takes every path of each selected group (see `itemOf`) out of
+   * that group, one level, so a group nested in it is a group of its own
+   * again, as ember-notes unwraps a `<g>`.  Each path is reported with its
+   * new groups, and the selection stays as it was, so the box keeps its angle.
+   *
+   * Shift-Mod-g (see `onEditKey`) comes here, checking `canUngroup` first.
+   * Mid-drag it does nothing, like undo.
+   */
+  @action
+  ungroup(): void {
+    if (this.gesture || !this.canUngroup) return;
+    const grouped = this.selections
+      .map(({ path }) => path)
+      .filter((path) => groupsOf(path).length > 0);
+    this.regroup(this.itemsOf(grouped), (groupIds) => groupIds.slice(1));
+  }
+
+  /**
+   * Reports each path's new groups, as one step of the history.
+   *
+   * @param paths - the paths to regroup, bottom to top
+   * @param change - from a path's groups to its new ones, outermost first
+   */
+  private regroup(
+    paths: readonly SVGPathElement[],
+    change: (groupIds: string[]) => string[],
+  ): void {
+    const changes = paths.map((path): PathChange => {
+      const before = pathOf(path);
+      const groupIds = change(groupsOf(path));
+      setGroups(path, groupIds);
+      this.args.onUpdate(before.id, { groupIds });
+      return { id: before.id, before, after: pathOf(path) };
+    });
+    this.record(changes);
+  }
+
+  /**
+   * Every path of the paths' items, even those hidden for others' edits,
+   * which are as much in their groups as any.
+   *
+   * @param paths - drawn paths
+   * @returns every drawn path in their items (see `itemOf`), bottom to top
+   */
+  private itemsOf(paths: readonly SVGPathElement[]): SVGPathElement[] {
+    const items = new Set(paths.map(itemOfPath));
+    return [...this.drawing.querySelectorAll('path')].filter((path) =>
+      items.has(itemOfPath(path)),
+    );
+  }
+
+  /**
+   * What the select tool takes for the paths, as ember-notes' move tool takes
+   * whole items:  every path of their items (see `itemsOf`), but those hidden
+   * for others' edits, unless already selected (see `canHit`),
+   * as a marquee skips them.
+   *
+   * @param paths - drawn paths, such as one clicked
+   * @returns them, and the rest of their items, bottom to top
+   */
+  private wholeItems(paths: readonly SVGPathElement[]): SVGPathElement[] {
+    return this.itemsOf(paths).filter(
+      (path) => paths.includes(path) || this.canHit(path),
+    );
   }
 
   /**
@@ -2576,6 +2758,7 @@ export default class WhiteboardEditor extends Component<Signature> {
     element.setAttribute('d', path.d);
     element.setAttribute('class', path.strokeColor);
     element.setAttribute('stroke-width', String(path.strokeWidth));
+    setGroups(element, path.groupIds);
     return element;
   }
 
@@ -2615,6 +2798,11 @@ export default class WhiteboardEditor extends Component<Signature> {
       path.setAttribute('d', target.d);
       changes.d = target.d;
     }
+    const groupIds = target.groupIds ?? [];
+    if (groupsOf(path).join(' ') !== groupIds.join(' ')) {
+      setGroups(path, groupIds);
+      changes.groupIds = groupIds;
+    }
     return changes;
   }
 
@@ -2634,16 +2822,19 @@ export default class WhiteboardEditor extends Component<Signature> {
   };
 
   /**
-   * Duplicates or selects all on the editing shortcuts (see `editCommand`),
-   * wherever focus is, as undo does, unless it's in text, which has its own
-   * select all.  Unlike ember-notes' group shortcut, which only the focused
-   * canvas takes, as a note holds several editors and text around them.
+   * Duplicates, selects all, groups or ungroups on the editing shortcuts
+   * (see `editCommand`), wherever focus is, as undo does, unless it's in text,
+   * which has its own select all.  Unlike ember-notes' group shortcut,
+   * which only the focused canvas takes, as a note holds several editors and
+   * text around them.
    *
    * Select all is always default-prevented there, as the page's own would
    * only highlight the toolbar.  Duplicate is only with a selection, so with
    * none the browser's bookmark shortcut still works, as undo with nothing to
    * undo leaves the browser's.  Mid-drag both do nothing (see `duplicate`
-   * and `selectAll`).
+   * and `selectAll`).  Group and ungroup are only when they'd act, as in
+   * ember-notes, so otherwise the browser's own (⌘G finds the next match)
+   * still works; mid-drag they're left to it too.
    *
    * @param event - a `keydown` anywhere in the document
    */
@@ -2651,6 +2842,8 @@ export default class WhiteboardEditor extends Component<Signature> {
     const command = editCommand(event);
     if (!command || editsText(event.target)) return;
     if (command === 'duplicate' && this.nothingSelected) return;
+    if (command === 'group' && (this.gesture || !this.canGroup)) return;
+    if (command === 'ungroup' && (this.gesture || !this.canUngroup)) return;
     event.preventDefault();
     this[command]();
   };
@@ -2830,10 +3023,11 @@ export default class WhiteboardEditor extends Component<Signature> {
 
   /**
    * Grabbing a selected path drags the whole selection; another is selected
-   * alone first.  Shift adds it instead, so a Shift-drag adds and moves in
-   * one go.  If it's selected, Shift removes it and the drag does nothing,
-   * as moving what's left would surprise.  After a Shift, the selects show
-   * the whole selection's style, as that's what they'd restyle.
+   * alone first, with the rest of its item (see `wholeItems`).  Shift adds it
+   * instead, so a Shift-drag adds and moves in one go.  If it's selected,
+   * Shift removes it, with its item, and the drag does nothing, as moving
+   * what's left would surprise.  After a Shift, the selects show the whole
+   * selection's style, as that's what they'd restyle.
    *
    * @param event - the `pointerdown`
    * @param svg - the drawing
@@ -2846,16 +3040,18 @@ export default class WhiteboardEditor extends Component<Signature> {
   ): void {
     const shift = event.shiftKey;
     const selected = this.selections.some((other) => other.path === path);
+    const item = new Set(this.wholeItems([path]));
+    const others = this.selections.filter((other) => !item.has(other.path));
     if (shift && selected) {
-      this.selections = this.selections.filter((other) => other.path !== path);
+      this.selections = others;
       this.showStyleOf(this.selections);
       return;
     }
-    const grabbed = selectPath(path);
+    const grabbed = [...item].map(selectPath);
     if (!selected) {
-      this.selections = shift ? [...this.selections, grabbed] : [grabbed];
+      this.selections = shift ? [...others, ...grabbed] : grabbed;
     }
-    this.showStyleOf(shift ? this.selections : [grabbed]);
+    this.showStyleOf(shift ? this.selections : grabbed);
     const inverse = screenMatrix(svg).inverse();
     this.gesture = {
       tool: 'move',
@@ -2869,9 +3065,10 @@ export default class WhiteboardEditor extends Component<Signature> {
 
   /**
    * For an Alt-drag (see `MoveDrag`), once it's a drag:  draws a copy of each
-   * path it moves, with a new ID, on top, bottom to top, and moves those
-   * instead, so the selection follows them.  Nothing is reported until
-   * the drag ends (see `endCopies`), as a stroke is only once it's drawn.
+   * path it moves, with a new ID, in new groups (see `copyGroups`), on top,
+   * bottom to top, and moves those instead, so the selection follows them.
+   * Nothing is reported until the drag ends (see `endCopies`), as a stroke is
+   * only once it's drawn.
    *
    * @param gesture - the move
    */
@@ -2881,8 +3078,13 @@ export default class WhiteboardEditor extends Component<Signature> {
     );
     const drawing = this.drawing;
     gesture.originals = items.map(({ path }) => path);
-    gesture.items = items.map((item) => {
-      const copy = createPath({ ...pathOf(item.path), id: randomUuid() });
+    const copies = copyGroups(
+      items.map(({ path }) => ({ ...pathOf(path), id: randomUuid() })),
+    );
+    gesture.items = items.map((item, index) => {
+      const copied = copies[index];
+      assert('Each path has a copy', copied);
+      const copy = createPath(copied);
       drawing.append(copy);
       return { ...item, path: copy };
     });
@@ -2935,7 +3137,7 @@ export default class WhiteboardEditor extends Component<Signature> {
     // measured yet (see `MarqueeCandidate`).
     const candidates = [...svg.querySelectorAll('path')]
       .filter((path) => !base.some((selection) => selection.path === path))
-      .map((path) => ({ selection: selectPath(path) }));
+      .map((path) => ({ selection: selectPath(path), item: itemOfPath(path) }));
     // Others' edits are checked as it moves, as they come and go meanwhile.
     this.gesture = {
       tool: 'marquee',
@@ -3221,14 +3423,19 @@ export default class WhiteboardEditor extends Component<Signature> {
       const marquee = rectFromPoints(origin, point);
       const tolerance = MARQUEE_TOLERANCE_PX / matrix.a;
       this.marquee = marquee;
+      const reachable = candidates.filter(
+        ({ selection }) => !isPreviewed(selection.path),
+      );
+      // Whole items, as a click takes (see `wholeItems`).
+      const touched = new Set(
+        reachable
+          .filter((candidate) => touchesMarquee(candidate, marquee, tolerance))
+          .map(({ item }) => item),
+      );
       this.selections = [
         ...base,
-        ...candidates
-          .filter(
-            (candidate) =>
-              !isPreviewed(candidate.selection.path) &&
-              touchesMarquee(candidate, marquee, tolerance),
-          )
+        ...reachable
+          .filter(({ item }) => touched.has(item))
           .map(({ selection }) => selection),
       ];
     }

@@ -76,6 +76,12 @@ export interface Path {
   strokeColor: StrokeColor;
   strokeWidth: StrokeWidth;
   d: string;
+  /**
+   * The groups it's in, outermost first (see `itemOf`).  The editor leaves it
+   * out for a path in none, so such a path is sent as it was before groups;
+   * the API returns it empty.
+   */
+  groupIds?: readonly string[];
 }
 
 /**

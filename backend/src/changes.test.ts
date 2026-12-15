@@ -126,6 +126,20 @@ test('a write without a valid client ID reaches every socket', async (t) => {
   }
 });
 
+test('grouping and ungrouping a path are changes like any other', async (t) => {
+  const { id: whiteboardId, slug } = await api.createWhiteboard();
+  const socket = await connect(t, slug);
+  const path = await api.createPath(whiteboardId);
+  const url = `/api/paths/${path.id}`;
+
+  assert.deepEqual(await socket.next(), { id: path.id });
+
+  for (const groupIds of [[randomUUID()], []]) {
+    assert.equal((await api.request('PATCH', url, { groupIds })).status, 200);
+    assert.deepEqual(await socket.next(), { id: path.id });
+  }
+});
+
 test('writes that change nothing send nothing', async (t) => {
   const { id: whiteboardId, slug } = await api.createWhiteboard();
   const socket = await connect(t, slug);

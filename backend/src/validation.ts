@@ -35,16 +35,26 @@ export interface PathInput {
    * The path data.
    */
   d: string;
+
+  /**
+   * The IDs of the groups that the path is in, outermost first.
+   */
+  groupIds: string[];
 }
 
 /**
  * The fields that clients create a path with.
  */
-export interface NewPathInput extends PathInput {
+export interface NewPathInput extends Omit<PathInput, 'groupIds'> {
   /**
    * The ID, if the client generated one.
    */
   id?: string;
+
+  /**
+   * The groups, if the path is in any.
+   */
+  groupIds?: string[];
 
   /**
    * The ID of the whiteboard that the path is in.
@@ -77,6 +87,11 @@ export const STROKE_WIDTHS = [2, 4, 8, 16];
  * The maximum length of path data.
  */
 const MAX_D_LENGTH = 100_000;
+
+/**
+ * The most groups that a path can be in, one inside another.
+ */
+export const MAX_GROUP_DEPTH = 100;
 
 const SLUG = /^[A-Za-z0-9_-]{1,100}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -165,6 +180,21 @@ const d: Rule = (value) => {
 };
 
 /**
+ * Checks the groups of a path.  The server doesn't otherwise interpret them,
+ * so an ID needn't be in use by another path.
+ *
+ * @param value the value
+ * @returns the problem, if there is one
+ */
+const groupIds: Rule = (value) =>
+  Array.isArray(value) &&
+  value.length <= MAX_GROUP_DEPTH &&
+  value.every(isUuid) &&
+  new Set(value).size === value.length
+    ? undefined
+    : `Must be an array of at most ${MAX_GROUP_DEPTH} distinct lowercase UUIDs.`;
+
+/**
  * Rejects any value of a field that only the server sets.
  *
  * @returns the problem
@@ -182,6 +212,7 @@ const PATH_RULES = {
   strokeColor: oneOf(STROKE_COLORS),
   strokeWidth: oneOf(STROKE_WIDTHS),
   d,
+  groupIds,
 };
 
 /**

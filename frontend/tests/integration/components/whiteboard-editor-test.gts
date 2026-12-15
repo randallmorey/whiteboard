@@ -2954,6 +2954,22 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
         assert.strictEqual(boxDirection(), 90, 'an Alt-drag');
       });
 
+      test('grouping and ungrouping keep the box turned', async function (assert) {
+        await setup(drawingOf(ELL, 'M100 300L200 300'), 'Select');
+        await drag([50, 50], [350, 350]);
+        await rotateBy(90);
+
+        await pressShortcut('g', MOD);
+        assert.strictEqual(boxDirection(), 90, 'grouped');
+        await pressShortcut('G', { ...MOD, shiftKey: true });
+        assert.strictEqual(boxDirection(), 90, 'ungrouped');
+        assert.strictEqual(
+          edits.length,
+          2 + 2 + 2,
+          'turned, grouped, ungrouped',
+        );
+      });
+
       test('undo and redo turn the box back and forth with a rotate', async function (assert) {
         await setup(drawingOf(ELL), 'Select');
         await clickPath(0, 200, 100);
@@ -3250,6 +3266,35 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       assert.dom(path(0)).hasAttribute('d', 'M1 1L2 2');
       assert.dom(path(0)).hasAttribute('class', 'text-danger-500');
       assert.dom(path(0)).hasAttribute('stroke-width', '16');
+      assert.deepEqual(edits, []);
+    });
+
+    test('put draws groups changed elsewhere, which the select tool takes whole', async function (assert) {
+      const remote = await setupRemote(THREE_PATHS, 'Select');
+      const group = '0f6e1c2d-3b4a-4596-8a7b-6c5d4e3f2a1b';
+
+      for (const id of ['p0', 'p2']) {
+        const stored = present(
+          THREE_PATHS.find((given) => given.id === id),
+          id,
+        );
+        remote.put({ ...stored, groupIds: [group] });
+      }
+      await settled();
+
+      assert.deepEqual(
+        paths().map((element) => element.getAttribute('data-groups')),
+        [group, null, group],
+      );
+      await drag(path(2), [150, 300]);
+      assert.deepEqual(outlined(), ['M100 100L200 100', 'M100 300L200 300']);
+
+      remote.put(present(THREE_PATHS[0], 'p0'));
+      await settled();
+      assert.dom(path(0)).doesNotHaveAttribute('data-groups', 'ungrouped');
+      await drag([600, 50]);
+      await drag(path(2), [150, 300]);
+      assert.deepEqual(outlined(), ['M100 300L200 300']);
       assert.deepEqual(edits, []);
     });
 
@@ -4221,8 +4266,20 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
           { 'text/plain': svg(`<path ${good} d="M0 0L1 1"/><circle r="5"/>`) },
         ],
         [
-          'a group',
-          { 'text/plain': svg(`<g><path ${good} d="M0 0L1 1"/></g>`) },
+          'an empty group',
+          { 'text/plain': svg(`<path ${good} d="M0 0L1 1"/><g></g>`) },
+        ],
+        [
+          'a group of another element',
+          { 'text/plain': svg(`<g><path ${good} d="M0 0L1 1"/><rect/></g>`) },
+        ],
+        [
+          'groups nested too deep',
+          {
+            'text/plain': svg(
+              `${'<g>'.repeat(101)}<path ${good} d="M0 0L1 1"/>${'</g>'.repeat(101)}`,
+            ),
+          },
         ],
         [
           'a path with content',
@@ -6754,6 +6811,434 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
         );
         assert.true(isHidden('p1'), 'and theirs again, once it’s done');
       });
+    });
+  });
+
+  module('groups', function () {
+    // Two groups' IDs, the second nested in the first in `NESTED`.
+    const OUTER = '4a3b2c1d-0e9f-4a8b-8c7d-6e5f4a3b2c1d';
+    const INNER = '9b2f6c1e-0d4a-4e8b-9c3f-2a1b0c9d8e7f';
+
+    // A line at the top, two grouped in the middle, and one at the bottom.
+    const GROUPED = drawingOf(
+      'M100 100L200 100',
+      { d: 'M100 200L200 200', groupIds: [INNER] },
+      { d: 'M300 200L400 200', groupIds: [INNER] },
+      'M100 300L200 300',
+    );
+
+    // A group of a line and a group of two lines, then a line alone.
+    const NESTED = drawingOf(
+      { d: 'M100 100L200 100', groupIds: [OUTER] },
+      { d: 'M300 100L400 100', groupIds: [OUTER, INNER] },
+      { d: 'M100 200L200 200', groupIds: [OUTER, INNER] },
+      'M100 300L200 300',
+    );
+
+    /**
+     * @returns each drawn path's groups, as the editor keeps them, or `null`
+     *          for one in none
+     */
+    const groups = () =>
+      paths().map((element) => element.getAttribute('data-groups'));
+
+    /**
+     * @param value - a path's groups, as `groups` gives them
+     * @returns them, if they're two, outermost first
+     */
+    function twoGroups(value: string | null | undefined): [string, string] {
+      const [outer, inner, ...more] = present(value, 'groups').split(' ');
+      if (!outer || !inner || more.length > 0) {
+        throw new Error(`${value} is not two groups`);
+      }
+      return [outer, inner];
+    }
+
+    /**
+     * Groups with the platform's shortcut.
+     *
+     * @param target - where it's pressed
+     * @returns whether it was default-prevented
+     */
+    const groupKey = (target?: Element) => pressShortcut('g', MOD, target);
+
+    /**
+     * Ungroups with the platform's shortcut, which Shift uppercases.
+     *
+     * @param target - where it's pressed
+     * @returns whether it was default-prevented
+     */
+    const ungroupKey = (target?: Element) =>
+      pressShortcut('G', { ...MOD, shiftKey: true }, target);
+
+    test('clicking a grouped path selects its whole group, and in nested groups, the outermost', async function (assert) {
+      await setup(GROUPED, 'Select');
+
+      await drag(path(1), [150, 200]);
+      assert.deepEqual(outlined(), ['M100 200L200 200', 'M300 200L400 200']);
+
+      await drag(path(0), [150, 100]);
+      assert.deepEqual(outlined(), ['M100 100L200 100'], 'alone');
+
+      await setup(NESTED, 'Select');
+      await drag(path(2), [150, 200]);
+      assert.deepEqual(outlined(), [
+        'M100 100L200 100',
+        'M300 100L400 100',
+        'M100 200L200 200',
+      ]);
+      await settledWithNoEdits(assert);
+    });
+
+    test('Shift-clicking a grouped path adds or takes out its whole group', async function (assert) {
+      await setup(GROUPED, 'Select');
+      await drag(path(0), [150, 100]);
+
+      await drag(path(2), SHIFT, [350, 200]);
+      assert.deepEqual(outlined(), [
+        'M100 100L200 100',
+        'M100 200L200 200',
+        'M300 200L400 200',
+      ]);
+
+      await drag(path(1), SHIFT, [150, 200]);
+      assert.deepEqual(outlined(), ['M100 100L200 100']);
+      await settledWithNoEdits(assert);
+    });
+
+    test('a marquee touching a grouped path selects its whole group', async function (assert) {
+      await setup(GROUPED, 'Select');
+
+      // Touches only the group's first path.
+      await drag([50, 150], [250, 250]);
+      assert.deepEqual(outlined(), ['M100 200L200 200', 'M300 200L400 200']);
+
+      // Touches only the group's second path.
+      await drag(path(0), [150, 100]);
+      await drag(SHIFT, [350, 150], [450, 250]);
+      assert.deepEqual(outlined(), [
+        'M100 100L200 100',
+        'M100 200L200 200',
+        'M300 200L400 200',
+      ]);
+    });
+
+    test('dragging a grouped path moves its whole group, as one edit', async function (assert) {
+      await setup(GROUPED, 'Select');
+
+      await drag(path(1), [150, 200], [150, 250]);
+
+      assert.deepEqual(edits, [
+        ['update', 'p1', { d: 'M100 250L200 250' }],
+        ['update', 'p2', { d: 'M300 250L400 250' }],
+      ]);
+      assert.deepEqual(groups(), [null, INNER, INNER, null], 'still grouped');
+    });
+
+    test('Mod-g groups the selected paths where they are, as one step, keeping them selected', async function (assert) {
+      await setup(THREE_PATHS, 'Select');
+      await drag(path(0), [150, 100]);
+      await drag(path(2), SHIFT, [150, 300]);
+      const before = pathData();
+
+      assert.true(await groupKey(), 'the browser’s find is prevented');
+
+      const group = present(groups()[0], 'the new group');
+      assert.true(UUID.test(group), `${group} is a new ID`);
+      assert.deepEqual(groups(), [group, null, group]);
+      assert.deepEqual(pathData(), before, 'nothing is restacked');
+      assert.deepEqual(edits, [
+        ['update', 'p0', { groupIds: [group] }],
+        ['update', 'p2', { groupIds: [group] }],
+      ]);
+      assert.deepEqual(outlined(), ['M100 100L200 100', 'M100 300L200 300']);
+
+      await drag([600, 50]);
+      await drag(path(2), [150, 300]);
+      assert.deepEqual(
+        outlined(),
+        ['M100 100L200 100', 'M100 300L200 300'],
+        'a click selects the group',
+      );
+
+      edits = [];
+      assert.true(await undoKey());
+      assert.deepEqual(groups(), [null, null, null]);
+      assert.deepEqual(edits, [
+        ['update', 'p0', { groupIds: [] }],
+        ['update', 'p2', { groupIds: [] }],
+      ]);
+      assert.dom('[aria-label="Undo"]').isDisabled('one step');
+      assert.deepEqual(outlined(), ['M100 100L200 100', 'M100 300L200 300']);
+
+      edits = [];
+      assert.true(await redoKey());
+      assert.deepEqual(groups(), [group, null, group], 'the same group');
+      assert.deepEqual(edits, [
+        ['update', 'p0', { groupIds: [group] }],
+        ['update', 'p2', { groupIds: [group] }],
+      ]);
+    });
+
+    test('grouping needs two or more items, and ungrouping a group, or the shortcuts are left to the browser', async function (assert) {
+      await setup(GROUPED, 'Select');
+      assert.false(await groupKey(), 'with nothing selected');
+      assert.false(await ungroupKey(), 'with nothing selected');
+
+      await drag(path(0), [150, 100]);
+      assert.false(await groupKey(), 'with one path');
+      assert.false(await ungroupKey(), 'with no group');
+
+      await drag(path(1), [150, 200]);
+      assert.false(await groupKey(), 'with one group, of two paths');
+
+      await drag(path(3), [150, 300]);
+      await drag(path(0), SHIFT, [150, 100]);
+      assert.false(await ungroupKey(), 'with two paths in no group');
+      await settledWithNoEdits(assert);
+    });
+
+    test('a group grouped with a path is nested in the new group, and ungrouping takes off one level', async function (assert) {
+      await setup(GROUPED, 'Select');
+      await drag(path(1), [150, 200]);
+      await drag(path(0), SHIFT, [150, 100]);
+
+      await groupKey();
+
+      const outer = present(groups()[0], 'the new group');
+      assert.deepEqual(groups(), [
+        outer,
+        `${outer} ${INNER}`,
+        `${outer} ${INNER}`,
+        null,
+      ]);
+      assert.deepEqual(edits, [
+        ['update', 'p0', { groupIds: [outer] }],
+        ['update', 'p1', { groupIds: [outer, INNER] }],
+        ['update', 'p2', { groupIds: [outer, INNER] }],
+      ]);
+      await drag([600, 50]);
+      await drag(path(2), [350, 200]);
+      assert.strictEqual(outlined().length, 3, 'the outer group is one item');
+
+      edits = [];
+      assert.true(await ungroupKey());
+      assert.deepEqual(groups(), [null, INNER, INNER, null]);
+      assert.deepEqual(edits, [
+        ['update', 'p0', { groupIds: [] }],
+        ['update', 'p1', { groupIds: [INNER] }],
+        ['update', 'p2', { groupIds: [INNER] }],
+      ]);
+      assert.strictEqual(outlined().length, 3, 'the paths stay selected');
+
+      assert.true(await ungroupKey());
+      assert.deepEqual(groups(), [null, null, null, null]);
+      assert.false(await ungroupKey(), 'no group is left');
+      assert.strictEqual(outlined().length, 3);
+
+      await drag([600, 50]);
+      await drag(path(2), [350, 200]);
+      assert.deepEqual(outlined(), ['M300 200L400 200'], 'each path alone');
+    });
+
+    test('ungrouping takes every selected group apart, as one step', async function (assert) {
+      const other = 'c1d2e3f4-a5b6-4c7d-8e9f-0a1b2c3d4e5f';
+      await setup(
+        drawingOf(
+          { d: 'M100 100L200 100', groupIds: [OUTER] },
+          { d: 'M100 200L200 200', groupIds: [other] },
+          { d: 'M100 300L200 300', groupIds: [OUTER] },
+          { d: 'M100 400L200 400', groupIds: [other] },
+          'M100 450L200 450',
+        ),
+        'Select',
+      );
+      await pressShortcut('a', MOD);
+
+      assert.true(await ungroupKey());
+
+      assert.deepEqual(groups(), [null, null, null, null, null]);
+      assert.deepEqual(
+        edits.map(([, id]) => id),
+        ['p0', 'p1', 'p2', 'p3'],
+        'only the paths in groups',
+      );
+      await undoKey();
+      assert.deepEqual(groups(), [OUTER, other, OUTER, other, null]);
+    });
+
+    test('the shortcuts are left alone with other modifiers, in text fields, and mid-drag', async function (assert) {
+      await setup(GROUPED, 'Select');
+      await drag([50, 50], [450, 350]);
+
+      for (const modifiers of [
+        NOT_MOD,
+        { ...MOD, ...NOT_MOD },
+        { ...MOD, altKey: true },
+        { ...MOD, shiftKey: true, altKey: true },
+      ]) {
+        assert.false(
+          await pressShortcut('g', modifiers),
+          JSON.stringify(modifiers),
+        );
+      }
+
+      const input = document.createElement('input');
+      canvas().after(input);
+      input.focus();
+      assert.false(await groupKey(input), 'a text field');
+      assert.false(await ungroupKey(input), 'a text field');
+      input.remove();
+
+      const p = await press(path(0), [150, 100]);
+      await p.move(150, 120);
+      assert.false(await groupKey(), 'mid-drag');
+      assert.false(await ungroupKey(), 'mid-drag');
+      await p.up();
+
+      assert.deepEqual(groups(), [null, INNER, INNER, null]);
+      assert.deepEqual(
+        edits.map(([kind]) => kind),
+        ['update', 'update', 'update', 'update'],
+        'just the move',
+      );
+    });
+
+    test('deleting a group deletes its paths, and undo puts them back in it, on top', async function (assert) {
+      await setup(GROUPED, 'Select');
+      await drag(path(2), [350, 200]);
+
+      await pressKey(canvas(), 'Delete');
+      assert.deepEqual(pathData(), ['M100 100L200 100', 'M100 300L200 300']);
+      assert.deepEqual(edits, [
+        ['delete', 'p1'],
+        ['delete', 'p2'],
+      ]);
+
+      edits = [];
+      await undoKey();
+      assert.deepEqual(groups(), [null, null, INNER, INNER]);
+      assert.deepEqual(
+        edits,
+        GROUPED.slice(1, 3).map((given) => ['create', given]),
+      );
+      await drag([600, 50]);
+      await drag(path(3), [350, 200]);
+      assert.deepEqual(outlined(), ['M100 200L200 200', 'M300 200L400 200']);
+    });
+
+    test('the eraser leaves groups be:  pieces stay in them, and a path erased whole leaves the rest', async function (assert) {
+      const given = drawingOf(
+        { d: 'M100 200L700 200', groupIds: [INNER] },
+        { d: 'M400 400L400 400', groupIds: [INNER] },
+      );
+      await setup(given, 'Eraser');
+
+      await drag([400, 100], [400, 300]);
+      await drag([400, 400]);
+
+      assert.deepEqual(pathData(), ['M100 200L382 200M418 200L700 200']);
+      assert.deepEqual(groups(), [INNER]);
+      assert.deepEqual(edits, [
+        ['update', 'p0', { d: 'M100 200L382 200M418 200L700 200' }],
+        ['delete', 'p1'],
+      ]);
+
+      edits = [];
+      await undoKey();
+      assert.deepEqual(groups(), [INNER, INNER]);
+      assert.deepEqual(edits, [['create', present(given[1], 'the dot')]]);
+    });
+
+    test('a duplicate and an Alt-drag are grouped as what they copy, in new groups', async function (assert) {
+      await setup(NESTED, 'Select');
+      await drag(path(0), [150, 100]);
+
+      await pressShortcut('d', MOD);
+
+      const copied = groups().slice(4);
+      const [outer, inner] = twoGroups(copied[1]);
+      assert.deepEqual(copied, [
+        outer,
+        `${outer} ${inner}`,
+        `${outer} ${inner}`,
+      ]);
+      assert.notStrictEqual(outer, OUTER);
+      assert.notStrictEqual(inner, INNER);
+      assert.deepEqual(
+        edits.map(([, created]) => (created as Path).groupIds),
+        [[outer], [outer, inner], [outer, inner]],
+      );
+      assert.strictEqual(outlined().length, 3, 'the copies are selected');
+
+      await drag(path(4), { altKey: true }, [174, 124], [174, 174]);
+
+      const again = groups().slice(7);
+      const [outer2, inner2] = twoGroups(again[1]);
+      assert.deepEqual(again, [
+        outer2,
+        `${outer2} ${inner2}`,
+        `${outer2} ${inner2}`,
+      ]);
+      assert.notStrictEqual(outer2, outer);
+      assert.notStrictEqual(inner2, inner);
+      assert.deepEqual(groups().slice(0, 7), [
+        OUTER,
+        `${OUTER} ${INNER}`,
+        `${OUTER} ${INNER}`,
+        null,
+        ...copied,
+      ]);
+    });
+
+    test('a copy writes its groups as nested `g`s, which paste as new groups', async function (assert) {
+      await setup(NESTED, 'Select');
+      await drag(path(1), [350, 100]);
+
+      const { data } = await clipboardEvent('copy');
+
+      const markup = data.getData('text/plain');
+      const svg = present(
+        new DOMParser()
+          .parseFromString(markup, 'image/svg+xml')
+          .querySelector('svg'),
+        'the copied SVG',
+      );
+      assert.deepEqual(
+        [...svg.querySelectorAll('*')].map((element) => [
+          element.localName,
+          element.parentElement?.localName,
+          element.attributes.length,
+        ]),
+        [
+          ['g', 'svg', 0],
+          ['path', 'g', 7],
+          ['g', 'g', 0],
+          ['path', 'g', 7],
+          ['path', 'g', 7],
+        ],
+        'plain groups, nested',
+      );
+      assert.notOk(markup.includes(OUTER), 'without the groups’ IDs');
+
+      await clipboardEvent('paste', { 'text/plain': markup });
+
+      const pasted = groups().slice(4);
+      const [outer, inner] = twoGroups(pasted[1]);
+      assert.deepEqual(pasted, [
+        outer,
+        `${outer} ${inner}`,
+        `${outer} ${inner}`,
+      ]);
+      assert.false([OUTER, INNER].includes(outer), 'a new group');
+      assert.false([OUTER, INNER].includes(inner), 'a new group');
+
+      await clipboardEvent('paste', { 'text/plain': markup });
+      assert.notStrictEqual(
+        groups()[7],
+        outer,
+        'each paste in a group of its own',
+      );
     });
   });
 });

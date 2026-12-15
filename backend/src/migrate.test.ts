@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -63,7 +63,7 @@ function column(db: Database, sql: string): unknown[] {
 
 test('migrating twice is a no-op', async () => {
   await withDatabase(1, async (db) => {
-    assert.deepEqual(await migrate(db), ['001_init.sql']);
+    assert.deepEqual(await migrate(db), ['001_init.sql', '002_group_ids.sql']);
     db.exec(
       "INSERT INTO whiteboards (id, slug) VALUES ('00000000-0000-4000-8000-000000000000', 'kept')",
     );
@@ -77,10 +77,13 @@ test('concurrent migrations succeed and apply everything once', async () => {
   await withDatabase(4, async (...connections) => {
     const results = await Promise.all(connections.map((db) => migrate(db)));
 
-    assert.deepEqual(results.flat(), ['001_init.sql']);
+    assert.deepEqual(results.flat().sort(), [
+      '001_init.sql',
+      '002_group_ids.sql',
+    ]);
     assert.deepEqual(
       column(connections[0]!, 'SELECT name FROM schema_migrations'),
-      ['001_init.sql'],
+      ['001_init.sql', '002_group_ids.sql'],
     );
   });
 });
@@ -142,5 +145,51 @@ test('the schema enforces foreign keys and deletes paths with their board', asyn
     db.prepare('DELETE FROM whiteboards WHERE id = ?1').run(board);
 
     assert.deepEqual(column(db, 'SELECT id FROM paths'), []);
+  });
+});
+
+test('paths stored before groups are in none, and groups must be an array', async () => {
+  await withFolder(async (path) => {
+    const directory = pathToFileURL(`${path}/`);
+    const board = '00000000-0000-4000-8000-000000000001';
+    const before = '00000000-0000-4000-8000-000000000002';
+    const after = '00000000-0000-4000-8000-000000000003';
+
+    await writeFile(
+      new URL('001_init.sql', directory),
+      await readFile(new URL('../migrations/001_init.sql', import.meta.url)),
+    );
+
+    await withDatabase(1, async (db) => {
+      await migrate(db, directory);
+      db.prepare("INSERT INTO whiteboards (id, slug) VALUES (?1, 'b')").run(
+        board,
+      );
+      db.prepare(
+        `INSERT INTO paths (id, whiteboard_id, stroke_color, stroke_width, d)
+         VALUES (?1, ?2, 'text-foreground', 2, 'M0 0Z')`,
+      ).run(before, board);
+
+      assert.deepEqual(await migrate(db), ['002_group_ids.sql']);
+      assert.deepEqual(column(db, 'SELECT group_ids FROM paths'), ['[]']);
+
+      /**
+       * Inserts a path in groups.
+       *
+       * @param groupIds its groups, as stored
+       */
+      const insertPath = (groupIds: string): void => {
+        db.prepare(
+          `INSERT INTO paths
+             (id, whiteboard_id, stroke_color, stroke_width, d, group_ids)
+           VALUES (?1, ?2, 'text-foreground', 2, 'M0 0Z', ?3)`,
+        ).run(after, board, groupIds);
+      };
+
+      for (const groupIds of ['', '{}', '"a"', 'null', '[']) {
+        assert.throws(() => insertPath(groupIds), /CHECK/, groupIds);
+      }
+      insertPath('["00000000-0000-4000-8000-000000000004"]');
+    });
   });
 });

@@ -50,6 +50,7 @@ import {
   type ClientMessage,
 } from 'whiteboard-frontend/utils/presence';
 import { CLIENT_ID } from 'whiteboard-frontend/utils/client-id';
+import { IS_APPLE } from 'whiteboard-frontend/components/whiteboard-editor';
 import type { StoredPath } from 'whiteboard-frontend/services/api';
 import type PathQueueService from 'whiteboard-frontend/services/path-queue';
 
@@ -495,6 +496,54 @@ module('Acceptance | whiteboard', function (hooks) {
       await click('[aria-label="Redo"]');
       assert.strictEqual(drawn()[2], created.d);
       assert.deepEqual(writes().slice(4), [[`PATCH ${url}`, { d: created.d }]]);
+    });
+
+    test('grouping and ungrouping send each path’s groups, as do their undo and redo, and copies get new groups', async function (assert) {
+      const [a, b] = STORED.map(({ id }) => `/api/paths/${id}`);
+      const mod = IS_APPLE ? { metaKey: true } : { ctrlKey: true };
+      await visit('/team-planning');
+      await click('[aria-label="Select"]');
+      await drag([50, 50], [700, 400]);
+
+      await triggerKeyEvent(document.body, 'keydown', 'G', mod);
+      const [, body] = present(writes()[0], 'the first write');
+      const [group] = (body as { groupIds: string[] }).groupIds;
+      assert.true(UUID.test(group ?? ''), `${group} is a new ID`);
+      assert.deepEqual(writes(), [
+        [`PATCH ${a}`, { groupIds: [group] }],
+        [`PATCH ${b}`, { groupIds: [group] }],
+      ]);
+
+      await triggerKeyEvent(document.body, 'keydown', 'G', {
+        ...mod,
+        shiftKey: true,
+      });
+      await click('[aria-label="Undo"]');
+      await click('[aria-label="Redo"]');
+      await click('[aria-label="Undo"]');
+      assert.deepEqual(writes().slice(2), [
+        [`PATCH ${a}`, { groupIds: [] }],
+        [`PATCH ${b}`, { groupIds: [] }],
+        [`PATCH ${a}`, { groupIds: [group] }],
+        [`PATCH ${b}`, { groupIds: [group] }],
+        [`PATCH ${a}`, { groupIds: [] }],
+        [`PATCH ${b}`, { groupIds: [] }],
+        [`PATCH ${a}`, { groupIds: [group] }],
+        [`PATCH ${b}`, { groupIds: [group] }],
+      ]);
+
+      await triggerKeyEvent(document.body, 'keydown', 'D', mod);
+      const copies = writes().slice(10);
+      assert.deepEqual(
+        copies.map(([call]) => call),
+        ['POST /api/paths', 'POST /api/paths'],
+      );
+      const [first, second] = copies.map(
+        ([, created]) => (created as StoredPath).groupIds,
+      );
+      assert.strictEqual(first?.length, 1);
+      assert.notDeepEqual(first, [group], 'a new group');
+      assert.deepEqual(second, first, 'one group');
     });
 
     test('a slow create blocks no drawing, and its edits wait for it', async function (assert) {

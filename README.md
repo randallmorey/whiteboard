@@ -28,6 +28,9 @@ view, edit and delete it.
 - Press Escape to deselect, or to cancel a drag in progress.
 - Duplicate a selection with Cmd+D (Ctrl+D elsewhere), or by dragging it with
   Option (Alt) held.
+- Group selected strokes with Cmd+G (Ctrl+G elsewhere), so they select and
+  move as one, and ungroup them with Shift+Cmd+G (Shift+Ctrl+G). Groups can
+  hold other groups.
 - Undo and redo.
 - Cut, copy and paste strokes, within a board or between boards. A pasted copy
   lands just beside what it copies, and is selected.

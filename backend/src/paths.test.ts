@@ -71,6 +71,8 @@ const INVALID_D = [
   {},
 ];
 
+const GROUP = '7d1c2b3a-4e5f-4a6b-8c7d-9e0f1a2b3c4d';
+
 const INVALID_IDS = [
   '',
   'not-a-uuid',
@@ -281,6 +283,17 @@ test('invalid values are rejected', async () => {
     strokeColor: ['', 'red', 'TEXT-FOREGROUND', 'text-danger-600', null, 4],
     strokeWidth: ['4', 0, 1, 3, 4.5, -2, 32, null, true, [4]],
     d: [...INVALID_D, pathData(100_001)],
+    groupIds: [
+      null,
+      randomUUID(),
+      {},
+      [null],
+      [1],
+      ...INVALID_IDS.map((value) => [value]),
+      [GROUP, GROUP],
+      [GROUP, randomUUID(), GROUP],
+      Array.from({ length: 101 }, () => randomUUID()),
+    ],
   };
 
   for (const [field, values] of Object.entries(invalid)) {
@@ -349,6 +362,55 @@ test('missing and unknown fields are rejected', async () => {
   );
 });
 
+test('a path created without groups is in none', async () => {
+  const { id, slug } = await api.createWhiteboard();
+  const { groupIds, ...input } = newPath(id);
+
+  assert.deepEqual(groupIds, []);
+  assert.deepEqual(await api.request('POST', '/api/paths', input), {
+    status: 201,
+    body: { ...input, groupIds: [] },
+  });
+  assert.deepEqual(await api.request('GET', `/api/paths/${input.id}`), {
+    status: 200,
+    body: { ...input, groupIds: [] },
+  });
+  assert.deepEqual(await api.listPaths(slug), [{ ...input, groupIds: [] }]);
+});
+
+test('groups are stored in order, changed and cleared', async () => {
+  const { id, slug } = await api.createWhiteboard();
+  const outer = randomUUID();
+  const deepest = Array.from({ length: 100 }, () => randomUUID());
+  const path = await api.createPath(id, { groupIds: [outer, GROUP] });
+  const url = `/api/paths/${path.id}`;
+
+  assert.deepEqual(path.groupIds, [outer, GROUP]);
+
+  for (const groupIds of [[GROUP], deepest, [outer, GROUP], []]) {
+    assert.deepEqual(await api.request('PATCH', url, { groupIds }), {
+      status: 200,
+      body: { ...path, groupIds },
+    });
+    assert.deepEqual(await api.request('GET', url), {
+      status: 200,
+      body: { ...path, groupIds },
+    });
+  }
+
+  // Other fields leave them be, and an ID may be in groups on several paths.
+  const grouped = await api.createPath(id, { groupIds: [GROUP] });
+
+  assert.deepEqual(
+    await api.request('PATCH', `/api/paths/${grouped.id}`, { strokeWidth: 8 }),
+    { status: 200, body: { ...grouped, strokeWidth: 8 } },
+  );
+  assert.deepEqual(await api.listPaths(slug), [
+    { ...path, groupIds: [] },
+    { ...grouped, strokeWidth: 8 },
+  ]);
+});
+
 test('path data is stored byte for byte', async () => {
   const { id } = await api.createWhiteboard();
 
@@ -398,6 +460,7 @@ test('a PATCH changes only the given fields', async () => {
     { strokeWidth: 16 },
     { d: 'M1 1L2 2' },
     { strokeColor: 'text-primary-500', strokeWidth: 2, d: 'M3 3L4 4' },
+    { groupIds: [GROUP] },
     {},
   ]) {
     expected = { ...expected, ...changes };

@@ -79,6 +79,46 @@ module('Unit | Component | whiteboard-editor | editCommand', function () {
       undefined,
     );
   });
+
+  test('Mod-g groups and Shift-Mod-g ungroups, as in ember-notes', function (assert) {
+    for (const [apple, mod] of [
+      [true, { metaKey: true }],
+      [false, { ctrlKey: true }],
+    ] as const) {
+      assert.strictEqual(editCommand(keys('g', mod), apple), 'group');
+      assert.strictEqual(
+        editCommand(keys('G', { ...mod, shiftKey: true }), apple),
+        'ungroup',
+      );
+      assert.strictEqual(
+        editCommand(keys('g', { ...mod, shiftKey: true }), apple),
+        'ungroup',
+        'whatever the case',
+      );
+    }
+  });
+
+  test('without the modifier, with Alt or the other platform’s, g is no group shortcut', function (assert) {
+    for (const modifiers of [
+      {},
+      { shiftKey: true },
+      { ctrlKey: true },
+      { metaKey: true, ctrlKey: true },
+      { metaKey: true, altKey: true },
+      { metaKey: true, shiftKey: true, altKey: true },
+    ]) {
+      assert.strictEqual(
+        editCommand(keys('g', modifiers), true),
+        undefined,
+        JSON.stringify(modifiers),
+      );
+    }
+    assert.strictEqual(
+      editCommand(keys('g', { metaKey: true }), false),
+      undefined,
+      'the Windows key',
+    );
+  });
 });
 
 module('Unit | Component | whiteboard-editor | nudgeOf', function () {
