@@ -131,9 +131,9 @@ const MARQUEE_TOLERANCE_PX = 0.25;
 export const DRAG_THRESHOLD_PX = 3;
 
 /**
- * Screen px the eraser reaches from the pointer's path, as in ember-notes,
- * so it feels the same at any zoom.  Wider than a fine stroke's ink, so it's
- * easy to hit, but narrow enough to rub out part of a small sketch.
+ * Screen px the eraser reaches from the pointer's path, so it feels the same
+ * at any zoom.  Wider than a fine stroke's ink, so it's easy to hit,
+ * but narrow enough to rub out part of a small sketch.
  */
 export const ERASER_RADIUS_PX = 8;
 
@@ -163,7 +163,7 @@ const TOOLS: ToolButton[] = [
     iconPath: 'M6 3v16l4-4 2.75 6 2.25-1-2.75-5.75h5.25L6 3Z',
   },
   {
-    // Heroicons' `hand-raised`, as in ember-notes.
+    // Heroicons' `hand-raised`.
     id: 'pan',
     label: 'Pan',
     key: 'H',
@@ -179,7 +179,7 @@ const TOOLS: ToolButton[] = [
       'M15.54 4.77L19.78 9.01L11.3 17.5L8.11 18.56L5.99 16.44L7.05 13.25ZM5.99 16.44L4.23 18.2L7.41 19.26L8.11 18.56M11.65 8.66L15.89 12.9',
   },
   {
-    // ember-notes' eraser, as Heroicons has none:  a block on its corner,
+    // Our own eraser, as Heroicons has none:  a block on its corner,
     // its tip banded, on the line it rubs out.
     id: 'eraser',
     label: 'Eraser',
@@ -290,9 +290,9 @@ type ShortcutKeys = Pick<
 >;
 
 /**
- * Reads the history shortcuts as ember-notes binds them:  Mod-z undoes,
- * and Shift-Mod-z and Mod-y redo, where Mod is ⌘ on Apple platforms and
- * Ctrl elsewhere.  Any other modifier makes it another shortcut.
+ * Reads the history shortcuts:  Mod-z undoes, and Shift-Mod-z and Mod-y redo,
+ * where Mod is ⌘ on Apple platforms and Ctrl elsewhere.  Any other modifier
+ * makes it another shortcut.
  *
  * @param event - a `keydown`
  * @param apple - whether ⌘ is the modifier
@@ -317,13 +317,12 @@ export function historyCommand(
 export type EditCommand = 'duplicate' | 'selectAll' | 'group' | 'ungroup';
 
 /**
- * Reads the editing shortcuts as `historyCommand` reads its own, and as
- * ember-notes reads its group shortcut:  Mod-d duplicates, Mod-a selects
- * every path, and as in ember-notes and Illustrator, Mod-g groups and
- * Shift-Mod-g ungroups, where Mod is ⌘ on Apple platforms and Ctrl elsewhere.
- * Alt or the other platform's modifier makes it another shortcut, and so does
- * Shift, but for ungrouping.  Shift may uppercase the key, so case
- * doesn't matter.
+ * Reads the editing shortcuts as `historyCommand` reads its own:
+ * Mod-d duplicates, Mod-a selects every path, and as in Illustrator,
+ * Mod-g groups and Shift-Mod-g ungroups, where Mod is ⌘ on Apple platforms
+ * and Ctrl elsewhere.  Alt or the other platform's modifier makes it another
+ * shortcut, and so does Shift, but for ungrouping.  Shift may uppercase
+ * the key, so case doesn't matter.
  *
  * @param event - a `keydown`
  * @param apple - whether ⌘ is the modifier
@@ -1224,41 +1223,40 @@ interface Signature {
  * (see `selectAll`).  Delete and Backspace delete the selection,
  * and the arrow keys nudge it (see `nudge`).
  *
- * Groups work as ember-notes' do, but are stored on their paths, as a board
- * is a flat list (see `itemOf`):  Mod-g groups two or more selected items,
- * nesting groups in the new one, and Shift-Mod-g ungroups each selected group
- * one level (see `group` and `ungroup`).  Neither restacks anything,
- * as the API never reorders paths, so a group's paths may have others
- * between them.  The select tool takes whole items:  a click, a Shift-click
- * or a marquee that reaches a grouped path takes every path of its outermost
- * group (see `wholeItems`), so moving, scaling, rotating, restyling,
- * deleting and copying act on whole groups.  The eraser ignores groups, as in
- * ember-notes:  pieces stay in their path's groups, and a group goes once its
- * last path does.  Copies, however made, are grouped as what they copy,
- * in new groups of their own (see `copyGroups`).
+ * Groups are stored on their paths, as a board is a flat list (see `itemOf`):
+ * Mod-g groups two or more selected items, nesting groups in the new one,
+ * and Shift-Mod-g ungroups each selected group one level (see `group`
+ * and `ungroup`).  Neither restacks anything, as the API never reorders paths,
+ * so a group's paths may have others between them.  The select tool takes
+ * whole items:  a click, a Shift-click or a marquee that reaches a grouped
+ * path takes every path of its outermost group (see `wholeItems`), so moving,
+ * scaling, rotating, restyling, deleting and copying act on whole groups.
+ * The eraser ignores groups:  pieces stay in their path's groups, and a group
+ * goes once its last path does.  Copies, however made, are grouped as what
+ * they copy, in new groups of their own (see `copyGroups`).
  *
- * The eraser rubs out whatever ink it sweeps over, as in ember-notes
- * (see `eraseTo`), splitting strokes where it cuts them:  their pieces stay
- * one path, with its ID, color and width.  A path erased whole is deleted.
- * Its outline, at its reach, is the cursor (see `eraser`).
+ * The eraser rubs out whatever ink it sweeps over (see `eraseTo`),
+ * splitting strokes where it cuts them:  their pieces stay one path, with its
+ * ID, color and width.  A path erased whole is deleted.  Its outline, at its
+ * reach, is the cursor (see `eraser`).
  *
  * Every edit (stroke, erase, move, nudge, scale, rotate, restyle, group,
  * ungroup, delete, cut, paste, duplicate) is reported at once, path by path.
  * Selecting isn't an edit.
  *
- * Each edit is one step of the undo history (see `undo` and `redo`), as in
- * ember-notes, but for a stroke replaced with a shape, which is two:
- * the stroke, then the shape (see `endStroke`).  Mod-z undoes,
- * Shift-Mod-z and Mod-y redo, wherever focus is (see `historyCommand`),
- * and the toolbar has buttons for both.  Undo and redo report what they
- * change as edits too, so they're saved like any other.  A path that comes
- * back, whether undeleted or redrawn, goes on top, as the API stores
- * a re-created path.  The selection survives undo and redo, keeping the paths
- * still drawn, and the box turns back and forth with a rotate.
- * Mid-drag, both are ignored.  Other `@paths` clear the history, as the paths
- * it changed may be gone.  Changes made elsewhere don't:  they're drawn in
- * place through `@onReady`'s handle (see `RemotePaths`), and undo over one
- * writes the earlier values back, as the API is last-write-wins.
+ * Each edit is one step of the undo history (see `undo` and `redo`), but for
+ * a stroke replaced with a shape, which is two:  the stroke, then the shape
+ * (see `endStroke`).  Mod-z undoes, Shift-Mod-z and Mod-y redo,
+ * wherever focus is (see `historyCommand`), and the toolbar has buttons
+ * for both.  Undo and redo report what they change as edits too, so they're
+ * saved like any other.  A path that comes back, whether undeleted or redrawn,
+ * goes on top, as the API stores a re-created path.  The selection survives
+ * undo and redo, keeping the paths still drawn, and the box turns back and
+ * forth with a rotate.  Mid-drag, both are ignored.  Other `@paths` clear
+ * the history, as the paths it changed may be gone.  Changes made elsewhere
+ * don't:  they're drawn in place through `@onReady`'s handle
+ * (see `RemotePaths`), and undo over one writes the earlier values back,
+ * as the API is last-write-wins.
  *
  * The bounding box (see `box`) scales from the opposite corner by its handles,
  * freely with Shift, mirroring past it, and rotates from just outside
@@ -1266,14 +1264,14 @@ interface Signature {
  * the selection changes, and its angle is never saved.  Both rewrite path
  * data (see `mapNodes`), leaving stroke widths alone.
  *
- * Copy, cut and paste use the system clipboard, as in ember-notes
- * (see `clipboard`), so paths paste between boards.  Copies are this app's
- * own SVG (see `copy`), and a paste takes nothing else:  new paths on top,
- * where they were copied from or in view, off any drawn paths they'd hide
- * exactly, and selected (see `paste`).  A cut and a paste are each one step
- * of the history.  Mod-d duplicates the selection the same way,
- * without the clipboard (see `duplicate`), and so does an Alt-drag,
- * where the drag leaves the copies (see `MoveDrag`).
+ * Copy, cut and paste use the system clipboard (see `clipboard`), so paths
+ * paste between boards.  Copies are this app's own SVG (see `copy`),
+ * and a paste takes nothing else:  new paths on top, where they were copied
+ * from or in view, off any drawn paths they'd hide exactly, and selected
+ * (see `paste`).  A cut and a paste are each one step of the history.
+ * Mod-d duplicates the selection the same way, without the clipboard
+ * (see `duplicate`), and so does an Alt-drag, where the drag leaves
+ * the copies (see `MoveDrag`).
  *
  * The export menu downloads the whole drawing as an SVG, a PNG or a JPEG,
  * framed by its paths, in light mode's colors (see `exportAs`).
@@ -1578,13 +1576,12 @@ export default class WhiteboardEditor extends Component<Signature> {
   /**
    * Takes copy, cut and paste for as long as the editor is shown.
    *
-   * Uses clipboard events, not keys, as ember-notes does, so every platform's
-   * shortcuts and the Edit menu work, the system clipboard carries paths
-   * between boards and tabs, and reading it needs no permission.
-   * Like the history shortcuts, and unlike ember-notes, whose notes hold
-   * several editors, they're taken wherever focus is, as a board has one
-   * editor and the marker never focuses the canvas.  Focus in text leaves
-   * them to it (see `takesClipboard`).  An event taken is default-prevented,
+   * Uses clipboard events, not keys, so every platform's shortcuts and
+   * the Edit menu work, the system clipboard carries paths between boards and
+   * tabs, and reading it needs no permission.  Like the history shortcuts,
+   * they're taken wherever focus is, as a board has one editor and the marker
+   * never focuses the canvas.  Focus in text leaves them to it
+   * (see `takesClipboard`).  An event taken is default-prevented,
    * so the browser doesn't also act; one that isn't is left alone.
    *
    * Safari only fires copy, cut or paste outside editable content and without
@@ -1854,7 +1851,7 @@ export default class WhiteboardEditor extends Component<Signature> {
     if (this.isPanning) return 'cursor-grabbing';
     if (this.tool === 'pan' || this.spaceHeld) return 'cursor-grab';
     if (this.tool === 'marker') return 'cursor-crosshair';
-    // Its outline (see `eraserOutline`) is the cursor, as in ember-notes.
+    // Its outline (see `eraserOutline`) is the cursor.
     if (this.tool === 'eraser') return 'cursor-none';
     // A transform cursor is set on the canvas (see `cursor`), and must win
     // over paths too.
@@ -1879,9 +1876,9 @@ export default class WhiteboardEditor extends Component<Signature> {
   }
 
   /**
-   * Mid-drag, cancels the drag (see `cancelGesture`), as ember-notes' Escape
-   * puts back an erase, and nothing else, so a second Escape deselects.
-   * Otherwise it clears the selection.  Default-prevented only when it acts.
+   * Mid-drag, cancels the drag (see `cancelGesture`), and nothing else,
+   * so a second Escape deselects.  Otherwise it clears the selection.
+   * Default-prevented only when it acts.
    *
    * @param event - Escape's `keydown`
    */
@@ -1899,13 +1896,13 @@ export default class WhiteboardEditor extends Component<Signature> {
    * Puts back what the drag did, reporting nothing, as nothing is reported
    * until a drag ends:  a stroke is taken off, a pan goes back to its view,
    * erased paths, even those erased whole, go back to their data, byte for
-   * byte, as ember-notes' Escape puts back an erase, and moved, scaled or
-   * rotated paths go back to their data, byte for byte, and the box to its
-   * angle, an Alt-drag's copies are taken off, reselecting the originals,
-   * and a marquee's selection goes back to its base.  What the press itself
-   * did stays, as with a click:  a path grabbed stays selected, and a marquee
-   * started without Shift has deselected.  The pointer may still be down;
-   * the rest of its drag does nothing, as with no gesture (see `onDragMove`).
+   * byte, and moved, scaled or rotated paths go back to their data, byte for
+   * byte, and the box to its angle, an Alt-drag's copies are taken off,
+   * reselecting the originals, and a marquee's selection goes back to
+   * its base.  What the press itself did stays, as with a click:  a path
+   * grabbed stays selected, and a marquee started without Shift
+   * has deselected.  The pointer may still be down; the rest of its drag does
+   * nothing, as with no gesture (see `onDragMove`).
    */
   private cancelGesture(): void {
     const gesture = this.gesture;
@@ -2033,9 +2030,8 @@ export default class WhiteboardEditor extends Component<Signature> {
   /**
    * Copies the selected paths, bottom to top, so they paste in the same order,
    * as this app's own SVG (see `clipboardMarkup`).  Written as text and as
-   * HTML, as ember-notes writes a drawing, for whatever it's pasted into.
-   * Changes nothing, so it isn't an edit; a cut deletes what it copied after
-   * (see `clipboard`).
+   * HTML, for whatever it's pasted into.  Changes nothing, so it isn't
+   * an edit; a cut deletes what it copied after (see `clipboard`).
    *
    * @param data - the event's clipboard
    */
@@ -2052,8 +2048,8 @@ export default class WhiteboardEditor extends Component<Signature> {
   }
 
   /**
-   * Takes this app's copy as HTML, else as text, as ember-notes does,
-   * and nothing else (see `parseClipboard`), and adds it (see `addCopies`).
+   * Takes this app's copy as HTML, else as text, and nothing else
+   * (see `parseClipboard`), and adds it (see `addCopies`).
    *
    * @param data - the paste event's clipboard
    * @returns whether anything was pasted
@@ -2156,11 +2152,11 @@ export default class WhiteboardEditor extends Component<Signature> {
   /**
    * One edit:  puts every path of the selected items (see `itemsOf`) in a new
    * group, inside the groups each was in, so a group grouped with others is
-   * nested in the new one, as in ember-notes.  Each path is reported with its
-   * new groups, and stays where it's stacked.  The whole group becomes
-   * the selection, which it already was if the select tool chose it,
-   * so the box keeps its angle.  If it would put a path in more than
-   * `MAX_GROUP_DEPTH` groups, as the API takes, nothing is grouped.
+   * nested in the new one.  Each path is reported with its new groups,
+   * and stays where it's stacked.  The whole group becomes the selection,
+   * which it already was if the select tool chose it, so the box keeps
+   * its angle.  If it would put a path in more than `MAX_GROUP_DEPTH` groups,
+   * as the API takes, nothing is grouped.
    *
    * Mod-g (see `onEditKey`) comes here, checking `canGroup` first.
    * Mid-drag it does nothing, like undo.
@@ -2177,9 +2173,9 @@ export default class WhiteboardEditor extends Component<Signature> {
 
   /**
    * One edit:  takes every path of each selected group (see `itemOf`) out of
-   * that group, one level, so a group nested in it is a group of its own
-   * again, as ember-notes unwraps a `<g>`.  Each path is reported with its
-   * new groups, and the selection stays as it was, so the box keeps its angle.
+   * that group, one level, so a group nested in it is a group of its
+   * own again.  Each path is reported with its new groups, and the selection
+   * stays as it was, so the box keeps its angle.
    *
    * Shift-Mod-g (see `onEditKey`) comes here, checking `canUngroup` first.
    * Mid-drag it does nothing, like undo.
@@ -2228,10 +2224,9 @@ export default class WhiteboardEditor extends Component<Signature> {
   }
 
   /**
-   * What the select tool takes for the paths, as ember-notes' move tool takes
-   * whole items:  every path of their items (see `itemsOf`), but those hidden
-   * for others' edits, unless already selected (see `canHit`),
-   * as a marquee skips them.
+   * What the select tool takes for the paths, as it takes whole items:
+   * every path of their items (see `itemsOf`), but those hidden for others'
+   * edits, unless already selected (see `canHit`), as a marquee skips them.
    *
    * @param paths - drawn paths, such as one clicked
    * @returns them, and the rest of their items, bottom to top
@@ -2321,10 +2316,10 @@ export default class WhiteboardEditor extends Component<Signature> {
   /**
    * Where a paste goes:  where it was copied from, if any of it is in view,
    * so a copy stays beside what it copies and a cut pastes back in place;
-   * else centred in view, as ember-notes places every paste, so it's
-   * always seen.  From there it steps `PASTE_OFFSET` right and down until
-   * none of its paths would sit exactly on a drawn one, so a copy never hides
-   * what it copies, and each paste of it lands clear of the last.
+   * else centred in view, so it's always seen.  From there it steps
+   * `PASTE_OFFSET` right and down until none of its paths would sit exactly
+   * on a drawn one, so a copy never hides what it copies, and each paste of
+   * it lands clear of the last.
    *
    * @param shapes - the pasted paths', as copied
    * @returns the matrix to move them by, in drawing coordinates
@@ -2824,17 +2819,15 @@ export default class WhiteboardEditor extends Component<Signature> {
   /**
    * Duplicates, selects all, groups or ungroups on the editing shortcuts
    * (see `editCommand`), wherever focus is, as undo does, unless it's in text,
-   * which has its own select all.  Unlike ember-notes' group shortcut,
-   * which only the focused canvas takes, as a note holds several editors and
-   * text around them.
+   * which has its own select all.
    *
    * Select all is always default-prevented there, as the page's own would
    * only highlight the toolbar.  Duplicate is only with a selection, so with
    * none the browser's bookmark shortcut still works, as undo with nothing to
    * undo leaves the browser's.  Mid-drag both do nothing (see `duplicate`
-   * and `selectAll`).  Group and ungroup are only when they'd act, as in
-   * ember-notes, so otherwise the browser's own (⌘G finds the next match)
-   * still works; mid-drag they're left to it too.
+   * and `selectAll`).  Group and ungroup are only when they'd act,
+   * so otherwise the browser's own (⌘G finds the next match) still works;
+   * mid-drag they're left to it too.
    *
    * @param event - a `keydown` anywhere in the document
    */
@@ -3257,12 +3250,12 @@ export default class WhiteboardEditor extends Component<Signature> {
   }
 
   /**
-   * Sweeps the eraser from the pointer's last position to this one,
-   * as ember-notes does:  a capsule of radius `ERASER_RADIUS_PX` on screen,
-   * reaching each path's ink, not just its centerline, by half its stroke
-   * (see `eraseShape`).  Each path it changes is redrawn at once, as a move
-   * redraws what it moves; one erased whole is left without data,
-   * drawing nothing, until the drag ends (see `endErase`).
+   * Sweeps the eraser from the pointer's last position to this one:
+   * a capsule of radius `ERASER_RADIUS_PX` on screen, reaching each path's
+   * ink, not just its centerline, by half its stroke (see `eraseShape`).
+   * Each path it changes is redrawn at once, as a move redraws what it moves;
+   * one erased whole is left without data, drawing nothing, until the drag
+   * ends (see `endErase`).
    *
    * A move costs as much as the ink near it:  a path whose bounds, with its
    * ink, miss the sweep's is skipped, and so is each segment out of reach of

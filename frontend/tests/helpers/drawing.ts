@@ -112,7 +112,6 @@ export function lShape(): [number, number][] {
 /**
  * Every point round a circle, every 6° from its right, a little past where it
  * started, as a hand closes one, wobbling by 2% of its radius either way.
- * As in ember-notes.
  *
  * @param cx - its center's x
  * @param cy - its center's y
@@ -426,7 +425,6 @@ export interface ClipboardResult {
  * the body, where a browser sends one with no text selected), as a shortcut
  * or the Edit menu would, then waits for everything to settle.  Its clipboard
  * starts with `data` (format to value), as a paste's holds what was copied.
- * As in ember-notes.
  *
  * @param type - the event's type
  * @param data - what the clipboard holds, by format

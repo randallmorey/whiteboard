@@ -10,8 +10,7 @@ import {
   type RecognizedShape,
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/recognize-shape';
 
-// Ported from ember-notes.  Strokes here are drawn on screen, so their units
-// are screen pixels.
+// Strokes here are drawn on screen, so their units are screen pixels.
 
 const DEGREE = Math.PI / 180;
 

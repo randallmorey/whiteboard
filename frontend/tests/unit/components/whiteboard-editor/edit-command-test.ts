@@ -80,7 +80,7 @@ module('Unit | Component | whiteboard-editor | editCommand', function () {
     );
   });
 
-  test('Mod-g groups and Shift-Mod-g ungroups, as in ember-notes', function (assert) {
+  test('Mod-g groups and Shift-Mod-g ungroups', function (assert) {
     for (const [apple, mod] of [
       [true, { metaKey: true }],
       [false, { ctrlKey: true }],

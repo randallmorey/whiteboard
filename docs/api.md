@@ -52,9 +52,9 @@ The only fields beyond the user's list are `id` and `groupIds`. Clients generate
 - **Order.** Grouping never restacks anything (see *Order* below), so a group's paths needn't be adjacent, and other paths may sit between them.
 - **Copies** (paste, duplicate, Alt-drag) are put in new groups: each group copied gets a fresh ID, the same on every copy in it, so the copies keep their structure but never join the originals' groups, even pasted into another board.
 
-Why not a `groups` table with `parentId`? It would need its own endpoints, change messages, ordering against path creates, and clean-up of empty groups, and a group and its paths could fall out of step between requests. On the path, grouping is one more mutable field, and an empty group can't exist. A single nullable `groupId` would be smaller, but couldn't nest groups as ember-notes does.
+Why not a `groups` table with `parentId`? It would need its own endpoints, change messages, ordering against path creates, and clean-up of empty groups, and a group and its paths could fall out of step between requests. On the path, grouping is one more mutable field, and an empty group can't exist. A single nullable `groupId` would be smaller, but couldn't nest groups.
 
-**`strokeColor`**, copied from ember-notes' `app/utils/drawing.ts` lines 22–58 (`COLORS[].stroke`):
+**`strokeColor`**, as in the frontend's `frontend/app/utils/drawing.ts` (`COLORS[].stroke`):
 
 | Value | Label |
 | --- | --- |
@@ -64,9 +64,9 @@ Why not a `groups` table with `parentId`? It would need its own endpoints, chang
 | `text-success-500` | Green |
 | `text-primary-500` | Blue |
 
-**`strokeWidth`**, in drawing units, copied from ember-notes' `app/components/note/drawing-editor/index.gts` lines 116–121 (`SIZES`): `2` Fine, `4` Medium, `8` Bold, `16` Extra bold. The server has no defaults; the client always sends both.
+**`strokeWidth`**, in drawing units, as in the frontend's `frontend/app/utils/drawing.ts` (`SIZES`): `2` Fine, `4` Medium, `8` Bold, `16` Extra bold. The server has no defaults; the client always sends both.
 
-**`d`** is exactly what ember-notes' `formatPath`/`formatShape` write (ember-notes' `app/utils/path-data.ts` lines 481–541): absolute `M`, `L`, `C`, `Z` only, at most 2 decimals, one space between numbers, nothing between a command and its numbers, no commas. Example: `M10 20C1.5 2 3 4 5 6L7 8`.
+**`d`** is exactly what the frontend's `formatPath`/`formatShape` write (`frontend/app/utils/path-data.ts`): absolute `M`, `L`, `C`, `Z` only, at most 2 decimals, one space between numbers, nothing between a command and its numbers, no commas. Example: `M10 20C1.5 2 3 4 5 6L7 8`.
 
 ```
 number  = -?\d{1,7}(\.\d{1,2})?
@@ -474,7 +474,7 @@ Connection IDs are made up per connection, so two tabs, even with the same clien
 | Select, deselect, select all, marquee, choose a tool (by its button or key), pan | None. A click or marquee that reaches a grouped path selects every path of its outermost group |
 | Group a selection (Cmd/Ctrl+G, two or more items) | One `PATCH {groupIds}` per path of the selected items, bottom to top, each with one new group ID prepended. Nothing is restacked |
 | Ungroup a selection (Shift+Cmd/Ctrl+G, a group selected) | One `PATCH {groupIds}` per path of the selected groups, bottom to top, each with its first group ID removed (`[]` once in none) |
-| Erase | While dragging, `erase` messages with the sweep (§6, *Presence*). On release, `editEnd`, then per path erased, `PATCH {d}` if ink is left, else `DELETE`. As in ember-notes, the pieces stay subpaths of the **same** path, so erasing never creates one, and they stay in its groups. |
+| Erase | While dragging, `erase` messages with the sweep (§6, *Presence*). On release, `editEnd`, then per path erased, `PATCH {d}` if ink is left, else `DELETE`. The pieces stay subpaths of the **same** path, so erasing never creates one, and they stay in its groups. |
 | Undo/redo | Of a create: `DELETE` / `POST` with the same `id`. Of a delete: `POST` with the same `id` (goes on top) / `DELETE`. Of an edit: `PATCH` with the earlier or later values, one per path, only for the fields that differ. Of a recognized shape: the first undo sends `PATCH {d}` with the smoothed stroke's `d`, and the second a `DELETE`; the first redo sends a `POST` with the smoothed `d`, and the second a `PATCH {d}` with the shape's. A path that comes back is created with the `groupIds` it had. |
 | Undo/redo a group | One step. Undo: one `PATCH {groupIds}` per path with its groups before (`[]` if none). Redo: the same paths' `PATCH {groupIds}` with the **same** new group ID again |
 | Undo/redo an ungroup | One step. Undo: one `PATCH {groupIds}` per path, putting the removed group ID back first. Redo: the same `PATCH`es as the ungroup |

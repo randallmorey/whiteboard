@@ -125,7 +125,8 @@ export function distanceToSegment(point: Point, a: Point, b: Point): number {
 }
 
 /**
- * As in ember-notes.  A lone point counts, as it renders as a dot.
+ * The distance from a point to a polyline.  A lone point counts, as it
+ * renders as a dot.
  *
  * @param point - the point
  * @param points - in order

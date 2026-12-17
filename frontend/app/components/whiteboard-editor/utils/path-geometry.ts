@@ -216,9 +216,8 @@ export function shapeIntersectsRect(
 }
 
 /**
- * Screen px between the samples the eraser tests a segment at,
- * as in ember-notes.  Its region is far wider, so it can only miss a stroke
- * grazing its edge.
+ * Screen px between the samples the eraser tests a segment at.  Its region is
+ * far wider, so it can only miss a stroke grazing its edge.
  */
 export const ERASE_SAMPLE_PX = 2;
 

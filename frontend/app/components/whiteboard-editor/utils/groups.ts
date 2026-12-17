@@ -9,12 +9,11 @@ import { randomUuid } from 'whiteboard-frontend/utils/uuid';
 export const MAX_GROUP_DEPTH = 100;
 
 /**
- * A board is a flat list of paths, so a group isn't an element,
- * as ember-notes' `<g>` is:  it's the paths that share its ID.  Each path
- * lists its groups outermost first, so a group grouped with others is nested
- * in the new one, as in ember-notes.  The select tool works on whole items,
- * as ember-notes' move tool does (see its `topItem`), so selecting a grouped
- * path selects every path of its outermost group.
+ * A board is a flat list of paths, so a group isn't an element, as an SVG
+ * `<g>` is:  it's the paths that share its ID.  Each path lists its groups
+ * outermost first, so a group grouped with others is nested in the new one.
+ * The select tool works on whole items, so selecting a grouped path selects
+ * every path of its outermost group.
  *
  * @param path - a path
  * @param path.id - its ID

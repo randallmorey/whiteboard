@@ -1,6 +1,5 @@
 /**
- * Where this browser's identity is kept, namespaced as ember-notes
- * keeps its theme.
+ * Where this browser's identity is kept, namespaced by the app's name.
  */
 export const IDENTITY_KEY = 'whiteboard:identity';
 
@@ -159,8 +158,8 @@ export function randomIdentity(random: () => number = Math.random): Identity {
 
 /**
  * Reads the identity kept in storage, or makes one up and keeps it, so it
- * survives reloads.  As in ember-notes, storage that's unavailable, or holds
- * anything else, is no error:  the identity then lasts as long as the tab.
+ * survives reloads.  Storage that's unavailable, or holds anything else,
+ * is no error:  the identity then lasts as long as the tab.
  *
  * @param storage - where it's kept
  * @param random - in [0, 1), for making one up

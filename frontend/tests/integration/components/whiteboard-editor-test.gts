@@ -1886,7 +1886,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
     /**
      * A hand-drawn polygon:  through the corners and back to the first,
      * every `step` units, wobbling a unit off each side,
-     * alternately either way.  As in ember-notes.
+     * alternately either way.
      *
      * @param corners - in order round it
      * @param step - how far apart the points are

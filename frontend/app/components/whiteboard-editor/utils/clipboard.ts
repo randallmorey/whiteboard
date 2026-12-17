@@ -32,17 +32,16 @@ const CLIPBOARD_VERSION = '1';
 export type CopiedPath = Omit<Path, 'id'>;
 
 /**
- * A standalone SVG document of the paths, as ember-notes copies a drawing,
- * so it pastes into other SVG editors and text fields too.  Each path is
- * drawn as the editor draws it, but without its ID, and the document is
- * framed by the paths (see `exportBounds`).  The colors stay classes,
- * so a paste here restyles nothing; elsewhere they draw in the text's color.
+ * A standalone SVG document of the paths, so it pastes into other SVG editors
+ * and text fields too.  Each path is drawn as the editor draws it,
+ * but without its ID, and the document is framed by the paths
+ * (see `exportBounds`).  The colors stay classes, so a paste here restyles
+ * nothing; elsewhere they draw in the text's color.
  *
- * Groups are plain `<g>` elements, nested as the groups are, as ember-notes
- * copies them, so they paste as groups there too.  Each is written where its
- * first path is, holding all of its paths, so one whose paths aren't stacked
- * together on the board pastes with them together, under whatever was
- * between them.
+ * Groups are plain `<g>` elements, nested as the groups are, so they paste as
+ * groups into other SVG editors too.  Each is written where its first path is,
+ * holding all of its paths, so one whose paths aren't stacked together on
+ * the board pastes with them together, under whatever was between them.
  *
  * @param paths - with at least one, bottom to top
  * @returns the markup, with its `xmlns`

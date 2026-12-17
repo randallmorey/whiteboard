@@ -325,8 +325,8 @@ function lerp(p: Point, q: Point, t: number): Point {
 }
 
 /**
- * De Casteljau's algorithm, as in ember-notes, so the two parts draw exactly
- * what the segment did:  a line splits into lines, a cubic into cubics.
+ * De Casteljau's algorithm, so the two parts draw exactly what the segment
+ * did:  a line splits into lines, a cubic into cubics.
  *
  * @param segment - the segment
  * @param t - where to split it, from `0` to `1`
@@ -407,11 +407,11 @@ function subpathPart(
 }
 
 /**
- * What erasing leaves, as in ember-notes:  each subpath without the spans,
- * its pieces as open subpaths in its place, so they stay in the same path,
- * with its ID, color and width.  A closed subpath opens at its cuts,
- * the piece across its start joined into one.  A subpath erased whole goes.
- * Untouched subpaths are kept as they were.
+ * What erasing leaves:  each subpath without the spans, its pieces as open
+ * subpaths in its place, so they stay in the same path, with its ID,
+ * color and width.  A closed subpath opens at its cuts, the piece across its
+ * start joined into one.  A subpath erased whole goes.  Untouched subpaths
+ * are kept as they were.
  *
  * @param shape - the shape
  * @param spans - for each segment (see `segments`), the spans to remove,

@@ -20,8 +20,6 @@ import {
   withoutRepeats,
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/smooth-path';
 
-// Ported from ember-notes' recognize-shape, with its thresholds.
-
 /**
  * Screen px between the points a stroke is resampled to, so slow and fast
  * stretches count alike, and fine enough for `findCorners`' windows.
