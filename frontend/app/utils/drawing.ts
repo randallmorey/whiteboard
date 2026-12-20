@@ -1,3 +1,5 @@
+import type { Point } from 'whiteboard-frontend/utils/path-data';
+
 /**
  * Drawing elements must be created in it; `createElement` makes
  * inert HTML ones.
@@ -15,9 +17,9 @@ export interface ViewBox {
 }
 
 /**
- * The area every whiteboard shows as it opens.  Panning moves it, but no view
- * is stored, so every board opens on the same area, and its paths where
- * they were drawn.
+ * The area every whiteboard shows as it opens.  Panning moves it and zooming
+ * sizes it, but no view is stored, so every board opens on the same area,
+ * and its paths where they were drawn.
  */
 export const DEFAULT_VIEW_BOX: Readonly<ViewBox> = {
   x: 0,
@@ -25,6 +27,75 @@ export const DEFAULT_VIEW_BOX: Readonly<ViewBox> = {
   width: 1600,
   height: 900,
 };
+
+/**
+ * The farthest out a view zooms (see `zoomOf`):  a tenth, showing 16,000 by
+ * 9,000 units, room for a hundred screenfuls of sketches at a glance,
+ * while a bold stroke still shows as a hairline.  Further out,
+ * strokes fade to nothing.
+ */
+export const MIN_ZOOM = 0.1;
+
+/**
+ * The farthest in a view zooms (see `zoomOf`):  tenfold, where a unit spans
+ * about 10px on a laptop.  Paths are stored to hundredths of a unit
+ * (see `PRECISION`), still a tenth of a pixel there, so strokes drawn zoomed
+ * in stay smooth; much further in, they'd step.  The same range as most
+ * whiteboards (Excalidraw and tldraw go from 10%).
+ */
+export const MAX_ZOOM = 10;
+
+/**
+ * As the screen sees it, whatever the window's size.
+ *
+ * @param view - an area shown, with `DEFAULT_VIEW_BOX`'s proportions
+ * @returns how far it's zoomed:  1 for `DEFAULT_VIEW_BOX`'s size, 2 for half
+ *          its width and height
+ */
+export function zoomOf(view: ViewBox): number {
+  return DEFAULT_VIEW_BOX.width / view.width;
+}
+
+/**
+ * @param zoom - a zoom (see `zoomOf`)
+ * @returns it, within `MIN_ZOOM` and `MAX_ZOOM`
+ */
+export function clampZoom(zoom: number): number {
+  return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom));
+}
+
+/**
+ * Zooms a view so a drawing point stays under the pointer, even as
+ * the pointer moves, as the midpoint of a pinch's fingers does:
+ * pinching zooms and pans at once.  With the pointer still, the point it's
+ * over stays put, as a wheel zooms.  Exact however the canvas letterboxes
+ * the view, as zooming keeps the view's proportions, so its frame on
+ * screen stays put.
+ *
+ * @param start - the view as the zoom started
+ * @param zoom - the zoom to show (see `zoomOf`), clamped (see `clampZoom`)
+ * @param anchor - the drawing point under the pointer as it started
+ * @param to - where the pointer is now, in `start`'s drawing coordinates
+ * @returns the zoomed view
+ */
+export function zoomView(
+  start: ViewBox,
+  zoom: number,
+  anchor: Point,
+  to: Point = anchor,
+): ViewBox {
+  const zoomed = clampZoom(zoom);
+  const width = DEFAULT_VIEW_BOX.width / zoomed;
+  const height = DEFAULT_VIEW_BOX.height / zoomed;
+  // Each start unit from the view's corner is this many units now.
+  const ratio = width / start.width;
+  return {
+    x: anchor.x - (to.x - start.x) * ratio,
+    y: anchor.y - (to.y - start.y) * ratio,
+    width,
+    height,
+  };
+}
 
 /**
  * @param viewBox - the area

@@ -27,7 +27,11 @@ import {
   press,
   pressAndMove,
   pressKey,
+  SECOND_TOUCH,
   SHIFT,
+  TOUCH,
+  wheel,
+  wheelClient,
 } from 'whiteboard-frontend/tests/helpers/drawing';
 import { D, UUID } from 'whiteboard-frontend/tests/helpers/api';
 import {
@@ -53,6 +57,8 @@ import WhiteboardEditor, {
 } from 'whiteboard-frontend/components/whiteboard-editor';
 import {
   COLORS,
+  MAX_ZOOM,
+  MIN_ZOOM,
   SIZES,
   type Path,
   type PathChanges,
@@ -81,6 +87,7 @@ import {
 
 const DRAWING = 'svg[data-drawing]';
 const OVERLAY = 'svg[data-overlay]';
+const PRESENCE_SVG = 'svg[data-presence]';
 
 // The overlay's outlines of the selected paths, and their anchors' markers.
 const SELECTED = `${OVERLAY} > g[data-selection]`;
@@ -1879,6 +1886,369 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       await click('[aria-label="Redo"]');
       assert.strictEqual(paths().length, 1, 'the stroke is redone');
       assert.dom(DRAWING).hasAttribute('viewBox', '-200 -100 1600 900');
+    });
+  });
+
+  module('zooming', function () {
+    /**
+     * @param selector - one of the editor's SVGs
+     * @returns its viewBox's numbers, rounded off the float error of mapping
+     *          to the screen and back
+     */
+    function viewOf(selector = DRAWING): number[] {
+      return (find(selector)?.getAttribute('viewBox') ?? '')
+        .split(' ')
+        .map((value) => Math.round(Number(value) * 100) / 100);
+    }
+
+    /**
+     * Where a wheel at a point is (see `wheelClient`), and the drawing point
+     * there, as it is, unrounded.
+     *
+     * @param x - the point's x
+     * @param y - the point's y
+     * @returns the pointer, and what's under it
+     */
+    function wheelAt(x: number, y: number) {
+      const at = wheelClient(drawing(), x, y);
+      const matrix = present(drawing().getScreenCTM(), 'the screen matrix');
+      const under = new DOMPoint(at.clientX, at.clientY).matrixTransform(
+        DOMMatrix.fromMatrix(matrix).inverse(),
+      );
+      return { at, under: { x: under.x, y: under.y } };
+    }
+
+    /**
+     * Asserts a drawing point is on screen where the pointer is,
+     * to a hundredth of a pixel.
+     *
+     * @param assert - QUnit's
+     * @param at - the pointer, in client coordinates
+     * @param point - in drawing units
+     * @param message - what it shows
+     */
+    function assertUnder(
+      assert: Assert,
+      at: Pick<MouseEvent, 'clientX' | 'clientY'>,
+      point: Point,
+      message = 'the point stays under the pointer',
+    ): void {
+      const { clientX, clientY } = client(drawing(), point.x, point.y);
+      const off = Math.hypot(clientX - at.clientX, clientY - at.clientY);
+      assert.true(off < 0.01, `${message}, ${off}px off`);
+    }
+
+    /**
+     * Pinches with two fingers from 200 units either side of a point to twice
+     * as far apart, zooming twice as far in about it, and lifts them.
+     *
+     * @param x - the point's x
+     * @param y - the point's y
+     */
+    async function pinchIn(x: number, y: number): Promise<void> {
+      const first = await press(TOUCH, [x - 100, y]);
+      const second = await press(SECOND_TOUCH, [x + 100, y]);
+      // 200 units apart is 100px, at 0.5px a unit.
+      await first.nudge(-50, 0);
+      await second.nudge(50, 0);
+      await second.up();
+      await first.up();
+    }
+
+    test('a wheel zooms about the pointer, which is no edit', async function (assert) {
+      await setup(TWO_PATHS);
+      const { at, under } = wheelAt(400, 300);
+
+      assert.true(
+        await wheel([400, 300], { deltaY: -100 }),
+        'default-prevented, so the page neither scrolls nor zooms',
+      );
+      const [, , width = 0, height = 0] = viewOf();
+      assert.true(width < 1600, 'up zooms in');
+      assert.strictEqual(
+        Math.round(width * Math.exp(0.2)),
+        1600,
+        'a notch, by about a fifth',
+      );
+      assert.strictEqual(
+        Math.round((width / height) * 9),
+        16,
+        'keeping its proportions',
+      );
+      assertUnder(assert, at, under);
+      assert.deepEqual(viewOf(OVERLAY), viewOf(), 'the overlay follows');
+      assert.deepEqual(viewOf(PRESENCE_SVG), viewOf(), 'and so do others');
+
+      await wheel([400, 300], { deltaY: 100 });
+      assert.deepEqual(viewOf(), [0, 0, 1600, 900], 'down zooms back out');
+      await settledWithNoEdits(assert, 'zooming reports no edit');
+      assert.dom('[aria-label="Undo"]').isDisabled('nor is it an undo step');
+    });
+
+    test('Ctrl with the wheel, as a trackpad sends a pinch, zooms too', async function (assert) {
+      await setup(TWO_PATHS, 'Select');
+      const { at, under } = wheelAt(1200, 700);
+
+      assert.true(
+        await wheel([1200, 700], { deltaY: -10, ctrlKey: true }),
+        'default-prevented, so the page does not zoom instead',
+      );
+      assert.strictEqual(
+        Math.round((viewOf()[2] ?? 0) * Math.exp(0.1)),
+        1600,
+        'a pinch zooms faster for its pixels',
+      );
+      assertUnder(assert, at, under);
+    });
+
+    test('zooming stops at its limits, still about the pointer', async function (assert) {
+      await setup();
+      const { at, under } = wheelAt(400, 300);
+
+      for (let notch = 0; notch < 20; notch++) {
+        await wheel(at, { deltaY: -100 });
+      }
+      assert.deepEqual(
+        viewOf().slice(2),
+        [1600 / MAX_ZOOM, 900 / MAX_ZOOM],
+        'in to MAX_ZOOM',
+      );
+      assertUnder(assert, at, under);
+
+      for (let notch = 0; notch < 40; notch++) {
+        await wheel(at, { deltaY: 100 });
+      }
+      assert.deepEqual(
+        viewOf().slice(2),
+        [1600 / MIN_ZOOM, 900 / MIN_ZOOM],
+        'out to MIN_ZOOM',
+      );
+      assertUnder(assert, at, under);
+    });
+
+    test('zooming works with every tool, but not mid-drag', async function (assert) {
+      await setup(TWO_PATHS);
+
+      // A stroke.
+      let p = await press([500, 500]);
+      await p.move(600, 500);
+      assert.true(
+        await wheel([600, 500], { deltaY: -100 }),
+        'still default-prevented',
+      );
+      await wheel([600, 500], { deltaY: -10, ctrlKey: true });
+      assert.deepEqual(viewOf(), [0, 0, 1600, 900], 'not mid-stroke');
+      await p.move(700, 500);
+      await p.up();
+      assert.dom(path(2)).hasAttribute('d', 'M500 500L700 500');
+
+      // A move, and a press not yet a drag.
+      await click('[aria-label="Select"]');
+      p = await press(path(0), [150, 100]);
+      await wheel([150, 100], { deltaY: -100 });
+      assert.deepEqual(viewOf(), [0, 0, 1600, 900], 'not mid-press');
+      await p.move(160, 110);
+      await wheel([160, 110], { deltaY: -100 });
+      assert.deepEqual(viewOf(), [0, 0, 1600, 900], 'not mid-move');
+      await p.up();
+      assert.dom(path(0)).hasAttribute('d', 'M110 110L210 110');
+
+      // A marquee.
+      p = await press([1000, 700]);
+      await p.move(1200, 800);
+      await wheel([1200, 800], { deltaY: -100 });
+      assert.deepEqual(viewOf(), [0, 0, 1600, 900], 'not mid-marquee');
+      await p.up();
+
+      // An erase.
+      await click('[aria-label="Eraser"]');
+      p = await press([1000, 100]);
+      await p.move(1100, 100);
+      await wheel([1100, 100], { deltaY: -100 });
+      assert.deepEqual(viewOf(), [0, 0, 1600, 900], 'not mid-erase');
+      await p.up();
+
+      // A pan, even once Escape has ended it.
+      await click('[aria-label="Pan"]');
+      p = await press([800, 450]);
+      await p.nudge(-10, 0);
+      await wheel([800, 450], { deltaY: -100 });
+      assert.deepEqual(viewOf(), [20, 0, 1600, 900], 'not mid-pan');
+      await pressKey(canvas(), 'Escape');
+      await wheel([800, 450], { deltaY: -100 });
+      assert.deepEqual(viewOf(), [0, 0, 1600, 900], 'nor till it lifts');
+      await p.up();
+
+      for (const tool of ['Pan', 'Eraser', 'Select', 'Marker'] as const) {
+        await click(`[aria-label="${tool}"]`);
+        const before = viewOf()[2] ?? 0;
+        await wheel([800, 450], { deltaY: -50 });
+        assert.true((viewOf()[2] ?? 0) < before, `the ${tool} tool zooms`);
+      }
+    });
+
+    test('two fingers pinch, zooming about their midpoint and panning with it', async function (assert) {
+      await setup(TWO_PATHS);
+      const first = await press(TOUCH, [700, 450]);
+      const second = await press(SECOND_TOUCH, [900, 450]);
+      const middle = {
+        clientX: (first.start.clientX + second.start.clientX) / 2,
+        clientY: (first.start.clientY + second.start.clientY) / 2,
+      };
+
+      // From 100px apart to 200px, about the same middle.
+      await first.nudge(-50, 0);
+      await second.nudge(50, 0);
+      assert.deepEqual(viewOf(), [400, 225, 800, 450], 'twice as far in');
+      assert.deepEqual(toDrawingAt(middle.clientX, middle.clientY), {
+        x: 800,
+        y: 450,
+      });
+
+      // Both 100px right and 40px down, as far apart as they were.
+      await first.nudge(50, 40);
+      await second.nudge(150, 40);
+      assert.deepEqual(viewOf(), [300, 185, 800, 450], 'it pans');
+      assert.deepEqual(
+        toDrawingAt(middle.clientX + 100, middle.clientY + 40),
+        { x: 800, y: 450 },
+        'the point stays under the fingers',
+      );
+
+      await second.up();
+      await first.nudge(0, 0);
+      assert.deepEqual(
+        viewOf(),
+        [300, 185, 800, 450],
+        'a finger left down does nothing',
+      );
+      await first.up();
+      assert.strictEqual(paths().length, 2, 'nothing is drawn');
+      await settledWithNoEdits(assert, 'pinching reports no edit');
+      assert.dom('[aria-label="Undo"]').isDisabled('nor is it an undo step');
+      assert.deepEqual(drags, [
+        [true, 0],
+        [false, 0],
+      ]);
+    });
+
+    test('a finger left down by a pinch pinches again with another', async function (assert) {
+      await setup();
+      const first = await press(TOUCH, [700, 450]);
+      const second = await press(SECOND_TOUCH, [900, 450]);
+      await second.nudge(100, 0);
+      await second.up();
+      assert.deepEqual(viewOf(), [350, 225, 800, 450], 'twice as far in');
+
+      const third = await press(SECOND_TOUCH, [800, 300]);
+      await third.nudge(0, -100);
+      await third.up();
+      await first.up();
+      assert.true((viewOf()[2] ?? 0) < 800, 'and further in again');
+      await settledWithNoEdits(assert);
+    });
+
+    test('a second finger cancels the stroke the first began', async function (assert) {
+      await setup(TWO_PATHS);
+      const first = await press(TOUCH, [100, 500]);
+      await first.move(300, 500);
+      assert.strictEqual(paths().length, 3, 'the stroke shows');
+
+      const second = await press(SECOND_TOUCH, [500, 500]);
+      assert.strictEqual(paths().length, 2, 'and is taken off');
+      await first.nudge(-20, 0);
+      await second.up();
+      await first.up();
+
+      assert.strictEqual(paths().length, 2, 'nothing is drawn');
+      await settledWithNoEdits(assert, 'no stroke is reported');
+      assert.dom('[aria-label="Undo"]').isDisabled('nor is it an undo step');
+      assert.deepEqual(drags, [
+        [true, 0],
+        [false, 0],
+      ]);
+    });
+
+    test('a second finger puts back a move the first began', async function (assert) {
+      await setup(TWO_PATHS, 'Select');
+      const first = await press(path(0), TOUCH, [150, 100]);
+      await first.move(250, 200);
+      assert.dom(path(0)).hasAttribute('d', 'M200 200L300 200');
+
+      const second = await press(SECOND_TOUCH, [500, 500]);
+      assert.dom(path(0)).hasAttribute('d', 'M100 100L200 100');
+      await second.up();
+      await first.up();
+
+      await settledWithNoEdits(assert);
+      assert.dom('[aria-label="Undo"]').isDisabled();
+    });
+
+    test('a second finger keeps a pan the first began, and pinches on from it', async function (assert) {
+      await setup([], 'Pan');
+      const first = await press(TOUCH, [700, 450]);
+      await first.nudge(-50, 0);
+      assert.deepEqual(viewOf(), [100, 0, 1600, 900]);
+
+      const second = await press(SECOND_TOUCH, [1000, 450]);
+      assert.deepEqual(viewOf(), [100, 0, 1600, 900], 'the pan is kept');
+      await second.up();
+      await first.up();
+      assert.dom(canvas()).doesNotHaveClass('cursor-grabbing');
+    });
+
+    test('a stroke or an erase lands where it is drawn once zoomed', async function (assert) {
+      await setup(drawingOf('M100 200L700 200'), 'Eraser');
+      await pinchIn(400, 200);
+      assert.deepEqual(viewOf(), [200, 100, 800, 450], 'twice as far in');
+      assert.strictEqual(
+        Math.round(pxPerUnit() * 1000) / 1000,
+        1,
+        'a unit is 1px',
+      );
+
+      // The eraser reaches 8px, now 8 units, past the stroke's 2.
+      await drag([400, 150], [400, 250]);
+      assert.deepEqual(edits, [
+        ['update', 'p0', { d: 'M100 200L390 200M410 200L700 200' }],
+      ]);
+
+      await click('[aria-label="Marker"]');
+      await drag(...lShape());
+      assert.dom(path(1)).hasAttribute('d', 'M100 100L300 100L300 300');
+    });
+
+    test('the eraser’s outline keeps its size on screen as it zooms', async function (assert) {
+      await setup([], 'Eraser');
+      await hover([400, 300]);
+      assert.strictEqual(rounded(present(find(ERASER), 'it'), 'r'), 16);
+
+      await wheel([400, 300], { deltaY: -100 });
+      const r = rounded(present(find(ERASER), 'it'), 'r');
+      assert.strictEqual(
+        Math.round(r * pxPerUnit() * 100) / 100,
+        ERASER_RADIUS_PX,
+        'its radius is still 8px',
+      );
+      assert.strictEqual(rounded(present(find(ERASER), 'it'), 'cx'), 400);
+    });
+
+    test('selecting, moving and scaling work once zoomed', async function (assert) {
+      await setup(TWO_PATHS, 'Select');
+      await pinchIn(150, 300);
+      assert.strictEqual(
+        Math.round(pxPerUnit() * 1000) / 1000,
+        1,
+        'a unit is 1px',
+      );
+
+      // A marquee, by its stroke.
+      await drag([50, 250], [250, 350]);
+      assert.deepEqual(outlined(), ['M100 300L200 300']);
+
+      // 10px is now 10 units.
+      await pressAndMove(path(1), [150, 300], [10, 0]);
+      assert.deepEqual(edits, [['update', 'p1', { d: 'M110 300L210 300' }]]);
     });
   });
 
@@ -6312,6 +6682,63 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       others.cursors = [];
       await settled();
       assert.dom(CURSOR).doesNotExist();
+    });
+
+    test('a second finger cancels a stroke for the others too, and a pinch reports the point under it', async function (assert) {
+      const others = await setupOthers();
+      const first = await press(TOUCH, [700, 450]);
+      await first.move(720, 450);
+      const second = await press(SECOND_TOUCH, [900, 450]);
+      await first.nudge(-50, 0);
+      await second.nudge(50, 0);
+      await second.up();
+      await first.up();
+
+      const id = present(
+        others.log.find(([kind]) => kind === 'stroke')?.[1] as
+          LiveStroke | undefined,
+        'the stroke',
+      ).id;
+      assert.deepEqual(
+        others.log.filter(([kind]) => kind === 'end' || kind === 'create'),
+        [['end', id, true]],
+        'cancelled, and never saved',
+      );
+      const cursors = others.log
+        .filter(([kind]) => kind === 'cursor')
+        .map(([, point]) => (point ? round(point as Point) : point));
+      // The pinch started between (720, 450) and (900, 450).
+      assert.deepEqual(
+        cursors,
+        [
+          { x: 720, y: 450 },
+          { x: 810, y: 450 },
+          { x: 810, y: 450 },
+          null,
+          null,
+        ],
+        'the point under the pinch’s middle, until the fingers leave',
+      );
+    });
+
+    test('others’ pointers keep their size on screen as it zooms', async function (assert) {
+      const others = await setupOthers();
+      others.cursors = CURSORS;
+      await settled();
+      /**
+       * @returns the arrow's size on screen, to the pixel
+       */
+      const arrowSize = () => {
+        const arrow = present(find(`${CURSOR} > path[data-arrow]`), 'it');
+        const { width, height } = arrow.getBoundingClientRect();
+        return [Math.round(width), Math.round(height)];
+      };
+      const size = arrowSize();
+
+      await wheel([150, 120], { deltaY: -100 });
+      await wheel([150, 120], { deltaY: -100 });
+      assert.true(pxPerUnit() > 0.7, 'the drawing is larger');
+      assert.deepEqual(arrowSize(), size, 'the pointer is not');
     });
 
     test('the toolbar block goes before the export menu, which it pushes right', async function (assert) {

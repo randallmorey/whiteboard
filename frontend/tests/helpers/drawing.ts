@@ -47,6 +47,111 @@ export function pointer(coords: { clientX: number; clientY: number }) {
 }
 
 /**
+ * Pointers whose capture is pretended, by the element they're captured on
+ * (see `allowCapture`).
+ */
+const pretended = new WeakMap<Element, Set<number>>();
+
+/**
+ * `setPointerCapture` only takes a pointer the browser has, and Chrome only
+ * has 1, the mouse, so any other, such as a second finger, has its capture
+ * pretended on the canvas, which the drag modifier captures on.  Pointer 1's
+ * is left real.
+ *
+ * @param svg - the drawing
+ * @param pointerId - the pointer to be captured
+ */
+function allowCapture(svg: SVGSVGElement, pointerId: number): void {
+  if (pointerId === 1) return;
+  const canvas = present(
+    svg.closest<HTMLElement>('[role="application"]'),
+    'the canvas',
+  );
+  let captured = pretended.get(canvas);
+  if (!captured) {
+    const fakes = new Set<number>();
+    captured = fakes;
+    pretended.set(canvas, fakes);
+    const real = HTMLElement.prototype;
+    /**
+     * @param id - a pointer
+     */
+    canvas.setPointerCapture = (id) => {
+      if (id === 1) real.setPointerCapture.call(canvas, id);
+      else fakes.add(id);
+    };
+    /**
+     * @param id - a pointer
+     * @returns whether it's captured
+     */
+    canvas.hasPointerCapture = (id) =>
+      id === 1 ? real.hasPointerCapture.call(canvas, id) : fakes.has(id);
+    /**
+     * @param id - a pointer
+     */
+    canvas.releasePointerCapture = (id) => {
+      if (id === 1) real.releasePointerCapture.call(canvas, id);
+      else fakes.delete(id);
+    };
+  }
+}
+
+/**
+ * A finger, for `press`, e.g. `press(TOUCH, [100, 100])`.
+ */
+export const TOUCH: PointerEventInit = { pointerType: 'touch' };
+
+/**
+ * A second finger, as `TOUCH` is the first, for a pinch.
+ */
+export const SECOND_TOUCH: PointerEventInit = {
+  pointerType: 'touch',
+  pointerId: 2,
+  isPrimary: false,
+};
+
+/**
+ * Chrome keeps a wheel's client coordinates, as any `MouseEvent`'s, to whole
+ * pixels, so a wheel at a point is at the pixel nearest it.
+ *
+ * @param svg - the drawing
+ * @param x - the x coordinate
+ * @param y - the y coordinate
+ * @returns the client coordinates a wheel there has
+ */
+export function wheelClient(svg: SVGSVGElement, x: number, y: number) {
+  const { clientX, clientY } = client(svg, x, y);
+  return { clientX: Math.round(clientX), clientY: Math.round(clientY) };
+}
+
+/**
+ * Turns the wheel over the drawing at a point (in drawing units, at the pixel
+ * nearest it, see `wheelClient`), or at client coordinates, so wheels in
+ * a row are at one pixel however the view zooms, with a real,
+ * cancelable event, as a mouse or trackpad would, then settles,
+ * e.g. `wheel([400, 300], { deltaY: -100 })` to zoom in a notch.
+ *
+ * @param at - where, in drawing units or client coordinates
+ * @param init - the wheel's properties, such as `deltaY` and `ctrlKey`
+ * @returns whether it was default-prevented
+ */
+export async function wheel(
+  at: readonly [number, number] | Pick<MouseEvent, 'clientX' | 'clientY'>,
+  init: WheelEventInit,
+): Promise<boolean> {
+  const svg = present(find(DRAWING), 'the drawing') as SVGSVGElement;
+  const event = new WheelEvent('wheel', {
+    bubbles: true,
+    cancelable: true,
+    ...('clientX' in at ? at : wheelClient(svg, ...at)),
+    ...init,
+  });
+  svg.dispatchEvent(event);
+  await settled();
+  return event.defaultPrevented;
+}
+
+/**
  * What a browser sends after a drag's `pointerup` (Chrome's order, as traced
  * with real input):  a mouse or pen loses the capture, then clicks; a finger
  * loses the capture, then leaves the element, as it can't hover.
@@ -231,7 +336,9 @@ export interface Press {
 /**
  * Presses at a point (in drawing units), as `drag` does, and settles,
  * e.g. `const p = await press([100, 100])`, then `p.move(200, 100)`, `p.up()`.
- * Every later event goes to the drawing pressed on.
+ * Every later event goes to the drawing pressed on, as the same pointer:
+ * `SECOND_TOUCH` presses another finger, whose capture is pretended
+ * (see `allowCapture`).
  *
  * @param args - see `Lead`
  * @returns the pressed pointer
@@ -241,7 +348,12 @@ export async function press(...args: [...Lead, At]): Promise<Press> {
   const [x, y, held = {}] = present(rest[0], 'a point');
   const start = client(svg, x, y);
   let last = start;
-  const kind = { pointerType: keys.pointerType ?? held.pointerType ?? 'mouse' };
+  const kind = {
+    pointerType: keys.pointerType ?? held.pointerType ?? 'mouse',
+    pointerId: keys.pointerId ?? held.pointerId ?? 1,
+    isPrimary: keys.isPrimary ?? held.isPrimary ?? true,
+  };
+  allowCapture(svg, kind.pointerId);
   await triggerEvent(target, 'pointerdown', {
     ...pointer(start),
     ...held,

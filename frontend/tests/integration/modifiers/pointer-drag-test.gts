@@ -391,3 +391,199 @@ module('Integration | Modifier | pointer-drag | middle', function (hooks) {
     }
   });
 });
+
+module('Integration | Modifier | pointer-drag | pinch', function (hooks) {
+  setupRenderingTest(hooks);
+
+  let calls: string[];
+  let captured: Set<number>;
+
+  /**
+   * @param x - the x coordinate
+   * @param pointerId - which finger
+   * @returns a finger's event properties
+   */
+  const finger = (x: number, pointerId = 1) => ({
+    ...pointer(x),
+    pointerId,
+    isPrimary: pointerId === 1,
+    pointerType: 'touch',
+  });
+
+  hooks.beforeEach(async function () {
+    calls = [];
+    captured = new Set();
+    /**
+     * @param name - what to log
+     * @returns a callback that logs it
+     */
+    const log = (name: string) => (event: PointerEvent) => {
+      calls.push(`${name} ${event.type} ${event.clientX}`);
+    };
+    /**
+     * @param name - what to log
+     * @returns a callback that logs it, with both fingers
+     */
+    const logPinch =
+      (name: string) =>
+      ([a, b]: readonly [PointerEvent, PointerEvent]) => {
+        calls.push(
+          `${name} ${a.pointerId}:${a.clientX} ${b.pointerId}:${b.clientX}`,
+        );
+      };
+    const onStart = log('start');
+    const onMove = log('move');
+    const onEnd = log('end');
+    const onPinchStart = logPinch('pinch');
+    const onPinchMove = logPinch('pinch-move');
+    /**
+     * Logs it.
+     */
+    const onPinchEnd = () => {
+      calls.push('pinch-end');
+    };
+
+    await render(
+      <template>
+        <div
+          data-test-target
+          {{pointerDrag
+            onStart=onStart
+            onMove=onMove
+            onEnd=onEnd
+            onPinchStart=onPinchStart
+            onPinchMove=onPinchMove
+            onPinchEnd=onPinchEnd
+          }}
+        >
+          Pinch me
+        </div>
+      </template>,
+    );
+    const target = present(find(TARGET), 'the target');
+    // Only pointer 1 exists for real capture:  fake it for every finger.
+    /**
+     * @param pointerId - the pointer
+     */
+    target.setPointerCapture = (pointerId) => {
+      captured.add(pointerId);
+    };
+    /**
+     * @param pointerId - a pointer
+     * @returns whether it's captured
+     */
+    target.hasPointerCapture = (pointerId) => captured.has(pointerId);
+    /**
+     * @param pointerId - a pointer
+     */
+    target.releasePointerCapture = (pointerId) => {
+      captured.delete(pointerId);
+    };
+  });
+
+  test('a second finger makes a touch drag a pinch, without ending it', async function (assert) {
+    await triggerEvent(TARGET, 'pointerdown', finger(10));
+    await triggerEvent(TARGET, 'pointermove', finger(20));
+    await triggerEvent(TARGET, 'pointerdown', finger(100, 2));
+    assert.deepEqual([...captured], [1, 2], 'both fingers are captured');
+    await triggerEvent(TARGET, 'pointermove', finger(15));
+    await triggerEvent(TARGET, 'pointermove', finger(110, 2));
+    await triggerEvent(TARGET, 'pointerdown', finger(200, 3));
+    await triggerEvent(TARGET, 'pointerup', finger(110, 2));
+    await triggerEvent(TARGET, 'pointermove', finger(5));
+    await triggerEvent(TARGET, 'pointerup', finger(5));
+
+    assert.deepEqual(calls, [
+      'start pointerdown 10',
+      'move pointermove 20',
+      'pinch 1:20 2:100',
+      'pinch-move 1:15 2:100',
+      'pinch-move 1:15 2:110',
+      'pinch-end',
+    ]);
+    assert.deepEqual([...captured], [], 'and released once they lift');
+  });
+
+  test('a finger left down by a pinch pinches again with another, but drags with none', async function (assert) {
+    await triggerEvent(TARGET, 'pointerdown', finger(10));
+    await triggerEvent(TARGET, 'pointerdown', finger(100, 2));
+    await triggerEvent(TARGET, 'pointerup', finger(100, 2));
+    await triggerEvent(TARGET, 'pointermove', finger(30));
+    await triggerEvent(TARGET, 'pointerdown', finger(50, 3));
+    await triggerEvent(TARGET, 'pointermove', finger(60, 3));
+    await triggerEvent(TARGET, 'pointercancel', finger(30));
+    await triggerEvent(TARGET, 'pointerup', finger(60, 3));
+    await triggerEvent(TARGET, 'pointerdown', finger(70));
+
+    assert.deepEqual(calls, [
+      'start pointerdown 10',
+      'pinch 1:10 2:100',
+      'pinch-end',
+      'pinch 1:30 3:50',
+      'pinch-move 1:30 3:60',
+      'pinch-end',
+      'start pointerdown 70',
+    ]);
+  });
+
+  test('a finger on a mouse drag, or a mouse on a touch drag, is ignored', async function (assert) {
+    await triggerEvent(TARGET, 'pointerdown', pointer(10));
+    await triggerEvent(TARGET, 'pointerdown', finger(100, 2));
+    await triggerEvent(TARGET, 'pointerup', pointer(10));
+    await triggerEvent(TARGET, 'pointerdown', finger(20));
+    await triggerEvent(TARGET, 'pointerdown', otherPointer(100));
+    await triggerEvent(TARGET, 'pointerup', finger(20));
+
+    assert.deepEqual(calls, [
+      'start pointerdown 10',
+      'end pointerup 10',
+      'start pointerdown 20',
+      'end pointerup 20',
+    ]);
+  });
+});
+
+module(
+  'Integration | Modifier | pointer-drag | without pinching',
+  function (hooks) {
+    setupRenderingTest(hooks);
+
+    test('a second finger is ignored, as other pointers are', async function (assert) {
+      const calls: string[] = [];
+      /**
+       * @param name - what to log
+       * @returns a callback that logs it
+       */
+      const log = (name: string) => (event: PointerEvent) => {
+        calls.push(`${name} ${event.type} ${event.clientX}`);
+      };
+      const onStart = log('start');
+      const onMove = log('move');
+      const onEnd = log('end');
+      await render(
+        <template>
+          <div
+            data-test-target
+            {{pointerDrag onStart=onStart onMove=onMove onEnd=onEnd}}
+          >
+            Drag me
+          </div>
+        </template>,
+      );
+      const touch = { pointerType: 'touch' };
+      await triggerEvent(TARGET, 'pointerdown', { ...pointer(10), ...touch });
+      await triggerEvent(TARGET, 'pointerdown', {
+        ...otherPointer(100),
+        ...touch,
+      });
+      await triggerEvent(TARGET, 'pointermove', { ...pointer(20), ...touch });
+      await triggerEvent(TARGET, 'pointerup', { ...pointer(20), ...touch });
+
+      assert.deepEqual(calls, [
+        'start pointerdown 10',
+        'move pointermove 20',
+        'end pointerup 20',
+      ]);
+    });
+  },
+);

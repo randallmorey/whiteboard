@@ -19,7 +19,11 @@ view, edit and delete it.
   can cut a stroke in two; a stroke erased completely is deleted.
 - Pan around the board by dragging with the hand tool, by dragging with any
   tool while holding Space, or by dragging with the middle mouse button.
-  Panning only moves your own view, so others don't see it, and it isn't saved.
+- Zoom with the scroll wheel or a trackpad pinch, about the pointer, or pinch
+  with two fingers on a touch screen, which zooms and pans at once. Zoom goes
+  from 10% to 1000%, with any tool, but not in the middle of a drag.
+  Panning and zooming only change your own view, so others don't see them,
+  and they aren't saved.
 - Switch tools from the keyboard: V selects, H pans, M draws and E erases.
 - Select strokes, by clicking or by dragging a box, then move, scale, rotate or delete
   them, or change their color or width.

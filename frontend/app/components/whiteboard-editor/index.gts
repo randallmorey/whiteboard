@@ -15,6 +15,8 @@ import {
   SIZES,
   SVG_NS,
   formatViewBox,
+  zoomOf,
+  zoomView,
   type Path,
   type PathChanges,
   type StrokeColor,
@@ -263,6 +265,67 @@ const ARROWS: Record<string, Point> = {
  * How many edits undo reaches back, as in ProseMirror's history.
  */
 export const HISTORY_DEPTH = 100;
+
+/**
+ * How much a plain wheel zooms per pixel it scrolls, as a power of e:
+ * a mouse's notch, 100px in most browsers, zooms about a fifth, as in most
+ * drawing apps, and a trackpad's two-finger scroll, which sends far more
+ * pixels, but in many small steps, zooms smoothly.
+ */
+const WHEEL_ZOOM_RATE = 0.002;
+
+/**
+ * As `WHEEL_ZOOM_RATE`, with Ctrl, which is how Chrome, Edge and Firefox send
+ * a trackpad's pinch:  in far fewer pixels than a scroll, so this rate has
+ * the drawing keep up with the fingers, about as two on a screen do.
+ * Ctrl held on a mouse's wheel zooms faster, until capped
+ * (see `MAX_WHEEL_ZOOM_STEP`).
+ */
+const PINCH_ZOOM_RATE = 0.01;
+
+/**
+ * The most one wheel event zooms, as a power of e:  about a fifth, so a burst
+ * of notches, or of momentum, can't fly past what's wanted.
+ */
+const MAX_WHEEL_ZOOM_STEP = 0.2;
+
+/**
+ * Pixels a wheel's line or page counts as, by its `deltaMode`, as Firefox
+ * sends a mouse's notches in lines.  A page is more than a step ever takes.
+ */
+const WHEEL_UNIT_PX = [1, 16, 800];
+
+/**
+ * Reads a wheel as a zoom:  scrolling up, or pinching out, zooms in.
+ * Only its vertical scroll counts.  Every wheel zooms, with or without Ctrl,
+ * as there's no telling a mouse from a trackpad, and the canvas has nothing
+ * to scroll:  panning drags (see `onDragStart`).
+ *
+ * @param event - a `wheel`
+ * @returns the factor it zooms by:  above 1 zooms in
+ */
+export function wheelZoom(
+  event: Pick<WheelEvent, 'deltaY' | 'deltaMode' | 'ctrlKey'>,
+): number {
+  const px = event.deltaY * (WHEEL_UNIT_PX[event.deltaMode] ?? 1);
+  const rate = event.ctrlKey ? PINCH_ZOOM_RATE : WHEEL_ZOOM_RATE;
+  const step = Math.min(
+    MAX_WHEEL_ZOOM_STEP,
+    Math.max(-MAX_WHEEL_ZOOM_STEP, px * rate),
+  );
+  return Math.exp(-step);
+}
+
+/**
+ * Safari's own pinch event, from a trackpad (WebKit's `GestureEvent`,
+ * which TypeScript doesn't know), as it sends no wheel for one.  `scale` is
+ * the spread since the gesture started.
+ */
+interface GestureEvent extends UIEvent {
+  scale: number;
+  clientX?: number;
+  clientY?: number;
+}
 
 /**
  * Whether ⌘, not Ctrl, is the shortcut modifier, as on Apple platforms.
@@ -672,6 +735,42 @@ interface EraserOutline {
   x: number;
   y: number;
   r: number;
+}
+
+/**
+ * A zoom by two fingers or a trackpad's pinch (see `zoomTo`):  the view,
+ * the screen matrix's inverse and the zoom as it started, the drawing point
+ * under its middle then, and, for fingers, how far apart they were,
+ * in screen px.  Safari sends a trackpad's as `gesture` events.
+ */
+interface Pinch {
+  source: 'touch' | 'gesture';
+  start: ViewBox;
+  inverse: DOMMatrix;
+  zoom: number;
+  anchor: Point;
+  span: number;
+}
+
+/**
+ * @param pointers - two fingers
+ * @returns their midpoint, on screen
+ */
+function midpoint(pointers: readonly [ScreenPoint, ScreenPoint]): ScreenPoint {
+  const [a, b] = pointers;
+  return {
+    clientX: (a.clientX + b.clientX) / 2,
+    clientY: (a.clientY + b.clientY) / 2,
+  };
+}
+
+/**
+ * @param pointers - two fingers
+ * @returns how far apart they are, in screen px
+ */
+function spread(pointers: readonly [ScreenPoint, ScreenPoint]): number {
+  const [a, b] = pointers;
+  return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
 }
 
 /**
@@ -1152,6 +1251,7 @@ interface Signature {
     /**
      * Called as the pointer moves over the canvas, or drags from it,
      * with where it is in drawing coordinates, and with `null` as it leaves.
+     * A pinch's is the point under its fingers (see `zoomTo`).
      */
     onCursor?: (point: Point | null) => void;
     /**
@@ -1214,9 +1314,19 @@ interface Signature {
  * with any tool, as does dragging with the middle button (see `onDragStart`).
  * Escape cancels a drag, else deselects (see `onEscape`).
  *
- * Panning only moves the view (see `viewBox`), so it isn't an edit:
- * it's never reported, undo leaves it be, and it stays as other `@paths` are
- * drawn, as they're the same whiteboard.
+ * A wheel zooms about the pointer, keeping the drawing under it put
+ * (see `wheelZoom`), and so does a trackpad's pinch.  Two fingers pinch,
+ * zooming about their midpoint and panning as it moves, so the drawing under
+ * them stays there (see `zoomView`); a second finger on a drag cancels it,
+ * as Escape does (see `onPinchStart`).  Zooming works with any tool, but not
+ * mid-drag, nor mid-pinch (see `zoomLocked`).  It stops at `MIN_ZOOM`
+ * and `MAX_ZOOM`.  Sizes meant for the screen, such as the eraser's reach,
+ * the handles and others' pointers, stay the same on screen at any zoom;
+ * strokes, nudges and pastes are in drawing units, so they scale with it.
+ *
+ * Panning and zooming only change the view (see `viewBox`), so neither is
+ * an edit:  they're never reported, undo leaves them be, and the view stays
+ * as other `@paths` are drawn, as they're the same whiteboard.
  *
  * Shift extends the selection on every platform, as in most drawing apps:
  * Shift-click toggles, and a Shift-marquee adds.  Mod-a selects every path
@@ -1311,15 +1421,34 @@ export default class WhiteboardEditor extends Component<Signature> {
   @tracked size: StrokeWidth = SIZES[1].width;
 
   /**
-   * The area shown, in drawing units.  Panning moves it, and the overlay
-   * follows to stay aligned.
+   * The area shown, in drawing units.  Panning moves it and zooming sizes it,
+   * keeping its proportions, and the overlay follows to stay aligned.
    */
   @tracked viewBox: ViewBox = { ...DEFAULT_VIEW_BOX };
 
   /**
-   * Drawing units per screen pixel, for others' pointers (see `measure`).
+   * How wide the view shows on screen, in px (see `measure`):  only resizing
+   * changes it, as zooming keeps the view's proportions.
    */
-  @tracked pixel = 1;
+  @tracked private viewWidthPx = DEFAULT_VIEW_BOX.width;
+
+  /**
+   * The zoom or pinch in progress, if any (see `zoomTo`).
+   */
+  private pinch?: Pinch;
+
+  /**
+   * Whether a pointer is dragging on the canvas, from `onDragStart` to
+   * `onDragEnd`, even once Escape or other `@paths` have ended its gesture.
+   */
+  private dragging = false;
+
+  /**
+   * @returns drawing units per screen pixel, for others' pointers
+   */
+  get pixel(): number {
+    return this.viewBox.width / this.viewWidthPx;
+  }
 
   /**
    * Where others' edits are drawn, once it's there (see `showEdits`).
@@ -1653,17 +1782,19 @@ export default class WhiteboardEditor extends Component<Signature> {
   });
 
   /**
-   * Keeps `pixel` up to date as the canvas resizes, which is all that changes
-   * it, as panning only moves the view.
+   * Keeps `viewWidthPx`, and so `pixel`, up to date as the canvas resizes,
+   * which is all that changes it, as panning only moves the view, and zooming
+   * keeps its frame on screen (see `zoomView`).
    */
   measure = modifier((svg: SVGSVGElement) => {
     /**
-     * Reads it afresh.
+     * Reads it afresh, from the view as drawn.
      */
     const update = () => {
       const scale = svg.getScreenCTM()?.a;
-      if (scale && Number.isFinite(scale) && scale > 0) {
-        this.pixel = 1 / scale;
+      const { width } = svg.viewBox.baseVal;
+      if (scale && Number.isFinite(scale) && scale > 0 && width > 0) {
+        this.viewWidthPx = width * scale;
       }
     };
     update();
@@ -1673,6 +1804,180 @@ export default class WhiteboardEditor extends Component<Signature> {
       observer.disconnect();
     };
   });
+
+  /**
+   * Zooms on the canvas's wheel (see `wheelZoom`) and on Safari's trackpad
+   * pinch, which sends `gesture` events, not a wheel, for as long as
+   * the editor is shown.  Every one is default-prevented, even when it
+   * doesn't zoom (see `zoomLocked`), so the page never scrolls or zooms
+   * instead:  so the wheel's listener isn't passive.  The canvas is
+   * `touch-none`, so fingers never zoom the page either (see `onPinchStart`).
+   */
+  zoomEvents = modifier((canvas: HTMLElement) => {
+    /**
+     * @param event - a `wheel` on the canvas
+     */
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      if (this.zoomLocked) return;
+      const view = this.viewBox;
+      const anchor = toDrawing(event, screenMatrix(this.drawing).inverse());
+      this.showView(zoomView(view, zoomOf(view) * wheelZoom(event), anchor));
+    };
+
+    /**
+     * Safari's gestures may not say where they are, so they're then about
+     * the canvas's middle.
+     *
+     * @param event - a `gesturestart` or `gesturechange`
+     * @returns where it is, on screen
+     */
+    const gestureAt = (event: GestureEvent): ScreenPoint => {
+      const { clientX, clientY } = event;
+      if (clientX !== undefined && clientY !== undefined) {
+        return { clientX, clientY };
+      }
+      const rect = canvas.getBoundingClientRect();
+      return {
+        clientX: rect.left + rect.width / 2,
+        clientY: rect.top + rect.height / 2,
+      };
+    };
+
+    /**
+     * @param event - a `gesturestart`, `gesturechange` or `gestureend`
+     */
+    const onGesture = (event: Event) => {
+      event.preventDefault();
+      const gesture = event as GestureEvent;
+      if (event.type === 'gesturestart') {
+        if (!this.zoomLocked) {
+          this.pinch = this.startPinch('gesture', gestureAt(gesture), 1);
+        }
+      } else if (this.pinch?.source === 'gesture') {
+        if (event.type === 'gestureend') this.pinch = undefined;
+        else this.zoomTo(this.pinch, gestureAt(gesture), gesture.scale);
+      }
+    };
+
+    const gestures = ['gesturestart', 'gesturechange', 'gestureend'];
+    canvas.addEventListener('wheel', onWheel, { passive: false });
+    for (const type of gestures) canvas.addEventListener(type, onGesture);
+    return () => {
+      canvas.removeEventListener('wheel', onWheel);
+      for (const type of gestures) canvas.removeEventListener(type, onGesture);
+    };
+  });
+
+  /**
+   * Zooming mid-drag would shift the drawing under the pointer, so the drag
+   * would jump, or a stroke kink, and mid-pinch it would fight the fingers.
+   *
+   * @returns whether a wheel or pinch is ignored:  while a pointer drags,
+   *          even once its gesture has ended, as by Escape, and while
+   *          a pinch zooms
+   */
+  get zoomLocked(): boolean {
+    return this.dragging || this.pinch !== undefined;
+  }
+
+  /**
+   * @param source - what's pinching
+   * @param at - its middle, on screen
+   * @param span - how far apart its fingers are, in screen px, or 1 for
+   *               a gesture, which gives its own scale
+   * @returns the pinch, as it starts
+   */
+  private startPinch(
+    source: Pinch['source'],
+    at: ScreenPoint,
+    span: number,
+  ): Pinch {
+    const inverse = screenMatrix(this.drawing).inverse();
+    const start = this.viewBox;
+    return {
+      source,
+      start,
+      inverse,
+      zoom: zoomOf(start),
+      anchor: toDrawing(at, inverse),
+      span,
+    };
+  }
+
+  /**
+   * Zooms by how far the pinch has spread, keeping the drawing point that was
+   * under its middle under it now (see `zoomView`), so it pans as it moves.
+   * That point is where this tab's pointer is, for the others.
+   *
+   * @param pinch - the pinch
+   * @param at - its middle now, on screen
+   * @param scale - how far it's spread since it started:  2 is twice as far
+   */
+  private zoomTo(pinch: Pinch, at: ScreenPoint, scale: number): void {
+    const { anchor, inverse, start, zoom } = pinch;
+    if (!(scale > 0 && Number.isFinite(scale))) return;
+    this.showView(
+      zoomView(start, zoom * scale, anchor, toDrawing(at, inverse)),
+    );
+    this.args.onCursor?.(anchor);
+  }
+
+  /**
+   * Shows another view, sizing the eraser's outline to match, as its reach is
+   * on screen.  Its center stays, as a zoom keeps the point under
+   * the pointer put.
+   *
+   * @param view - the area to show
+   */
+  private showView(view: ViewBox): void {
+    const ratio = view.width / this.viewBox.width;
+    this.viewBox = view;
+    if (this.eraser && ratio !== 1) {
+      this.eraser = { ...this.eraser, r: this.eraser.r * ratio };
+    }
+  }
+
+  /**
+   * A second finger on a touch drag:  the drag's gesture is cancelled, as by
+   * Escape (see `cancelGesture`), so a stroke the first finger began is taken
+   * off, and reported cancelled, and nothing is an edit, as the fingers meant
+   * to pinch.  A pan is kept, as it's only the view, which the pinch goes
+   * on moving.  Then the drag is over, as though the finger had lifted.
+   *
+   * @param pointers - both fingers
+   */
+  @action
+  onPinchStart(pointers: readonly [PointerEvent, PointerEvent]): void {
+    if (this.dragging) {
+      if (this.gesture?.tool === 'pan') this.endGesture();
+      else this.cancelGesture();
+      this.finishDrag(null);
+    }
+    this.pinch = this.startPinch('touch', midpoint(pointers), spread(pointers));
+  }
+
+  /**
+   * Two fingers that start on one spot have no spread to scale,
+   * so they only pan.
+   *
+   * @param pointers - both fingers
+   */
+  @action
+  onPinchMove(pointers: readonly [PointerEvent, PointerEvent]): void {
+    const pinch = this.pinch;
+    if (pinch?.source !== 'touch') return;
+    const scale = pinch.span > 0 ? spread(pointers) / pinch.span : 1;
+    this.zoomTo(pinch, midpoint(pointers), scale);
+  }
+
+  /**
+   * A finger lifted, so the view stays as it is.
+   */
+  @action
+  onPinchEnd(): void {
+    if (this.pinch?.source === 'touch') this.pinch = undefined;
+  }
 
   /**
    * Draws others' edits as they change (see `renderEdits`),
@@ -3202,14 +3507,15 @@ export default class WhiteboardEditor extends Component<Signature> {
   }
 
   /**
-   * Reports where the pointer is, hovering or dragging.
+   * Reports where the pointer is, hovering or dragging, but not pinching.
    *
    * @param event - a `pointermove` on the canvas
    */
   @action
   onPointerMove(event: PointerEvent): void {
     const { onCursor } = this.args;
-    if (!onCursor || !this.svg) return;
+    // A pinch reports the point under its fingers instead (see `zoomTo`).
+    if (!onCursor || !this.svg || this.pinch?.source === 'touch') return;
     onCursor(toDrawing(event, screenMatrix(this.svg).inverse()));
   }
 
@@ -3322,6 +3628,7 @@ export default class WhiteboardEditor extends Component<Signature> {
    */
   @action
   onDragStart(event: PointerEvent): void {
+    this.dragging = true;
     this.args.onDragChange?.(true);
     // The drag's own cursor (see `dragCursor`) shows until it ends, not the
     // hover's.
@@ -3443,16 +3750,26 @@ export default class WhiteboardEditor extends Component<Signature> {
   @action
   onDragEnd(event: PointerEvent): void {
     this.endGesture();
-    // Reset even with no gesture:  other paths passed mid-drag drop the gesture,
-    // but the drag only ends when the pointer lifts.
-    this.dragCursor = null;
-    this.isPanning = false;
     // A lifted mouse or pen still hovers, so the cursor can show what pressing
     // again would do; a finger, or a cancelled pointer, is gone.
     const { clientX, clientY, target, type, pointerType } = event;
     const hovers = type === 'pointerup' && pointerType !== 'touch';
-    this.hover = hovers ? { clientX, clientY, target } : null;
-    if (!hovers) this.eraser = null;
+    this.finishDrag(hovers ? { clientX, clientY, target } : null);
+  }
+
+  /**
+   * Resets what a drag showed, even with no gesture:  other paths passed
+   * mid-drag drop the gesture, but the drag only ends when the pointer lifts,
+   * or a second finger makes it a pinch.
+   *
+   * @param hover - where the pointer still hovers, if it does
+   */
+  private finishDrag(hover: Hover | null): void {
+    this.dragging = false;
+    this.dragCursor = null;
+    this.isPanning = false;
+    this.hover = hover;
+    if (!hover) this.eraser = null;
     this.args.onDragChange?.(false);
   }
 
@@ -3810,7 +4127,8 @@ export default class WhiteboardEditor extends Component<Signature> {
         </div>
       </div>
 
-      {{! touch-none keeps touch drags drawing, not scrolling.  An application,
+      {{! touch-none keeps touch drags drawing, not scrolling, and two fingers
+          zooming the board, not the page (see `onPinchStart`).  An application,
           as its gestures and keys follow no standard widget's, so screen
           readers pass keys such as Delete through to it. }}
       <div
@@ -3828,8 +4146,12 @@ export default class WhiteboardEditor extends Component<Signature> {
           onMove=this.onDragMove
           onEnd=this.onDragEnd
           onHover=this.onHover
+          onPinchStart=this.onPinchStart
+          onPinchMove=this.onPinchMove
+          onPinchEnd=this.onPinchEnd
           middle=true
         }}
+        {{this.zoomEvents}}
         {{cursor this.boxCursor}}
       >
         <svg
