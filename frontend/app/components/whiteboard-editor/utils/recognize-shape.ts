@@ -146,7 +146,7 @@ interface Line {
  * @param b - another
  * @returns the distance between them
  */
-function distance(a: Point, b: Point): number {
+export function distance(a: Point, b: Point): number {
   return Math.hypot(b.x - a.x, b.y - a.y);
 }
 
@@ -159,7 +159,7 @@ function distance(a: Point, b: Point): number {
  * @returns points every `spacing` along the stroke, from its start,
  *          then its end
  */
-function resample(points: Point[], spacing: number): Point[] {
+export function resample(points: Point[], spacing: number): Point[] {
   const [first] = points;
   assert('A stroke has a point', first);
   const spaced = [first];
@@ -200,13 +200,17 @@ function diagonal(points: Point[]): number {
  * doesn't repeat it.
  *
  * @param points - on screen, at least one
+ * @param smallest - the smallest bounding diagonal, in screen px
  * @returns the loop, evenly spaced (see `resample`), or `undefined` if
  *          the stroke is too small or open
  */
-function closedLoop(points: Point[]): Point[] | undefined {
+export function closedLoop(
+  points: Point[],
+  smallest = MIN_SHAPE_PX,
+): Point[] | undefined {
   const spaced = resample(points, RESAMPLE_PX);
   const size = diagonal(spaced);
-  if (size < MIN_SHAPE_PX) return undefined;
+  if (size < smallest) return undefined;
   const [start] = spaced;
   assert('A stroke has a start', start);
   let end = spaced.length - 1;
@@ -234,7 +238,7 @@ function closedLoop(points: Point[]): Point[] | undefined {
  * @param loop - on screen, evenly spaced
  * @returns the corners' indexes in the loop, in order
  */
-function loopCorners(loop: Point[]): number[] {
+export function loopCorners(loop: Point[]): number[] {
   const { width, height } = boundsOfPoints(loop);
   const scale = Math.max(1, Math.min(width, height) / CORNER_SCALE_PX);
   const count = loop.length;

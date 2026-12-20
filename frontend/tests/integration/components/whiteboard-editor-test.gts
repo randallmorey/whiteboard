@@ -14,6 +14,7 @@ import {
 import { tracked } from '@glimmer/tracking';
 import { present, setupRenderingTest } from 'whiteboard-frontend/tests/helpers';
 import {
+  arc,
   circle,
   client,
   clipboardEvent,
@@ -24,14 +25,18 @@ import {
   JITTER,
   lShape,
   pointer,
+  polyline,
   press,
   pressAndMove,
   pressKey,
   SECOND_TOUCH,
   SHIFT,
   TOUCH,
+  separateHead,
   wheel,
   wheelClient,
+  withHead,
+  type XY,
 } from 'whiteboard-frontend/tests/helpers/drawing';
 import { D, UUID } from 'whiteboard-frontend/tests/helpers/api';
 import {
@@ -43,6 +48,7 @@ import {
   parseShape,
   type Node,
   type Point,
+  type Subpath,
 } from 'whiteboard-frontend/utils/path-data';
 import { smoothPath } from 'whiteboard-frontend/components/whiteboard-editor/utils/smooth-path';
 import WhiteboardEditor, {
@@ -2531,6 +2537,383 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       await drag(...circle(600, 400, 120));
 
       assertCircle(assert, { x: 600, y: 400 }, 120, 3);
+    });
+
+    module('arrows', function () {
+      // A line 360 units, 180px, long, ending at (660, 400), heading right.
+      const TAIL = polyline([
+        [300, 400],
+        [660, 400],
+      ]);
+
+      // A quarter circle ending at (660, 400), heading right.
+      const ARC = arc(660, 640, 240, 180, 270);
+
+      /**
+       * Asserts data is an arrow:  a tail, then a clean, open `V` at the tip,
+       * as the API takes it.
+       *
+       * @param assert - QUnit's
+       * @param d - the data
+       * @param tip - where the head should point, near enough
+       * @param within - how near
+       * @returns the tail's subpath
+       */
+      function assertArrow(
+        assert: Assert,
+        d: string,
+        tip: Point,
+        within = 4,
+      ): Subpath | undefined {
+        assert.true(D.test(d), `data the API takes: ${d}`);
+        assert.strictEqual(formatShape(parseShape(d)), d, 'canonical');
+        const [tail, head, ...rest] = parseShape(d);
+        assert.strictEqual(rest.length, 0, 'two subpaths');
+        assert.false(tail?.closed, 'an open tail');
+        assert.true(
+          /M[^A-Z]+L[^A-Z]+L[^A-Z]+$/.test(d),
+          'ending in an open V of lines',
+        );
+        const at = present(head?.nodes[1], 'the head’s tip').point;
+        assert.deepEqual(at, tail?.nodes.at(-1)?.point, 'where the tail ends');
+        assert.true(
+          Math.hypot(at.x - tip.x, at.y - tip.y) <= within,
+          `the tip near (${tip.x}, ${tip.y}): (${at.x}, ${at.y})`,
+        );
+        return tail;
+      }
+
+      /**
+       * @returns the only path's ID
+       */
+      function idOf(): string {
+        return present(path(0).dataset['id'], 'its ID');
+      }
+
+      test('an arrow drawn in one stroke gets a clean head, which is what is reported', async function (assert) {
+        await setup();
+
+        await drag(...withHead(TAIL, 'retraced', 56));
+
+        assert.strictEqual(paths().length, 1);
+        const d = path(0).getAttribute('d') ?? '';
+        assertArrow(assert, d, { x: 660, y: 400 });
+        assert.deepEqual(edits, [
+          [
+            'create',
+            {
+              id: idOf(),
+              strokeColor: 'text-foreground',
+              strokeWidth: 4,
+              d,
+            },
+          ],
+        ]);
+      });
+
+      test('a curved arrow, its head drawn closed, keeps its curve and gets an open head', async function (assert) {
+        await setup();
+
+        await drag(...withHead(ARC, 'closed', 56));
+
+        const tail = assertArrow(
+          assert,
+          path(0).getAttribute('d') ?? '',
+          { x: 660, y: 400 },
+          8,
+        );
+        assert.true(
+          !!tail?.nodes.some((node) => node.in),
+          'the tail still curves',
+        );
+        assert.strictEqual(edits.length, 1, 'reported once');
+      });
+
+      test('one undo turns an arrow back into the smoothed stroke, and a second takes it away; redo brings each back', async function (assert) {
+        await setup();
+        const stroke = withHead(TAIL, 'retraced', 56);
+        await drag(...stroke);
+        const [, created] = present(edits[0], 'the create') as ['create', Path];
+        const freehand = smoothed(stroke);
+        edits = [];
+
+        await click('[aria-label="Undo"]');
+        assert.dom(path(0)).hasAttribute('d', freehand);
+        assert.deepEqual(edits, [['update', created.id, { d: freehand }]]);
+
+        edits = [];
+        await click('[aria-label="Undo"]');
+        assert.strictEqual(paths().length, 0, 'gone');
+        assert.deepEqual(edits, [['delete', created.id]]);
+        assert.dom('[aria-label="Undo"]').isDisabled('in two steps');
+
+        edits = [];
+        await click('[aria-label="Redo"]');
+        assert.dom(path(0)).hasAttribute('d', freehand);
+        assert.deepEqual(edits, [['create', { ...created, d: freehand }]]);
+
+        edits = [];
+        await click('[aria-label="Redo"]');
+        assert.dom(path(0)).hasAttribute('d', created.d);
+        assert.deepEqual(edits, [['update', created.id, { d: created.d }]]);
+      });
+
+      test('a head drawn on its own at the end of the stroke before joins it, keeping its data', async function (assert) {
+        await setup();
+        await drag(...TAIL);
+        const tail = path(0).getAttribute('d') ?? '';
+        const id = idOf();
+        edits = [];
+
+        await drag(...separateHead([664, 404], [1, 0], 56));
+
+        assert.strictEqual(paths().length, 1, 'the head’s stroke is dropped');
+        const d = path(0).getAttribute('d') ?? '';
+        assert.true(d.startsWith(`${tail}M`), `the tail as it was: ${d}`);
+        assertArrow(assert, d, { x: 660, y: 400 });
+        assert.deepEqual(edits, [['update', id, { d }]]);
+      });
+
+      test('a closed head drawn on its own joins too, as an open one', async function (assert) {
+        await setup();
+        await drag(...ARC);
+        const tail = path(0).getAttribute('d') ?? '';
+
+        await drag(...separateHead([660, 400], [1, 0], 56, 30, true));
+
+        assert.strictEqual(paths().length, 1);
+        const d = path(0).getAttribute('d') ?? '';
+        assert.true(d.startsWith(`${tail}M`), 'the tail as it was');
+        assertArrow(assert, d, { x: 660, y: 400 });
+      });
+
+      test('a head drawn at the stroke’s start joins it there, the stroke reversed', async function (assert) {
+        await setup();
+        await drag(...TAIL);
+
+        await drag(...separateHead([296, 398], [-1, 0], 56));
+
+        assert.strictEqual(paths().length, 1);
+        const d = path(0).getAttribute('d') ?? '';
+        const tail = assertArrow(assert, d, { x: 300, y: 400 });
+        const start = present(tail?.nodes[0], 'its start').point;
+        assert.true(
+          Math.hypot(start.x - 660, start.y - 400) < 4,
+          'from the stroke’s end',
+        );
+      });
+
+      test('a joined head is two undo steps:  the stroke and the head’s back, then the head’s gone', async function (assert) {
+        await setup();
+        await drag(...TAIL);
+        const [, tail] = present(edits[0], 'the create') as ['create', Path];
+        const head = separateHead([664, 404], [1, 0], 56);
+        await drag(...head);
+        const arrow = path(0).getAttribute('d') ?? '';
+        const freehand = smoothed(head);
+        edits = [];
+
+        await click('[aria-label="Undo"]');
+        assert.strictEqual(paths().length, 2, 'the head’s stroke is back');
+        assert.dom(path(0)).hasAttribute('d', tail.d);
+        assert.dom(path(1)).hasAttribute('d', freehand);
+        const headId = present(path(1).dataset['id'], 'its ID');
+        const created: Path = {
+          id: headId,
+          strokeColor: 'text-foreground',
+          strokeWidth: 4,
+          d: freehand,
+        };
+        assert.deepEqual(edits, [
+          ['update', tail.id, { d: tail.d }],
+          ['create', created],
+        ]);
+
+        edits = [];
+        await click('[aria-label="Undo"]');
+        assert.strictEqual(paths().length, 1);
+        assert.deepEqual(edits, [['delete', headId]]);
+
+        edits = [];
+        await click('[aria-label="Undo"]');
+        assert.strictEqual(paths().length, 0, 'then the stroke');
+        assert.deepEqual(edits, [['delete', tail.id]]);
+
+        edits = [];
+        await click('[aria-label="Redo"]');
+        await click('[aria-label="Redo"]');
+        assert.deepEqual(edits, [
+          ['create', tail],
+          ['create', created],
+        ]);
+        assert.strictEqual(paths().length, 2);
+
+        edits = [];
+        await click('[aria-label="Redo"]');
+        assert.strictEqual(paths().length, 1);
+        assert.dom(path(0)).hasAttribute('d', arrow);
+        assert.deepEqual(edits, [
+          ['update', tail.id, { d: arrow }],
+          ['delete', headId],
+        ]);
+      });
+
+      test('a head far from the stroke before is drawn as it is', async function (assert) {
+        await setup();
+        await drag(...TAIL);
+        const tail = path(0).getAttribute('d') ?? '';
+
+        await drag(...separateHead([760, 400], [1, 0], 56));
+
+        assert.strictEqual(paths().length, 2);
+        assert.dom(path(0)).hasAttribute('d', tail);
+      });
+
+      test('a head in another color or width is drawn as it is', async function (assert) {
+        await setup();
+        await drag(...TAIL);
+        const tail = path(0).getAttribute('d') ?? '';
+        await select('[aria-label="Color"]', 'text-danger-500');
+        await drag(...separateHead([664, 404], [1, 0], 56));
+        assert.strictEqual(paths().length, 2, 'another color');
+        assert.dom(path(0)).hasAttribute('d', tail);
+
+        await setup();
+        await drag(...TAIL);
+        await select('[aria-label="Size"]', '8');
+        await drag(...separateHead([664, 404], [1, 0], 56));
+        assert.strictEqual(paths().length, 2, 'another width');
+      });
+
+      test('a head after another edit is drawn as it is', async function (assert) {
+        await setup();
+        await drag(...TAIL);
+        await click('[aria-label="Select"]');
+        await drag(path(0), [480, 400], [500, 400]);
+        const moved = path(0).getAttribute('d') ?? '';
+        await click('[aria-label="Marker"]');
+
+        await drag(...separateHead([684, 404], [1, 0], 56));
+
+        assert.strictEqual(paths().length, 2);
+        assert.dom(path(0)).hasAttribute('d', moved);
+      });
+
+      test('a head after the stroke was changed elsewhere is drawn as it is', async function (assert) {
+        const none: readonly Path[] = [];
+        let remote: RemotePaths | undefined;
+        /**
+         * @param handle - draws changes made elsewhere
+         */
+        const onReady = (handle: RemotePaths): void => {
+          remote = handle;
+        };
+        await render(
+          <template>
+            <WhiteboardEditor
+              class="h-250 w-400"
+              @paths={{none}}
+              @onCreate={{onCreate}}
+              @onUpdate={{onUpdate}}
+              @onDelete={{onDelete}}
+              @onReady={{onReady}}
+            />
+          </template>,
+        );
+        await drag(...TAIL);
+        const [, tail] = present(edits[0], 'the create') as ['create', Path];
+        present(remote, 'the handle').put({ ...tail, d: 'M300 420L660 420' });
+        await settled();
+
+        await drag(...separateHead([660, 420], [1, 0], 56));
+
+        assert.strictEqual(paths().length, 2);
+        assert.dom(path(0)).hasAttribute('d', 'M300 420L660 420');
+      });
+
+      test('a head after a closed shape is drawn as it is', async function (assert) {
+        await setup();
+        await drag(...circle(400, 300, 120));
+        const shape = path(0).getAttribute('d') ?? '';
+
+        await drag(...separateHead([520, 300], [0, 1], 56));
+
+        assert.strictEqual(paths().length, 2);
+        assert.dom(path(0)).hasAttribute('d', shape);
+      });
+
+      /**
+       * Zooms with the wheel about the middle of the view, as far as it goes.
+       *
+       * @param deltaY - which way:  negative in, positive out
+       * @returns the view's middle and width, in drawing units
+       */
+      async function zoomAllTheWay(
+        deltaY: number,
+      ): Promise<{ x: number; y: number; width: number }> {
+        for (let notch = 0; notch < 40; notch++) {
+          await wheel([800, 450], { deltaY });
+        }
+        const [x = 0, y = 0, width = 0, height = 0] = (
+          drawing().getAttribute('viewBox') ?? ''
+        )
+          .split(' ')
+          .map(Number);
+        return { x: x + width / 2, y: y + height / 2, width };
+      }
+
+      for (const [name, deltaY, zoom] of [
+        ['MIN_ZOOM', 100, MIN_ZOOM],
+        ['MAX_ZOOM', -100, MAX_ZOOM],
+      ] as const) {
+        test(`arrows are recognized at ${name}, the same size on screen`, async function (assert) {
+          await setup();
+          const view = await zoomAllTheWay(deltaY);
+          assert.strictEqual(view.width, 1600 / zoom, `at ${name}`);
+          // A unit at 1× is now this many.
+          const unit = 1 / zoom;
+          const step = 8 * unit;
+          const tip: XY = [view.x + 180 * unit, view.y];
+          const tail = polyline([[view.x - 180 * unit, view.y], tip], step);
+
+          await drag(...withHead(tail, 'retraced', 56 * unit, 30, step));
+          assert.strictEqual(paths().length, 1, 'one stroke');
+          assertArrow(
+            assert,
+            path(0).getAttribute('d') ?? '',
+            { x: tip[0], y: tip[1] },
+            4 * unit,
+          );
+
+          const below = view.y + 100 * unit;
+          await drag(
+            ...polyline(
+              [
+                [view.x - 180 * unit, below],
+                [tip[0], below],
+              ],
+              step,
+            ),
+          );
+          await drag(
+            ...separateHead(
+              [tip[0], below],
+              [1, 0],
+              56 * unit,
+              30,
+              false,
+              step,
+            ),
+          );
+          assert.strictEqual(paths().length, 2, 'two strokes, joined');
+          assertArrow(
+            assert,
+            path(1).getAttribute('d') ?? '',
+            { x: tip[0], y: below },
+            4 * unit,
+          );
+        });
+      }
     });
   });
 
@@ -6565,6 +6948,32 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
           ['stroke', stroke, { x: 200, y: 100 }],
           ['end', id, false],
           ['create', id],
+        ],
+      );
+    });
+
+    test('a head joined to the stroke before ends its own stroke cancelled, and only changes that stroke', async function (assert) {
+      const others = await setupOthers();
+      await drag(
+        ...polyline([
+          [300, 400],
+          [660, 400],
+        ]),
+      );
+      const tail = present(paths()[0]?.dataset['id'], 'its ID');
+      others.log = [];
+
+      await drag(...separateHead([664, 404], [1, 0], 56));
+
+      const head = (
+        others.log.find(([kind]) => kind === 'stroke')?.[1] as LiveStroke
+      ).id;
+      assert.notStrictEqual(head, tail, 'a stroke of its own while drawn');
+      assert.deepEqual(
+        others.log.filter(([kind]) => kind !== 'cursor' && kind !== 'stroke'),
+        [
+          ['end', head, true],
+          ['update', tail, { d: path(0).getAttribute('d') ?? '' }],
         ],
       );
     });

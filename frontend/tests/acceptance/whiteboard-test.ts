@@ -33,8 +33,11 @@ import {
   dragNow,
   hover,
   lShape,
+  polyline,
   press,
+  separateHead,
   SHIFT,
+  withHead,
 } from 'whiteboard-frontend/tests/helpers/drawing';
 import {
   ALICE,
@@ -75,6 +78,13 @@ const STORED: StoredPath[] = [
     d: 'M100 300L300 300',
   },
 ];
+
+// A line 360 units long, ending at (660, 400), heading right:  an arrow's
+// tail, clear of the stored paths.
+const TAIL = polyline([
+  [300, 400],
+  [660, 400],
+]);
 
 const LIST = `GET /api/whiteboards/${BOARD.slug}/paths`;
 const READ = `GET /api/whiteboards/${BOARD.slug}`;
@@ -496,6 +506,94 @@ module('Acceptance | whiteboard', function (hooks) {
       await click('[aria-label="Redo"]');
       assert.strictEqual(drawn()[2], created.d);
       assert.deepEqual(writes().slice(4), [[`PATCH ${url}`, { d: created.d }]]);
+    });
+
+    test('an arrow is sent as the arrow, and its two undo steps as edits', async function (assert) {
+      await visit('/team-planning');
+      await drag(...withHead(TAIL, 'retraced', 56));
+      assert.strictEqual(writes().length, 1, 'one request');
+      const [call, created] = present(writes()[0], 'the create') as [
+        string,
+        StoredPath,
+      ];
+      const url = `/api/paths/${created.id}`;
+      assert.strictEqual(call, 'POST /api/paths');
+      assert.true(D.test(created.d), `the arrow: ${created.d}`);
+      assert.strictEqual(created.d.match(/M/g)?.length, 2, 'tail and head');
+      assert.strictEqual(created.d, drawn()[2], 'what is shown is sent');
+
+      await click('[aria-label="Undo"]');
+      const freehand = drawn()[2] ?? '';
+      assert.strictEqual(freehand.match(/M/g)?.length, 1, 'the stroke');
+      assert.deepEqual(writes().slice(1), [[`PATCH ${url}`, { d: freehand }]]);
+
+      await click('[aria-label="Undo"]');
+      assert.strictEqual(paths().length, 2, 'gone');
+      assert.deepEqual(writes().slice(2), [[`DELETE ${url}`]]);
+
+      await click('[aria-label="Redo"]');
+      assert.deepEqual(writes().slice(3), [
+        ['POST /api/paths', { ...created, d: freehand }],
+      ]);
+
+      await click('[aria-label="Redo"]');
+      assert.strictEqual(drawn()[2], created.d);
+      assert.deepEqual(writes().slice(4), [[`PATCH ${url}`, { d: created.d }]]);
+    });
+
+    test('a head joined to the stroke before is sent as that stroke’s change, its own stroke ended cancelled, and its two undo steps as edits', async function (assert) {
+      await visit('/team-planning');
+      const changes = testChanges();
+      const socket = changes.socket;
+      await drag(...TAIL);
+      const [, tail] = present(writes()[0], 'the create') as [
+        string,
+        StoredPath,
+      ];
+      const url = `/api/paths/${tail.id}`;
+      socket.sent = [];
+
+      // Drawn as `drag` would, but streamed part way, so others see it.
+      const [first, ...rest] = separateHead([664, 404], [1, 0], 56);
+      const p = await press(present(first, 'a point'));
+      for (const [x, y] of rest.slice(0, 4)) await p.move(x, y);
+      changes.fire(SEND_INTERVAL);
+      for (const [x, y] of rest.slice(4)) await p.move(x, y);
+      await p.up();
+      await settled();
+      const arrow = drawn()[2] ?? '';
+      assert.strictEqual(paths().length, 3, 'no path for the head');
+      assert.true(arrow.startsWith(`${tail.d}M`), `the stroke gains a head`);
+      assert.deepEqual(writes().slice(1), [[`PATCH ${url}`, { d: arrow }]]);
+      const strokes = socket.said.filter(({ type }) => type !== 'cursor');
+      const head = (strokes[0] as { pathId: string }).pathId;
+      assert.notStrictEqual(head, tail.id);
+      assert.deepEqual(strokes.at(-1), {
+        type: 'strokeEnd',
+        pathId: head,
+        cancelled: true,
+      });
+
+      await click('[aria-label="Undo"]');
+      const freehand = drawn()[3] ?? '';
+      const created = { ...tail, id: head, d: freehand };
+      assert.deepEqual(writes().slice(2), [
+        [`PATCH ${url}`, { d: tail.d }],
+        ['POST /api/paths', created],
+      ]);
+
+      await click('[aria-label="Undo"]');
+      assert.deepEqual(writes().slice(4), [[`DELETE /api/paths/${head}`]]);
+
+      await click('[aria-label="Redo"]');
+      assert.deepEqual(writes().slice(5), [['POST /api/paths', created]]);
+
+      await click('[aria-label="Redo"]');
+      assert.strictEqual(drawn()[2], arrow);
+      assert.deepEqual(writes().slice(6), [
+        [`PATCH ${url}`, { d: arrow }],
+        [`DELETE /api/paths/${head}`],
+      ]);
     });
 
     test('grouping and ungrouping send each path’s groups, as do their undo and redo, and copies get new groups', async function (assert) {

@@ -575,3 +575,196 @@ export async function copyAndPaste(): Promise<ClipboardResult> {
     'text/html': data.getData('text/html'),
   });
 }
+
+/**
+ * A point in drawing units, as the pointer helpers take it.
+ */
+export type XY = [number, number];
+
+/**
+ * Every `step` units along a polyline, wobbling a sixteenth of a step
+ * (half a unit, by default) off it, alternately either way, as `circle`
+ * wobbles, then exactly its last point.
+ *
+ * @param corners - the polyline, at least one point
+ * @param step - how far apart the points are
+ * @returns the points
+ */
+export function polyline(corners: readonly XY[], step = 8): XY[] {
+  const points: XY[] = [];
+  corners.slice(1).forEach(([bx, by], index) => {
+    const [ax, ay] = present(corners[index], 'a corner');
+    const length = Math.hypot(bx - ax, by - ay);
+    const count = Math.max(1, Math.round(length / step));
+    for (let i = 0; i < count; i++) {
+      const off = ((points.length % 2 ? 1 : -1) * step) / 16;
+      points.push([
+        ax + ((bx - ax) * i) / count + (off * (ay - by)) / length,
+        ay + ((by - ay) * i) / count + (off * (bx - ax)) / length,
+      ]);
+    }
+  });
+  return [...points, present(corners.at(-1), 'the last corner')];
+}
+
+/**
+ * Every `step` units along a curve, roughly, wobbling as `polyline` does.
+ *
+ * @param at - the curve, as `t` goes from 0 to 1
+ * @param length - about how long it is
+ * @param step - how far apart the points are
+ * @returns the points
+ */
+export function curve(at: (t: number) => XY, length: number, step = 8): XY[] {
+  const count = Math.max(2, Math.round(length / step));
+  return polyline(
+    Array.from({ length: count + 1 }, (_, i) => at(i / count)),
+    step,
+  );
+}
+
+/**
+ * An arc's tail, drawn about (cx, cy) from one angle to another.
+ *
+ * @param cx - its center's x
+ * @param cy - its center's y
+ * @param r - its radius
+ * @param from - where it starts, in degrees, clockwise from the right
+ * @param to - where it ends
+ * @returns the points
+ */
+export function arc(
+  cx: number,
+  cy: number,
+  r: number,
+  from: number,
+  to: number,
+): XY[] {
+  /**
+   * @param degrees - an angle
+   * @returns it in radians
+   */
+  const radians = (degrees: number) => (degrees * Math.PI) / 180;
+  return curve(
+    (t) => {
+      const angle = radians(from + (to - from) * t);
+      return [cx + r * Math.cos(angle), cy + r * Math.sin(angle)];
+    },
+    (Math.abs(to - from) * Math.PI * r) / 180,
+  );
+}
+
+/**
+ * An S-curve's tail:  from one point to another, bulging a whole wave off
+ * the line between them, one way then the other.
+ *
+ * @param from - where it starts
+ * @param to - where it ends
+ * @param bulge - how far it bulges off the line
+ * @returns the points
+ */
+export function sCurve(from: XY, to: XY, bulge: number): XY[] {
+  const [ax, ay] = from;
+  const [bx, by] = to;
+  const length = Math.hypot(bx - ax, by - ay);
+  const nx = (ay - by) / length;
+  const ny = (bx - ax) / length;
+  return curve((t) => {
+    const off = bulge * Math.sin(2 * Math.PI * t);
+    return [ax + (bx - ax) * t + nx * off, ay + (by - ay) * t + ny * off];
+  }, length * 1.3);
+}
+
+/**
+ * A head's barbs' ends, at a tip.
+ *
+ * @param tip - where it points
+ * @param direction - the way it points, any length
+ * @param length - each barb's
+ * @param halfAngle - how far each turns from straight back, in degrees
+ * @returns one barb's end, and the other's
+ */
+export function barbEnds(
+  tip: XY,
+  direction: XY,
+  length: number,
+  halfAngle = 30,
+): [XY, XY] {
+  const [x, y] = tip;
+  const back = Math.atan2(-direction[1], -direction[0]);
+  const turn = (halfAngle * Math.PI) / 180;
+  /**
+   * @param angle - a barb's direction, in radians
+   * @returns its end
+   */
+  const end = (angle: number): XY => [
+    x + length * Math.cos(angle),
+    y + length * Math.sin(angle),
+  ];
+  return [end(back + turn), end(back - turn)];
+}
+
+/**
+ * How a head is drawn:  `retraced` from the tip out along one barb, back,
+ * then out along the other; `closed` from the tip out along one barb,
+ * across to the other's end, and back to the tip.
+ */
+export type HeadStyle = 'retraced' | 'closed';
+
+/**
+ * A tail, then its head, without lifting, as one stroke.
+ *
+ * @param tail - the tail's points, ending at the tip
+ * @param style - how the head is drawn
+ * @param length - each barb's length
+ * @param halfAngle - how far each turns from straight back, in degrees
+ * @param step - how far apart the head's points are
+ * @returns the points
+ */
+export function withHead(
+  tail: readonly XY[],
+  style: HeadStyle,
+  length: number,
+  halfAngle = 30,
+  step = 8,
+): XY[] {
+  const tip = present(tail.at(-1), 'the tip');
+  const before = present(tail.at(-3), 'a point before the tip');
+  const [a, b] = barbEnds(
+    tip,
+    [tip[0] - before[0], tip[1] - before[1]],
+    length,
+    halfAngle,
+  );
+  const head =
+    style === 'retraced'
+      ? polyline([tip, a, tip, b], step)
+      : polyline([tip, a, b, tip], step);
+  return [...tail.slice(0, -1), ...head];
+}
+
+/**
+ * A head on its own:  from one barb's end to the tip and out to the other's,
+ * or, `closed`, from the tip round a triangle and back.
+ *
+ * @param tip - where it points
+ * @param direction - the way it points, any length
+ * @param length - each barb's length
+ * @param halfAngle - how far each turns from straight back, in degrees
+ * @param closed - whether it's a triangle
+ * @param step - how far apart the points are
+ * @returns the points
+ */
+export function separateHead(
+  tip: XY,
+  direction: XY,
+  length: number,
+  halfAngle = 30,
+  closed = false,
+  step = 8,
+): XY[] {
+  const [a, b] = barbEnds(tip, direction, length, halfAngle);
+  return closed
+    ? polyline([tip, a, b, tip], step)
+    : polyline([a, tip, b], step);
+}

@@ -15,6 +15,10 @@ view, edit and delete it.
 - Draw with a marker. Strokes are smoothed when you finish them.
 - Draw a triangle, rectangle, square, circle or ellipse in one stroke, ending
   where you started, and it's replaced with a clean one when you finish.
+- Draw an arrow, straight or curved, and its head is replaced with a clean,
+  symmetrical one that lines up with the end of the line. Draw it in one
+  stroke, line then head, or draw the line, then the head on its own at
+  either end. The line stays as you drew it.
 - Rub out strokes with the eraser. It erases only what it passes over, so it
   can cut a stroke in two; a stroke erased completely is deleted.
 - Pan around the board by dragging with the hand tool, by dragging with any

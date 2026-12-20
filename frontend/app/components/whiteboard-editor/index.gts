@@ -44,6 +44,11 @@ import {
   recognizeShape,
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/recognize-shape';
 import {
+  attachHead,
+  recognizeArrow,
+  reversed,
+} from 'whiteboard-frontend/components/whiteboard-editor/utils/recognize-arrow';
+import {
   applyMatrix,
   distanceToSegment,
   inflateRect,
@@ -1308,7 +1313,8 @@ interface Signature {
  * An SVG whiteboard editor:  marker, eraser, select and pan tools,
  * with stroke color and size.  A marker stroke is smoothed as it ends, or,
  * if it's clearly an ellipse, a rectangle or a triangle, replaced with that
- * shape (see `endStroke`).
+ * shape, or if it's clearly an arrow, given a clean head; a head drawn on its
+ * own at either end of the stroke just before joins it (see `endStroke`).
  *
  * V, H, M and E choose the tools (see `toolShortcut`).  Holding Space pans
  * with any tool, as does dragging with the middle button (see `onDragStart`).
@@ -1355,18 +1361,20 @@ interface Signature {
  * Selecting isn't an edit.
  *
  * Each edit is one step of the undo history (see `undo` and `redo`), but for
- * a stroke replaced with a shape, which is two:  the stroke, then the shape
- * (see `endStroke`).  Mod-z undoes, Shift-Mod-z and Mod-y redo,
- * wherever focus is (see `historyCommand`), and the toolbar has buttons
- * for both.  Undo and redo report what they change as edits too, so they're
- * saved like any other.  A path that comes back, whether undeleted or redrawn,
- * goes on top, as the API stores a re-created path.  The selection survives
- * undo and redo, keeping the paths still drawn, and the box turns back and
- * forth with a rotate.  Mid-drag, both are ignored.  Other `@paths` clear
- * the history, as the paths it changed may be gone.  Changes made elsewhere
- * don't:  they're drawn in place through `@onReady`'s handle
- * (see `RemotePaths`), and undo over one writes the earlier values back,
- * as the API is last-write-wins.
+ * a stroke replaced with a shape or an arrow, which is two:  the stroke,
+ * then the shape or arrow, and for a head joined to the stroke before,
+ * also two:  the head's stroke, then the join (see `endStroke`).
+ * Mod-z undoes, Shift-Mod-z and Mod-y redo, wherever focus is
+ * (see `historyCommand`), and the toolbar has buttons for both.  Undo and
+ * redo report what they change as edits too, so they're saved like any other.
+ * A path that comes back, whether undeleted or redrawn, goes on top,
+ * as the API stores a re-created path.  The selection survives undo and redo,
+ * keeping the paths still drawn, and the box turns back and forth with
+ * a rotate.  Mid-drag, both are ignored.  Other `@paths` clear the history,
+ * as the paths it changed may be gone.  Changes made elsewhere don't:
+ * they're drawn in place through `@onReady`'s handle (see `RemotePaths`),
+ * and undo over one writes the earlier values back, as the API
+ * is last-write-wins.
  *
  * The bounding box (see `box`) scales from the opposite corner by its handles,
  * freely with Shift, mirroring past it, and rotates from just outside
@@ -1608,6 +1616,13 @@ export default class WhiteboardEditor extends Component<Signature> {
    * redo clear it.
    */
   private nudged?: HistoryStep;
+
+  /**
+   * The step the last plain marker stroke recorded, which a separate
+   * arrowhead joins while it's still the last edit (see `lastStroke`).
+   * Redo puts the same step back, so it still counts.
+   */
+  private strokeStep?: HistoryStep;
 
   /**
    * @returns whether there's nothing to undo
@@ -3831,12 +3846,15 @@ export default class WhiteboardEditor extends Component<Signature> {
   /**
    * Smooths the stroke, and reports it.  A closed stroke that's clearly
    * an ellipse, a rectangle or a triangle (see `recognizeShape`) is replaced
-   * with that shape, which is what's shown and saved.  It's still two steps
-   * of the history, the smoothed stroke and then the shape, so one undo turns
-   * it back into the smoothed stroke, with the same ID, color and width,
-   * and a second takes it away.  Undo and redo report each step as any other
+   * with that shape, and an arrow drawn in one stroke (see `recognizeArrow`)
+   * with its smoothed tail and a clean head; either is what's shown and saved.
+   * It's still two steps of the history, the smoothed stroke and then
+   * the shape or arrow, so one undo turns it back into the smoothed stroke,
+   * with the same ID, color and width, and a second takes it away.  A head
+   * drawn on its own at either end of the stroke just before joins it instead
+   * (see `joinHead`).  Undo and redo report each step as any other
    * (see `replay`).  It's recognized on screen, as it's smoothed, so it works
-   * alike at any zoom, and the shape is mapped back into the drawing.
+   * alike at any zoom, and the result is mapped back into the drawing.
    *
    * @param gesture - the marker stroke
    */
@@ -3850,14 +3868,24 @@ export default class WhiteboardEditor extends Component<Signature> {
         smoothPath(points, SIMPLIFY_TOLERANCE_PX / scale, 1 / scale),
       ),
     };
-    const shape = recognizeShape(
-      points.map((point) => applyMatrix(screen, point)),
-    );
-    const created = shape
-      ? {
-          ...drawn,
-          d: formatShape(mapNodes(outlineOf(shape), screen.inverse())),
-        }
+    const onScreen = points.map((point) => applyMatrix(screen, point));
+    const shape = recognizeShape(onScreen);
+    const arrow = shape
+      ? undefined
+      : recognizeArrow(onScreen, SIMPLIFY_TOLERANCE_PX);
+    // A closed head bigger than a letter's loop is a triangle too, so one at
+    // the stroke before's end is taken as a head first.
+    if (
+      !arrow &&
+      shape?.kind !== 'ellipse' &&
+      shape?.kind !== 'rectangle' &&
+      this.joinHead(gesture, smoothed, onScreen, screen)
+    ) {
+      return;
+    }
+    const outline = shape ? outlineOf(shape) : arrow;
+    const created = outline
+      ? { ...drawn, d: formatShape(mapNodes(outline, screen.inverse())) }
       : smoothed;
     path.setAttribute('d', created.d);
     this.countPaths();
@@ -3867,7 +3895,83 @@ export default class WhiteboardEditor extends Component<Signature> {
     this.record([{ id, before: null, after: smoothed }]);
     if (created !== smoothed) {
       this.record([{ id, before: smoothed, after: created }]);
+    } else {
+      this.strokeStep = this.done.at(-1);
     }
+  }
+
+  /**
+   * A path counts only while the last edit is the plain stroke that drew it,
+   * still drawn as it was, so nothing since, here or elsewhere, changed it.
+   *
+   * @returns the stroke just before, as drawn now, if there's one
+   */
+  private lastStroke(): Path | undefined {
+    const step = this.done.at(-1);
+    if (!step || step !== this.strokeStep) return undefined;
+    const [change, ...rest] = step.changes;
+    if (!change?.after || change.before || rest.length > 0) return undefined;
+    const element = this.drawnPaths().get(change.id);
+    if (!element || dataOf(element) !== change.after.d) return undefined;
+    return pathOf(element);
+  }
+
+  /**
+   * Joins a separate arrowhead to the stroke just before (see `lastStroke`),
+   * if it's in the same color and width and fits either end of it
+   * (see `attachHead`):  that stroke keeps its data, reversed if the head's
+   * at its start, and gains a clean head, and the head's own stroke is
+   * dropped, its live stroke ended cancelled, so others drop it too.
+   * It's two steps of the history, as a shape is:  the head's smoothed stroke,
+   * then the join, which changes the tail and takes the head away at once.
+   * So one undo puts the tail back and the head's stroke with it,
+   * and a second takes that away.
+   *
+   * @param gesture - the head's marker stroke
+   * @param smoothed - the head's stroke, smoothed
+   * @param onScreen - its points, on screen
+   * @param screen - the drawing's screen matrix
+   * @returns whether it joined
+   */
+  private joinHead(
+    gesture: StrokeDrag,
+    smoothed: Path,
+    onScreen: Point[],
+    screen: DOMMatrix,
+  ): boolean {
+    const tail = this.lastStroke();
+    const { drawn } = gesture;
+    if (
+      !tail ||
+      tail.strokeColor !== drawn.strokeColor ||
+      tail.strokeWidth !== drawn.strokeWidth
+    ) {
+      return false;
+    }
+    const [line, ...more] = parseShape(tail.d);
+    if (!line || more.length > 0) return false;
+    const [onScreenLine] = mapNodes([line], screen);
+    const joined = onScreenLine && attachHead(onScreenLine, onScreen);
+    if (!joined) return false;
+    const after: Path = {
+      ...tail,
+      d: formatShape([
+        joined.atStart ? reversed(line) : line,
+        ...mapNodes([joined.head], screen.inverse()),
+      ]),
+    };
+    gesture.path.remove();
+    this.countPaths();
+    this.args.onLiveStrokeEnd?.(drawn.id, true);
+    this.drawnPaths().get(tail.id)?.setAttribute('d', after.d);
+    this.args.onUpdate(tail.id, { d: after.d });
+    this.refreshSelection();
+    this.record([{ id: drawn.id, before: null, after: smoothed }]);
+    this.record([
+      { id: tail.id, before: tail, after },
+      { id: drawn.id, before: smoothed, after: null },
+    ]);
+    return true;
   }
 
   <template>
