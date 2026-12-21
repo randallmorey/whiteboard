@@ -86,7 +86,7 @@ export function exportBounds(
  * A standalone SVG document of the paths, framed by `exportBounds`, so any
  * app shows it the same:  explicit colors, and only the attributes a stroke
  * needs, so no class, ID or style depends on this app.  The background is
- * left transparent.
+ * left transparent.  Each tag is on its own line, a path indented two spaces.
  *
  * @param paths - with at least one, bottom to top
  * @param colors - each stroke color's explicit color (see `lightColors`)
@@ -114,11 +114,13 @@ export function exportSvg(
     path.setAttribute('stroke-width', String(strokeWidth));
     path.setAttribute('stroke-linecap', 'round');
     path.setAttribute('stroke-linejoin', 'round');
-    svg.append(path);
+    // Each on its own line, indented, so the file reads well as text.
+    svg.append('\n  ', path);
   }
+  svg.append('\n');
   return {
     // Escapes whatever needs it, and declares the SVG namespace.
-    markup: new XMLSerializer().serializeToString(svg),
+    markup: `${new XMLSerializer().serializeToString(svg)}\n`,
     width: Number(width),
     height: Number(height),
   };

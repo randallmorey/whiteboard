@@ -161,6 +161,28 @@ module('Unit | Utility | export', function () {
       );
     });
 
+    test('it is pretty-printed, each tag on its own line', function (assert) {
+      const { markup } = exportSvg(
+        [
+          pathOf('M100 100L200 100', { strokeColor: 'text-danger-500' }),
+          pathOf('M100 300L200 300'),
+        ],
+        COLORS_BY_CLASS,
+      );
+      const rest =
+        'stroke-width="4" stroke-linecap="round" stroke-linejoin="round"';
+      assert.strictEqual(
+        markup,
+        [
+          '<svg xmlns="http://www.w3.org/2000/svg" width="168" height="268" viewBox="66 66 168 268">',
+          `  <path d="M100 100L200 100" fill="none" stroke="#ff0000" ${rest}/>`,
+          `  <path d="M100 300L200 300" fill="none" stroke="#000000" ${rest}/>`,
+          '</svg>',
+          '',
+        ].join('\n'),
+      );
+    });
+
     test('its numbers are written as path data is', function (assert) {
       const { markup } = exportSvg(
         [pathOf('M0.333 0L10 0', { strokeWidth: 2 })],
