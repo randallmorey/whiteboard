@@ -74,6 +74,7 @@ import {
   lightColors,
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/export';
 import DownloadsService from 'whiteboard-frontend/services/downloads';
+import { MAX_GROUP_DEPTH } from 'whiteboard-frontend/components/whiteboard-editor/utils/groups';
 import type {
   EditPreview,
   LiveEditPaths,
@@ -518,6 +519,31 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       String(DOMMatrix.fromMatrix(drawing().getScreenCTM() ?? undefined)),
     );
     assert.strictEqual(Math.round(pxPerUnit() * 1000), 500, 'as tests assume');
+  });
+
+  test('shrunk to nothing, then shown again, it measures itself afresh', async function (assert) {
+    await setup();
+    /**
+     * Waits for the next frame, and so for the canvas's resize to be seen.
+     *
+     * @returns once it's come
+     */
+    const nextFrame = () =>
+      new Promise((resolve) => requestAnimationFrame(resolve));
+    const container = present(canvas().parentElement, 'the container');
+
+    // Resized, so it measures, while scaled to nothing on screen.
+    container.style.transform = 'scale(0)';
+    container.style.width = '50%';
+    await nextFrame();
+    await nextFrame();
+    container.style.transform = '';
+    container.style.width = '';
+    await nextFrame();
+    await nextFrame();
+    await drag(...lShape());
+
+    assert.dom(path(0)).hasAttribute('d', 'M100 100L300 100L300 300');
   });
 
   test('it draws other paths it is passed, dropping the selection', async function (assert) {
@@ -2175,6 +2201,25 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       ]);
     });
 
+    test('a second finger after Escape only pinches', async function (assert) {
+      await setup(TWO_PATHS);
+      const first = await press(TOUCH, [100, 500]);
+      await first.move(300, 500);
+      await triggerKeyEvent(document.body, 'keydown', 'Escape');
+      assert.strictEqual(paths().length, 2, 'Escape takes the stroke off');
+
+      const second = await press(SECOND_TOUCH, [500, 500]);
+      await second.up();
+      await first.up();
+
+      assert.strictEqual(paths().length, 2, 'nothing is drawn');
+      await settledWithNoEdits(assert, 'no stroke is reported');
+      assert.deepEqual(drags, [
+        [true, 0],
+        [false, 0],
+      ]);
+    });
+
     test('a second finger puts back a move the first began', async function (assert) {
       await setup(TWO_PATHS, 'Select');
       const first = await press(path(0), TOUCH, [150, 100]);
@@ -2201,6 +2246,91 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       await second.up();
       await first.up();
       assert.dom(canvas()).doesNotHaveClass('cursor-grabbing');
+    });
+
+    /**
+     * As Safari sends a trackpad pinch, an event TypeScript has no type for.
+     *
+     * @param type - `gesturestart`, `gesturechange` or `gestureend`
+     * @param scale - how far it has spread since it started
+     * @param at - where it is, in client coordinates, if it says
+     * @returns whether it was default-prevented
+     */
+    async function gesture(
+      type: string,
+      scale: number,
+      at?: Pick<MouseEvent, 'clientX' | 'clientY'>,
+    ): Promise<boolean> {
+      const event = new UIEvent(type, { bubbles: true, cancelable: true });
+      Object.assign(event, { scale, ...at });
+      canvas().dispatchEvent(event);
+      await settled();
+      return event.defaultPrevented;
+    }
+
+    test('Safari’s trackpad pinch zooms about where it is, which is no edit', async function (assert) {
+      await setup(TWO_PATHS);
+      const { at, under } = wheelAt(400, 300);
+
+      assert.true(
+        await gesture('gesturestart', 1, at),
+        'default-prevented, so the page does not zoom instead',
+      );
+      await gesture('gesturechange', 2, at);
+      assert.deepEqual(viewOf().slice(2), [800, 450], 'twice as far in');
+      assertUnder(assert, at, under);
+
+      await gesture('gesturechange', 0, at);
+      await gesture('gesturechange', Number.NaN, at);
+      assert.deepEqual(viewOf().slice(2), [800, 450], 'never to nothing');
+
+      await gesture('gestureend', 2, at);
+      await gesture('gesturechange', 4, at);
+      assert.deepEqual(viewOf().slice(2), [800, 450], 'nor once it ends');
+      await settledWithNoEdits(assert);
+    });
+
+    test('Safari’s trackpad pinch zooms about the middle if it does not say where it is', async function (assert) {
+      await setup(TWO_PATHS);
+      const rect = canvas().getBoundingClientRect();
+      const middle = {
+        clientX: rect.left + rect.width / 2,
+        clientY: rect.top + rect.height / 2,
+      };
+      const under = toDrawingAt(middle.clientX, middle.clientY);
+
+      await gesture('gesturestart', 1);
+      await gesture('gesturechange', 2);
+      await gesture('gestureend', 2);
+
+      assert.deepEqual(viewOf().slice(2), [800, 450], 'twice as far in');
+      assert.deepEqual(toDrawingAt(middle.clientX, middle.clientY), under);
+    });
+
+    test('Safari’s trackpad pinch does not zoom mid-drag', async function (assert) {
+      await setup();
+      const { at } = wheelAt(600, 500);
+      const p = await press([500, 500]);
+      await p.move(600, 500);
+
+      assert.true(await gesture('gesturestart', 1, at), 'still prevented');
+      await gesture('gesturechange', 2, at);
+      await gesture('gestureend', 2, at);
+      assert.deepEqual(viewOf(), [0, 0, 1600, 900]);
+      await p.up();
+    });
+
+    test('two fingers that start on one spot only pan', async function (assert) {
+      await setup();
+      const first = await press(TOUCH, [800, 450]);
+      const second = await press(SECOND_TOUCH, [800, 450]);
+      await first.nudge(50, 0);
+      await second.nudge(50, 0);
+      await second.up();
+      await first.up();
+
+      assert.deepEqual(viewOf(), [-100, 0, 1600, 900]);
+      await settledWithNoEdits(assert);
     });
 
     test('a stroke or an erase lands where it is drawn once zoomed', async function (assert) {
@@ -3174,6 +3304,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
 
     test('mid-drag, undo and redo do nothing', async function (assert) {
       await setup();
+      await drag([100, 500], [300, 500]);
       await drag(...lShape());
       await click('[aria-label="Undo"]');
       const p = await press([100, 300]);
@@ -3184,7 +3315,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       await redoKey();
       assert.deepEqual(edits, []);
       await p.up();
-      assert.strictEqual(paths().length, 1, 'only the new stroke');
+      assert.strictEqual(paths().length, 2, 'the first and the new stroke');
       assert.dom('[aria-label="Redo"]').isDisabled();
     });
 
@@ -4127,6 +4258,28 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       await click('[aria-label="Undo"]');
       assert.deepEqual(ids(), ['p1']);
       assert.deepEqual(edits, [['delete', created.id]]);
+    });
+
+    test('undo reports nothing for a path already as it was', async function (assert) {
+      const remote = await setupRemote(TWO_PATHS, 'Select');
+      await drag(path(1), [150, 300], [150, 350]);
+      await click('[aria-label="Marker"]');
+      await drag(...lShape());
+      const [, created] = present(edits.at(-1), 'the create') as [
+        'create',
+        Path,
+      ];
+
+      remote.remove(created.id);
+      remote.put(present(TWO_PATHS[1], 'p1'));
+      await settled();
+      edits = [];
+      await click('[aria-label="Undo"]');
+      await click('[aria-label="Undo"]');
+
+      assert.deepEqual(ids(), ['p0', 'p1']);
+      assert.dom(path(1)).hasAttribute('d', 'M100 300L200 300');
+      assert.deepEqual(edits, [], 'one gone, the other moved back');
     });
 
     test('sync draws the list in place, reordering, adding and removing, keeping the selection', async function (assert) {
@@ -6033,6 +6186,14 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
         assert.dom(canvas()).hasClass('cursor-grab');
         await spaceUp();
         assert.dom(canvas()).hasClass('cursor-crosshair');
+
+        assert.true(
+          await spaceUp(),
+          'a second keyup, still kept from the page',
+        );
+        assert
+          .dom(canvas())
+          .hasClass('cursor-crosshair', 'and lets go of nothing');
       });
 
       test('pressed mid-stroke, Space is ignored, and the stroke ends as drawn', async function (assert) {
@@ -6096,6 +6257,8 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
         await settled();
 
         assert.dom(canvas()).hasClass('cursor-crosshair');
+        window.dispatchEvent(new FocusEvent('blur'));
+        await settled();
         await drag([100, 100], [200, 100]);
         assert.strictEqual(paths().length, 1, 'the marker draws');
       });
@@ -7512,6 +7675,25 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
         await settled();
         assert.true(isHidden('p1'), 'and on, as it sweeps');
         assert.dom(EDIT).exists({ count: 2 });
+
+        others.edits = [
+          {
+            kind: 'erase',
+            key: 1,
+            scale,
+            points: [...points, 150, 300, 80, 300, 220, 300],
+            landed: new Set(),
+          },
+        ];
+        await settled();
+        assert.true(isHidden('p1'), 'erased whole');
+        assert.dom(EDIT).exists({ count: 1 }, 'with nothing left to show');
+
+        others.edits = [];
+        await settled();
+        assert.false(isHidden('p0'), 'shown again once it ends');
+        assert.false(isHidden('p1'));
+        assert.dom(EDIT).doesNotExist();
         assert.deepEqual(editLog(others), []);
       });
 
@@ -7832,6 +8014,27 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       await drag(path(0), SHIFT, [150, 100]);
       assert.false(await ungroupKey(), 'with two paths in no group');
       await settledWithNoEdits(assert);
+    });
+
+    test('grouping that would nest a path too deep groups nothing', async function (assert) {
+      const deep = Array.from({ length: MAX_GROUP_DEPTH }, () =>
+        crypto.randomUUID(),
+      );
+      await setup(
+        drawingOf('M100 100L200 100', {
+          d: 'M100 200L200 200',
+          groupIds: deep,
+        }),
+        'Select',
+      );
+      await drag(path(0), [150, 100]);
+      await drag(path(1), SHIFT, [150, 200]);
+
+      await groupKey();
+
+      assert.deepEqual(groups(), [null, deep.join(' ')]);
+      await settledWithNoEdits(assert);
+      assert.dom('[aria-label="Undo"]').isDisabled('nor is it an undo step');
     });
 
     test('a group grouped with a path is nested in the new group, and ungrouping takes off one level', async function (assert) {

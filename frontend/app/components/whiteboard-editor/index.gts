@@ -52,6 +52,7 @@ import {
   applyMatrix,
   distanceToSegment,
   inflateRect,
+  pointsOf,
   rectFromPoints,
   rectsIntersect,
   rotationAbout,
@@ -1625,11 +1626,11 @@ export default class WhiteboardEditor extends Component<Signature> {
   private nudged?: HistoryStep;
 
   /**
-   * The step the last plain marker stroke recorded, which a separate
+   * The last plain marker stroke, and the step it recorded, which a separate
    * arrowhead joins while it's still the last edit (see `lastStroke`).
    * Redo puts the same step back, so it still counts.
    */
-  private strokeStep?: HistoryStep;
+  private strokeStep?: { step: HistoryStep; stroke: Path };
 
   /**
    * @returns whether there's nothing to undo
@@ -1980,15 +1981,16 @@ export default class WhiteboardEditor extends Component<Signature> {
   }
 
   /**
-   * Two fingers that start on one spot have no spread to scale,
-   * so they only pan.
+   * Two fingers that start on one spot have no spread to scale, so they
+   * only pan.  The pinch is the fingers' from `onPinchStart` to `onPinchEnd`,
+   * as Safari's gestures don't start while it's on (see `zoomLocked`).
    *
    * @param pointers - both fingers
    */
   @action
   onPinchMove(pointers: readonly [PointerEvent, PointerEvent]): void {
     const pinch = this.pinch;
-    if (pinch?.source !== 'touch') return;
+    assert('The fingers pinch', pinch?.source === 'touch');
     const scale = pinch.span > 0 ? spread(pointers) / pinch.span : 1;
     this.zoomTo(pinch, midpoint(pointers), scale);
   }
@@ -1998,7 +2000,8 @@ export default class WhiteboardEditor extends Component<Signature> {
    */
   @action
   onPinchEnd(): void {
-    if (this.pinch?.source === 'touch') this.pinch = undefined;
+    assert('The fingers pinch', this.pinch?.source === 'touch');
+    this.pinch = undefined;
   }
 
   /**
@@ -2485,12 +2488,11 @@ export default class WhiteboardEditor extends Component<Signature> {
    * its angle.  If it would put a path in more than `MAX_GROUP_DEPTH` groups,
    * as the API takes, nothing is grouped.
    *
-   * Mod-g (see `onEditKey`) comes here, checking `canGroup` first.
-   * Mid-drag it does nothing, like undo.
+   * Mod-g (see `onEditKey`) comes here, only if `canGroup`, and never
+   * mid-drag, as with undo.
    */
   @action
   group(): void {
-    if (this.gesture || !this.canGroup) return;
     const paths = this.itemsOf(this.selections.map(({ path }) => path));
     if (paths.some((path) => groupsOf(path).length >= MAX_GROUP_DEPTH)) return;
     const groupId = randomUuid();
@@ -2504,12 +2506,11 @@ export default class WhiteboardEditor extends Component<Signature> {
    * own again.  Each path is reported with its new groups, and the selection
    * stays as it was, so the box keeps its angle.
    *
-   * Shift-Mod-g (see `onEditKey`) comes here, checking `canUngroup` first.
-   * Mid-drag it does nothing, like undo.
+   * Shift-Mod-g (see `onEditKey`) comes here, only if `canUngroup`, and never
+   * mid-drag, as with undo.
    */
   @action
   ungroup(): void {
-    if (this.gesture || !this.canUngroup) return;
     const grouped = this.selections
       .map(({ path }) => path)
       .filter((path) => groupsOf(path).length > 0);
@@ -2627,10 +2628,11 @@ export default class WhiteboardEditor extends Component<Signature> {
       const afters = new Map(changes.map(({ id, after }) => [id, after]));
       const extended = {
         ...last,
-        changes: last.changes.map((change) => ({
-          ...change,
-          after: afters.get(change.id) ?? change.after,
-        })),
+        changes: last.changes.map((change) => {
+          const after = afters.get(change.id);
+          assert('The same paths are nudged', after);
+          return { ...change, after };
+        }),
       };
       this.done = [...this.done.slice(0, -1), extended];
       this.nudged = extended;
@@ -2685,13 +2687,13 @@ export default class WhiteboardEditor extends Component<Signature> {
    * Downloads the whole drawing, whatever is selected or panned to, framed by
    * its paths (see `exportSvg`), in light mode's colors (see `lightColors`).
    * A PNG or a JPEG is drawn from the SVG (see `rasterize`).  Its menu item
-   * also closes the menu.
+   * also closes the menu, and is disabled with nothing to export
+   * (see `cannotExport`).
    *
    * @param format - what to export as
    */
   @action
   async exportAs(format: ExportFormat): Promise<void> {
-    if (this.cannotExport) return;
     const svg = exportSvg(
       [...this.drawing.querySelectorAll('path')].map(pathOf),
       lightColors(),
@@ -2807,9 +2809,7 @@ export default class WhiteboardEditor extends Component<Signature> {
    * a hidden path falls through to what's beneath.
    */
   private syncHittable(): void {
-    const svg = this.svg;
-    if (!svg) return;
-    for (const path of svg.querySelectorAll<SVGPathElement>(
+    for (const path of this.drawing.querySelectorAll<SVGPathElement>(
       'path[data-previewed]',
     )) {
       if (this.canHit(path)) path.removeAttribute('pointer-events');
@@ -3011,14 +3011,7 @@ export default class WhiteboardEditor extends Component<Signature> {
     const { items } = replay;
     const { points, scale } = edit;
     const toScreen = { a: scale, b: 0, c: 0, d: scale, e: 0, f: 0 };
-    /**
-     * @param index - a point's
-     * @returns it
-     */
-    const pointAt = (index: number): Point => ({
-      x: points[index * 2] ?? 0,
-      y: points[index * 2 + 1] ?? 0,
-    });
+    const spots = pointsOf(points);
     /**
      * Sweeps from one point to another, the first a spot.
      *
@@ -3027,10 +3020,10 @@ export default class WhiteboardEditor extends Component<Signature> {
      * @param end - past the last's
      */
     const sweep = (sweeping: EraseItem[], start: number, end: number) => {
-      for (let index = start; index < end; index++) {
-        const last = pointAt(Math.max(0, index - 1));
-        sweepEraser(sweeping, last, pointAt(index), toScreen);
-      }
+      spots.slice(start, end).forEach((point, offset) => {
+        const last = spots[start + offset - 1] ?? point;
+        sweepEraser(sweeping, last, point, toScreen);
+      });
     };
     const fresh: EraseItem[] = [];
     const current = new Set(drawn.values());
@@ -3045,7 +3038,7 @@ export default class WhiteboardEditor extends Component<Signature> {
       fresh.push(replaced);
     }
     sweep(fresh, 0, replay.swept);
-    const count = points.length / 2;
+    const count = spots.length;
     sweep([...items.values()], replay.swept, count);
     replay.swept = count;
     return [...items.values()].filter(({ erased }) => erased);
@@ -3903,7 +3896,9 @@ export default class WhiteboardEditor extends Component<Signature> {
     if (created !== smoothed) {
       this.record([{ id, before: smoothed, after: created }]);
     } else {
-      this.strokeStep = this.done.at(-1);
+      const step = this.done.at(-1);
+      assert('The stroke is recorded', step);
+      this.strokeStep = { step, stroke: smoothed };
     }
   }
 
@@ -3914,12 +3909,10 @@ export default class WhiteboardEditor extends Component<Signature> {
    * @returns the stroke just before, as drawn now, if there's one
    */
   private lastStroke(): Path | undefined {
-    const step = this.done.at(-1);
-    if (!step || step !== this.strokeStep) return undefined;
-    const [change, ...rest] = step.changes;
-    if (!change?.after || change.before || rest.length > 0) return undefined;
-    const element = this.drawnPaths().get(change.id);
-    if (!element || dataOf(element) !== change.after.d) return undefined;
+    const last = this.strokeStep;
+    if (!last || last.step !== this.done.at(-1)) return undefined;
+    const element = this.drawnPaths().get(last.stroke.id);
+    if (!element || dataOf(element) !== last.stroke.d) return undefined;
     return pathOf(element);
   }
 
@@ -3956,7 +3949,7 @@ export default class WhiteboardEditor extends Component<Signature> {
       return false;
     }
     const [line, ...more] = parseShape(tail.d);
-    if (!line || more.length > 0) return false;
+    assert('A smoothed stroke is one line', line && more.length === 0);
     const [onScreenLine] = mapNodes([line], screen);
     const joined = onScreenLine && attachHead(onScreenLine, onScreen);
     if (!joined) return false;

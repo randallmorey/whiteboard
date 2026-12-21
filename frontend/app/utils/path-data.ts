@@ -85,6 +85,11 @@ function lastNode(subpath: Subpath): Node {
 const COMMAND = /[MLCZ][^MLCZ]*/g;
 
 /**
+ * A cubic's values, the most a command has:  two handles, then its end.
+ */
+type CubicValues = [number, number, number, number, number, number];
+
+/**
  * The most characters the API stores in a path's data (docs/api.md §2).
  */
 export const MAX_PATH_DATA_LENGTH = 100_000;
@@ -135,14 +140,10 @@ export function parseShape(d: string): Shape {
   for (const { 0: command } of d.matchAll(COMMAND)) {
     const type = command.charAt(0);
     // As many as its type takes, in data the API stores; `Z` takes none.
-    const [x1, y1, x2, y2, x, y] = command.slice(1).split(' ').map(Number) as [
-      number,
-      number,
-      number,
-      number,
-      number,
-      number,
-    ];
+    const [x1, y1, x2, y2, x, y] = command
+      .slice(1)
+      .split(' ')
+      .map(Number) as CubicValues;
     if (type === 'M') {
       shape.push({ nodes: [{ point: { x: x1, y: y1 } }], closed: false });
       continue;
