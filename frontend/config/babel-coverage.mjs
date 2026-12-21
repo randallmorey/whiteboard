@@ -19,6 +19,31 @@ const { Preprocessor } = createRequire(
  */
 
 /**
+ * Whether istanbul has nothing in a program to count, as in a template-only
+ * component:  each statement is an import, a type, the default export of
+ * a name, or a compiled template, which has no place in the source,
+ * so istanbul passes over it.
+ *
+ * @param {object} program - its Babel node
+ * @returns {boolean} whether it has nothing
+ */
+function hasNothingToCount(program) {
+  return program.body.every((node) => {
+    if (node.type === 'ImportDeclaration' || node.type.startsWith('TS')) {
+      return true;
+    }
+    if (node.type === 'ExportDefaultDeclaration') {
+      const { declaration } = node;
+      return declaration.type === 'Identifier' || !declaration.loc;
+    }
+    if (node.type === 'VariableDeclaration') {
+      return node.declarations.every(({ init }) => init && !init.loc);
+    }
+    return false;
+  });
+}
+
+/**
  * Wraps istanbul's Babel plugin so that it maps a `.gjs` or `.gts` file's
  * coverage back to its source.  Babel gets such a file as content-tag made it,
  * with the code reformatted around the template, but without content-tag's
@@ -27,7 +52,10 @@ const { Preprocessor } = createRequire(
  *
  * Making the file again with content-tag gives the map.  It's used only if
  * the code matches what Babel got, and goes to istanbul alone, so the build's
- * own source maps are unchanged.
+ * own source maps are unchanged.  A file with nothing to count, such as
+ * a template-only component, gets none, as istanbul leaves out of the report
+ * any file with a map but nothing in it to map, which would read as never
+ * loaded (see `scripts/check-coverage.mjs`).
  *
  * Mapping needs istanbul-lib-source-maps 5, which `overrides` in
  * `package.json` gives ember-cli-code-coverage.  Version 4 drops the untaken
@@ -58,7 +86,7 @@ function withTemplateTagMaps(istanbul) {
           enter(path) {
             const { filename } = this.file.opts;
 
-            if (/\.g[jt]s$/.test(filename)) {
+            if (/\.g[jt]s$/.test(filename) && !hasNothingToCount(path.node)) {
               const { code, map } = preprocessor.process(
                 readFileSync(filename, 'utf8'),
                 { filename },
