@@ -3,6 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "description": "Whiteboard: builds the backend and frontend into one server",
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "build": "node scripts/build.js",
