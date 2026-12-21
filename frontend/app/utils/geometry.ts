@@ -296,3 +296,21 @@ export function unionRects(rects: readonly Rect[]): Rect {
     ]),
   );
 }
+
+/**
+ * @param flat - points as `[x1, y1, x2, y2, …]`, as presence sends them
+ * @returns them as points; a last lone number is no point
+ */
+export function pointsOf(flat: readonly number[]): Point[] {
+  const points: Point[] = [];
+  let x: number | undefined;
+  for (const value of flat) {
+    if (x === undefined) {
+      x = value;
+    } else {
+      points.push({ x, y: value });
+      x = undefined;
+    }
+  }
+  return points;
+}

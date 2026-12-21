@@ -7,6 +7,7 @@ import {
   distanceToSegment,
   inflateRect,
   multiplyMatrices,
+  pointsOf,
   rectFromPoints,
   rectsIntersect,
   rotationAbout,
@@ -311,5 +312,14 @@ module('Unit | Utility | geometry', function () {
       assert.throws(() => unionRects([]), /at least one rectangle/);
       assert.throws(() => centroid([]), /at least one point/);
     });
+  });
+
+  test('flat coordinates pair up as points', function (assert) {
+    assert.deepEqual(pointsOf([1, 2, 3, 4]), [
+      { x: 1, y: 2 },
+      { x: 3, y: 4 },
+    ]);
+    assert.deepEqual(pointsOf([1, 2, 3]), [{ x: 1, y: 2 }], 'not a lone x');
+    assert.deepEqual(pointsOf([]), []);
   });
 });

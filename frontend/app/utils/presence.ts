@@ -5,7 +5,10 @@ import {
   type StrokeColor,
   type StrokeWidth,
 } from 'whiteboard-frontend/utils/drawing';
-import type { AffineMatrix } from 'whiteboard-frontend/utils/geometry';
+import {
+  pointsOf,
+  type AffineMatrix,
+} from 'whiteboard-frontend/utils/geometry';
 import { isName, type Identity } from 'whiteboard-frontend/utils/identity';
 import {
   formatPath,
@@ -270,7 +273,12 @@ type IncomingEdit = {
   ended: boolean;
   landed: Set<string>;
 } & (
-  | { kind: 'transform'; ids: string[]; copies: string[]; matrix?: number[] }
+  | {
+      kind: 'transform';
+      ids: string[];
+      copies: string[];
+      matrix?: AffineMatrix;
+    }
   | { kind: 'erase'; scale: number; points: number[] }
 );
 
@@ -963,8 +971,7 @@ export class Presence {
     }
     if (message.type === 'transform') {
       if (live?.kind !== 'transform') return;
-      const { a, b, c, d, e, f } = message.matrix;
-      live.matrix = [a, b, c, d, e, f];
+      live.matrix = { ...message.matrix };
       this.touch(`edit:${live.key}`);
       this.showEdits();
       return;
@@ -1019,11 +1026,10 @@ export class Presence {
     if (existing ? existing.from !== from : this.options.isDrawn(pathId)) {
       return;
     }
-    const commands: PathCommand[] = [];
-    for (let index = 0; index < points.length; index += 2) {
-      const values = [points[index] ?? 0, points[index + 1] ?? 0];
-      commands.push({ type: 'L', values });
-    }
+    const commands: PathCommand[] = pointsOf(points).map(({ x, y }) => ({
+      type: 'L',
+      values: [x, y],
+    }));
     const first = commands[0];
     // A dot until it moves, as the editor draws its own.
     if (!existing && first) commands.unshift({ ...first, type: 'M' });
@@ -1171,13 +1177,12 @@ export class Presence {
       }
       const { ids, copies, matrix } = edit;
       if (!matrix) continue;
-      const [a = 1, b = 0, c = 0, d = 1, e = 0, f = 0] = matrix;
       edits.push({
         kind: 'transform',
         key,
         ids,
         copies,
-        matrix: { a, b, c, d, e, f },
+        matrix,
         landed,
       });
     }

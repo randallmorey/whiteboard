@@ -195,11 +195,12 @@ export function loadIdentity(
  * @returns its initials:  the first letters of its first two words
  */
 export function initialsOf(name: string): string {
+  // `[first]` takes a whole code point, even outside the BMP.
   return name
     .split(/\s+/u)
     .filter(Boolean)
     .slice(0, 2)
-    .map((word) => [...word][0] ?? '')
+    .map(([first]) => first)
     .join('')
     .toLocaleUpperCase();
 }

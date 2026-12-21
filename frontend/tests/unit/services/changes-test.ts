@@ -1,5 +1,5 @@
 import { module, test } from 'qunit';
-import { setupTest } from 'whiteboard-frontend/tests/helpers';
+import { replaceProperty, setupTest } from 'whiteboard-frontend/tests/helpers';
 import {
   ALICE,
   BOB,
@@ -13,10 +13,16 @@ import {
   parseChange,
   type ChangeHandlers,
   type Changes,
+  type ChangeSocket,
 } from 'whiteboard-frontend/services/changes';
 import { RETRY_DELAYS } from 'whiteboard-frontend/services/path-queue';
 import { SEND_INTERVAL } from 'whiteboard-frontend/utils/presence';
 import { CLIENT_ID } from 'whiteboard-frontend/utils/client-id';
+import {
+  isIdentity,
+  type Identity,
+  type IdentityStorage,
+} from 'whiteboard-frontend/utils/identity';
 
 /**
  * What a connection reported, in order.
@@ -316,6 +322,66 @@ module('Unit | Service | changes', function (hooks) {
     assert.deepEqual(reports, [['open', false]]);
   });
 
+  test('a message that is neither about the others nor a change is ignored', function (assert) {
+    const changes = connect();
+    changes.attach(recorder(reports));
+    service().socket.open();
+    for (const data of ['nonsense', '{"id":1}', '[]']) {
+      service().socket.dispatchEvent(new MessageEvent('message', { data }));
+    }
+
+    assert.deepEqual(reports, [['open', false]]);
+  });
+
+  test('a stroke shows until the board says its path is drawn', function (assert) {
+    const changes = connect();
+    service().socket.open();
+    service().socket.welcome(ALICE);
+    /**
+     * @param pathId - the stroke's path
+     */
+    const stroke = (pathId: string) => {
+      service().socket.peer({
+        type: 'stroke',
+        from: ALICE.id,
+        pathId,
+        strokeColor: 'text-danger-500',
+        strokeWidth: 8,
+        points: [1, 2],
+      });
+    };
+
+    stroke('a');
+    assert.deepEqual(
+      changes.presence.previews.map(({ id }) => id),
+      ['a'],
+      'with nothing attached, no path is drawn',
+    );
+
+    changes.attach(recorder(reports));
+    stroke('b');
+    assert.deepEqual(
+      changes.presence.previews.map(({ id }) => id),
+      ['a', 'b'],
+      'nor with handlers that cannot tell',
+    );
+
+    changes.attach({
+      ...recorder(reports),
+      /**
+       * @param id - a path's
+       * @returns whether it's drawn:  only `c` is
+       */
+      isDrawn: (id) => id === 'c',
+    });
+    stroke('c');
+    assert.deepEqual(
+      changes.presence.previews.map(({ id }) => id),
+      ['a', 'b'],
+      'a drawn path is not previewed',
+    );
+  });
+
   test('closing while waiting to reconnect stops the wait', function (assert) {
     const changes = connect();
     service().socket.fail();
@@ -324,5 +390,96 @@ module('Unit | Service | changes', function (hooks) {
 
     assert.strictEqual(service().sockets.length, 1);
     assert.deepEqual(service().delays, []);
+  });
+});
+
+/**
+ * The parts of the service that tests otherwise stand in for.
+ */
+interface Platform {
+  loadIdentity(this: void): Identity;
+  createSocket(this: void, url: string): ChangeSocket;
+  startTimer(this: void, callback: () => void, delay: number): number;
+  stopTimer(this: void, id: number | undefined): void;
+}
+
+/**
+ * @param owner - the test's
+ * @param owner.lookup - finds the service
+ * @returns the service's own platform, its methods bound to it
+ */
+function platformOf(owner: { lookup(name: string): unknown }): Platform {
+  const service = owner.lookup('service:changes') as Record<
+    keyof Platform,
+    (...args: never[]) => unknown
+  >;
+  /**
+   * @param key - one of its methods
+   * @returns the method, bound to the service
+   */
+  const bound = (key: keyof Platform) => service[key].bind(service);
+  return {
+    loadIdentity: bound('loadIdentity'),
+    createSocket: bound('createSocket'),
+    startTimer: bound('startTimer'),
+    stopTimer: bound('stopTimer'),
+  } as Platform;
+}
+
+module('Unit | Service | changes | platform', function (hooks) {
+  setupTest(hooks);
+
+  test('it keeps this browser’s identity in local storage', function (assert) {
+    const { loadIdentity } = platformOf(this.owner);
+    const kept = new Map<string, string>();
+    const storage: IdentityStorage = {
+      /**
+       * @param key - which item
+       * @returns what's kept there, if anything
+       */
+      getItem: (key) => kept.get(key) ?? null,
+      /**
+       * @param key - which item
+       * @param value - what to keep there
+       */
+      setItem: (key, value) => {
+        kept.set(key, value);
+      },
+    };
+    const restore = replaceProperty(window, 'localStorage', {
+      /**
+       * @returns the stand-in
+       */
+      get: () => storage,
+    });
+    try {
+      const identity = loadIdentity();
+      assert.true(isIdentity(identity));
+      assert.deepEqual(loadIdentity(), identity, 'the same again');
+      assert.strictEqual(kept.size, 1);
+    } finally {
+      restore();
+    }
+  });
+
+  test('it opens real sockets', function (assert) {
+    const socket = platformOf(this.owner).createSocket('ws://127.0.0.1:9/');
+    socket.close();
+
+    assert.true(socket instanceof WebSocket);
+  });
+
+  test('it waits with real timers, which can be stopped', async function (assert) {
+    const { startTimer, stopTimer } = platformOf(this.owner);
+    const fired: string[] = [];
+    stopTimer(startTimer(() => fired.push('stopped'), 0));
+    await new Promise<void>((resolve) => {
+      startTimer(() => {
+        fired.push('waited');
+        resolve();
+      }, 0);
+    });
+
+    assert.deepEqual(fired, ['waited']);
   });
 });

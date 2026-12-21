@@ -1,5 +1,5 @@
 import Service from '@ember/service';
-import { RETRY_DELAYS } from 'whiteboard-frontend/services/path-queue';
+import { retryDelay } from 'whiteboard-frontend/services/path-queue';
 import { CLIENT_ID } from 'whiteboard-frontend/utils/client-id';
 import {
   loadIdentity,
@@ -206,11 +206,6 @@ class Connection implements Changes {
   private retryTimer?: number;
 
   /**
-   * Whether it's closed for good.
-   */
-  private isClosed = false;
-
-  /**
    * Once attached.
    */
   private handlers?: ChangeHandlers;
@@ -262,7 +257,6 @@ class Connection implements Changes {
    * See `Changes`.
    */
   close(): void {
-    this.isClosed = true;
     this.platform.stopTimer(this.openTimer);
     this.stopWaiting();
     this.detach()?.close();
@@ -283,11 +277,11 @@ class Connection implements Changes {
   };
 
   /**
-   * Opens a socket, unless closed meanwhile.
+   * Opens a socket.  Only ever while open, as `close` stops the waits
+   * that call it.
    */
   private connect = (): void => {
     this.stopWaiting();
-    if (this.isClosed) return;
     const socket = this.platform.createSocket(this.url);
     this.socket = socket;
     socket.addEventListener('open', this.onSocketOpen);
@@ -374,10 +368,9 @@ class Connection implements Changes {
    * longer than it takes to come back online.
    */
   private reconnectLater(): void {
-    const delay =
-      RETRY_DELAYS[Math.min(this.failures, RETRY_DELAYS.length - 1)];
+    const delay = retryDelay(this.failures);
     this.failures++;
-    this.retryTimer = this.platform.startTimer(this.connect, delay ?? 0);
+    this.retryTimer = this.platform.startTimer(this.connect, delay);
     window.addEventListener('online', this.connect);
   }
 

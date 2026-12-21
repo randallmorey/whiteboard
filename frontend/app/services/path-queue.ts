@@ -9,9 +9,28 @@ import {
 import type { PathChanges } from 'whiteboard-frontend/utils/drawing';
 
 /**
+ * Milliseconds before the last of `RETRY_DELAYS`, which repeats.
+ */
+const LAST_RETRY_DELAY = 10_000;
+
+/**
  * Milliseconds before each retry of the same request; the last repeats.
  */
-export const RETRY_DELAYS: readonly number[] = [1000, 2000, 4000, 8000, 10000];
+export const RETRY_DELAYS: readonly number[] = [
+  1000,
+  2000,
+  4000,
+  8000,
+  LAST_RETRY_DELAY,
+];
+
+/**
+ * @param failures - how many tries have failed in a row
+ * @returns milliseconds to wait before the next (see `RETRY_DELAYS`)
+ */
+export function retryDelay(failures: number): number {
+  return RETRY_DELAYS[failures] ?? LAST_RETRY_DELAY;
+}
 
 /**
  * Tests settle only once the queue is empty, or waiting to retry.
@@ -217,11 +236,10 @@ export default class PathQueueService extends Service {
    * back online.
    */
   private retryLater(): void {
-    const delay =
-      RETRY_DELAYS[Math.min(this.failures, RETRY_DELAYS.length - 1)];
+    const delay = retryDelay(this.failures);
     this.failures++;
     this.isRetrying = true;
-    this.retryTimer = this.startTimer(this.retry, delay ?? 0);
+    this.retryTimer = this.startTimer(this.retry, delay);
     window.addEventListener('online', this.retry);
   }
 

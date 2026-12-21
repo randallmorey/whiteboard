@@ -325,4 +325,26 @@ module('Unit | Service | path-queue', function (hooks) {
     assert.strictEqual(stub().calls.length, 1);
     assert.false(asksToLeave());
   });
+
+  for (const [name, answer] of [
+    ['succeeds', { status: 201, json: {} }],
+    ['fails', 'offline'],
+  ] as const) {
+    test(`a queue torn down while a request is out sends nothing more once it ${name}`, async function (assert) {
+      const slow = new Deferred<ApiAnswer>();
+      stub().respond(({ call }) =>
+        call === 'POST /api/paths' ? slow.promise : OK,
+      );
+      queue.create(pathOf('a'));
+      queue.delete('a');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      (queue as unknown as { destroy(): void }).destroy();
+      slow.resolve(answer);
+      await settled();
+
+      assert.deepEqual(stub().calls, ['POST /api/paths']);
+      assert.deepEqual(queue.delays, [], 'nor waits to retry');
+    });
+  }
 });

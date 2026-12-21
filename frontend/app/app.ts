@@ -8,6 +8,7 @@ import config from 'whiteboard-frontend/config/environment';
 import { importSync, isDevelopingApp, macroCondition } from '@embroider/macros';
 import setupInspector from '@embroider/legacy-inspector-support/ember-source-4.12';
 
+/* istanbul ignore else -- tests always build the app for development */
 if (macroCondition(isDevelopingApp())) {
   importSync('./deprecation-workflow');
 }

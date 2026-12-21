@@ -80,4 +80,36 @@ function present<T>(value: T | null | undefined, description: string): T {
   return value;
 }
 
-export { present, setupApplicationTest, setupRenderingTest, setupTest };
+/**
+ * Stands in for a property of a browser object, such as `window.localStorage`,
+ * until the returned function puts it back, e.g. in a `finally`.
+ *
+ * @param object - whose property
+ * @param key - which
+ * @param descriptor - what to stand in for it:  a `value` or a `get`
+ * @returns puts back what was there, the object's own or its prototype's
+ */
+function replaceProperty(
+  object: object,
+  key: PropertyKey,
+  descriptor: PropertyDescriptor,
+): () => void {
+  const own = Object.getOwnPropertyDescriptor(object, key);
+  Object.defineProperty(object, key, {
+    configurable: true,
+    ...('value' in descriptor && { writable: true }),
+    ...descriptor,
+  });
+  return () => {
+    if (own) Object.defineProperty(object, key, own);
+    else Reflect.deleteProperty(object, key);
+  };
+}
+
+export {
+  present,
+  replaceProperty,
+  setupApplicationTest,
+  setupRenderingTest,
+  setupTest,
+};

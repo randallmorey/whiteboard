@@ -1,4 +1,5 @@
 import { module, test } from 'qunit';
+import { replaceProperty } from 'whiteboard-frontend/tests/helpers';
 import {
   IDENTITY_COLORS,
   IDENTITY_KEY,
@@ -125,10 +126,34 @@ module('Unit | Utility | identity', function () {
     });
   });
 
+  test('local storage that cannot be reached is no error', function (assert) {
+    const restore = replaceProperty(window, 'localStorage', {
+      /**
+       * Fails, as with cookies blocked.
+       */
+      get: () => {
+        throw new DOMException('Blocked', 'SecurityError');
+      },
+    });
+    try {
+      assert.deepEqual(loadIdentity(undefined, sequence(0)), {
+        name: 'Brave Badger',
+        color: IDENTITY_COLORS[0],
+      });
+    } finally {
+      restore();
+    }
+  });
+
+  test('a random number past the end of its range picks the first', function (assert) {
+    assert.deepEqual(randomIdentity(sequence(1)), randomIdentity(sequence(0)));
+  });
+
   test('initials are the first letters of the first two words', function (assert) {
     assert.strictEqual(initialsOf('Brave Otter'), 'BO');
     assert.strictEqual(initialsOf('ann'), 'A');
     assert.strictEqual(initialsOf('Ann  Lee Smith'), 'AL');
     assert.strictEqual(initialsOf('élan vital'), 'ÉV');
+    assert.strictEqual(initialsOf(' 𝒜da  '), '𝒜');
   });
 });
