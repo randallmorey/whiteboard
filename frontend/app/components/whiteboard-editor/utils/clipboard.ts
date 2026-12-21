@@ -131,8 +131,8 @@ function readPaths(
   paths: CopiedPath[],
 ): boolean {
   for (const element of parent.children) {
-    if (element.namespaceURI !== SVG_NS) return false;
-    if (element.localName === 'g') {
+    // By class, which also rules out other namespaces.
+    if (element instanceof SVGGElement) {
       if (element.children.length === 0) return false;
       if (groupIds.length >= MAX_GROUP_DEPTH) return false;
       if (!readPaths(element, [...groupIds, randomUuid()], paths)) {
@@ -140,7 +140,7 @@ function readPaths(
       }
       continue;
     }
-    if (element.localName !== 'path' || element.children.length > 0) {
+    if (!(element instanceof SVGPathElement) || element.children.length > 0) {
       return false;
     }
     const strokeColor = element.getAttribute('class');

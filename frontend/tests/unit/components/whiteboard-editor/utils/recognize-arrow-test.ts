@@ -3,6 +3,7 @@ import { present } from 'whiteboard-frontend/tests/helpers';
 import {
   arc,
   barbEnds,
+  curve,
   polyline,
   sCurve,
   separateHead,
@@ -539,6 +540,54 @@ module('Unit | Utility | recognize-arrow | recognizeArrowHead', function () {
     );
     assert.deepEqual(recognizeArrowHead(points(arc(200, 200, 60, 0, 120))), []);
   });
+
+  test('a V with a bowed arm is no head', function (assert) {
+    /**
+     * Out to the tip, bowed well off the straight line there.
+     *
+     * @param t - how far along, from 0 to 1
+     * @returns the point there
+     */
+    const bowed = (t: number): XY => [
+      300 + 100 * t,
+      250 + 50 * t - 35 * Math.sin(Math.PI * t),
+    ];
+    const stroke = [
+      ...curve(bowed, 130, 4),
+      ...polyline(
+        [
+          [400, 300],
+          [300, 350],
+        ],
+        4,
+      ).slice(1),
+    ];
+
+    assert.deepEqual(recognizeArrowHead(points(stroke)), []);
+  });
+
+  test('a small triangle with a bowed side is no head', function (assert) {
+    const [a, b] = barbEnds([400, 300], [1, 0], 24, 30);
+    const span = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    /**
+     * From one barb's end to the other, bowed out away from the tip by
+     * a quarter of the way across.
+     *
+     * @param t - how far along, from 0 to 1
+     * @returns the point there
+     */
+    const bowed = (t: number): XY => [
+      a[0] - (span / 4) * Math.sin(Math.PI * t),
+      a[1] + (b[1] - a[1]) * t,
+    ];
+    const stroke = [
+      ...polyline([[400, 300], a], 4),
+      ...curve(bowed, span * 1.5, 4).slice(1),
+      ...polyline([b, [400, 300]], 4).slice(1),
+    ];
+
+    assert.deepEqual(recognizeArrowHead(points(stroke)), []);
+  });
 });
 
 module('Unit | Utility | recognize-arrow | attachHead', function () {
@@ -627,6 +676,27 @@ module('Unit | Utility | recognize-arrow | attachHead', function () {
     );
   });
 
+  test('a closed tail, or one of a single anchor, takes no head', function (assert) {
+    const head = points(separateHead([400, 300], [1, 0], 28));
+    const tail = smoothedTail(LINE);
+
+    assert.strictEqual(attachHead({ ...tail, closed: true }, head), undefined);
+    assert.strictEqual(
+      attachHead({ nodes: tail.nodes.slice(-1), closed: false }, head),
+      undefined,
+    );
+  });
+
+  test('a tail with no length takes no head', function (assert) {
+    const end = { point: { x: 400, y: 300 } };
+    const tail: Subpath = { nodes: [end, end], closed: false };
+
+    assert.strictEqual(
+      attachHead(tail, points(separateHead([400, 300], [1, 0], 28))),
+      undefined,
+    );
+  });
+
   test('a tail too short for the V does not take it', function (assert) {
     const tail = smoothedTail(
       polyline([
@@ -647,6 +717,35 @@ module('Unit | Utility | recognize-arrow | attachHead', function () {
       arrowHead({ x: 10, y: 20 }, direction, 15, 30 * DEGREE),
       { x: 10, y: 20 },
       direction,
+    );
+  });
+});
+
+module('Unit | Utility | recognize-arrow | subpaths', function () {
+  test('a cubic first has nothing before it to take its first handle', function (assert) {
+    assert.deepEqual(subpathOf([{ type: 'C', values: [1, 2, 3, 4, 5, 6] }]), {
+      nodes: [{ point: { x: 5, y: 6 }, in: { x: 3, y: 4 } }],
+      closed: false,
+    });
+  });
+
+  test('a number missing from a command reads as 0', function (assert) {
+    assert.deepEqual(subpathOf([{ type: 'M', values: [] }]), {
+      nodes: [{ point: { x: 0, y: 0 } }],
+      closed: false,
+    });
+  });
+
+  test('a subpath of one anchor, or one whose end has no length, has no direction', function (assert) {
+    const end = { point: { x: 1, y: 2 } };
+
+    assert.strictEqual(
+      endDirection({ nodes: [end], closed: false }),
+      undefined,
+    );
+    assert.strictEqual(
+      endDirection({ nodes: [end, end], closed: false }),
+      undefined,
     );
   });
 });

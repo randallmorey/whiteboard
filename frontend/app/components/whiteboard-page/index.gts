@@ -177,7 +177,7 @@ export default class WhiteboardPage extends Component<Signature> {
        * @param id - a path's
        * @returns whether it's drawn
        */
-      isDrawn: (id) => this.remote?.has(id) ?? false,
+      isDrawn: (id) => this.remote?.has(id) === true,
     });
     // The queue may have emptied as the whiteboard loaded.
     void this.reconcile();

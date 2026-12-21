@@ -199,6 +199,18 @@ module('Unit | Utility | presence', function (hooks) {
       assert.deepEqual(h.take(), []);
     });
 
+    test('a move to where it is already going changes nothing', function (assert) {
+      h.presence.moveCursor({ x: 1, y: 1 });
+      h.presence.moveCursor({ x: 2, y: 2 });
+      h.presence.moveCursor({ x: 2.001, y: 2 });
+      h.fire(SEND_INTERVAL);
+
+      assert.deepEqual(h.take(), [
+        { type: 'cursor', x: 1, y: 1 },
+        { type: 'cursor', x: 2, y: 2 },
+      ]);
+    });
+
     test('it is gone once, only if it was shown, and dropped if pending', function (assert) {
       h.presence.moveCursor(null);
       assert.deepEqual(h.take(), [], 'never shown');
@@ -248,6 +260,23 @@ module('Unit | Utility | presence', function (hooks) {
       h.presence.close();
       window.dispatchEvent(new Event('blur'));
       assert.deepEqual(h.take(), [], 'not once closed');
+    });
+
+    test('it stays as the tab shows again', function (assert) {
+      h.presence.moveCursor({ x: 1, y: 1 });
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        value: 'visible',
+      });
+      try {
+        document.dispatchEvent(new Event('visibilitychange'));
+      } finally {
+        // Back to the prototype's.
+        Reflect.deleteProperty(document, 'visibilityState');
+      }
+      h.fire(SEND_INTERVAL);
+
+      assert.deepEqual(h.take(), [{ type: 'cursor', x: 1, y: 1 }]);
     });
 
     test('nothing is queued while the socket is closed', function (assert) {
@@ -464,6 +493,41 @@ module('Unit | Utility | presence', function (hooks) {
       assert.deepEqual(h.take(), [], 'once');
     });
 
+    test('a transform out of range, or already going, is not sent again', function (assert) {
+      const paths: LiveEditPaths = { ids: [STROKE.id], copies: [] };
+      h.presence.transformEdit(paths, moveBy(1, 0));
+      h.presence.transformEdit(paths, moveBy(2, 0));
+      h.presence.transformEdit(paths, moveBy(2.001, 0));
+      h.presence.transformEdit(paths, moveBy(1e8, 0));
+      h.fire(SEND_INTERVAL);
+
+      assert.deepEqual(h.take(), [
+        { type: 'edit', ids: [STROKE.id], copies: [] },
+        { type: 'transform', matrix: [1, 0, 0, 1, 1, 0] },
+        { type: 'transform', matrix: [1, 0, 0, 1, 2, 0] },
+      ]);
+    });
+
+    test('a transform the socket did not take is not counted as sent', function (assert) {
+      const paths: LiveEditPaths = { ids: [STROKE.id], copies: [] };
+      h.presence.transformEdit(paths, moveBy(1, 0));
+      h.presence.transformEdit(paths, moveBy(2, 0));
+      h.isOpen = false;
+      h.fire(SEND_INTERVAL);
+      h.isOpen = true;
+      h.presence.transformEdit(paths, moveBy(1, 0));
+      h.fire(SEND_INTERVAL);
+
+      assert.deepEqual(
+        h.take(),
+        [
+          { type: 'edit', ids: [STROKE.id], copies: [] },
+          { type: 'transform', matrix: [1, 0, 0, 1, 1, 0] },
+        ],
+        'back where it was last sent',
+      );
+    });
+
     test('a long selection is named in several messages, and one too long not at all', function (assert) {
       const ids = uuids(MAX_EDIT_PATHS * 2 + 3);
       h.presence.transformEdit({ ids, copies: [] }, moveBy(1, 1));
@@ -533,6 +597,36 @@ module('Unit | Utility | presence', function (hooks) {
       h.presence.eraseEdit({ x: 1e8, y: 1 }, 0.5);
       h.presence.endEdit(true);
       assert.deepEqual(h.take(), [], 'nothing out of range');
+    });
+
+    test('an erase cancels a transform left unended', function (assert) {
+      h.presence.transformEdit({ ids: [STROKE.id], copies: [] }, moveBy(1, 1));
+      h.presence.eraseEdit({ x: 1, y: 1 }, 0.5);
+      h.fire(SEND_INTERVAL);
+
+      assert.deepEqual(h.take().slice(2), [
+        { type: 'editEnd', cancelled: true },
+        { type: 'erase', scale: 0.5, points: [1, 1] },
+      ]);
+    });
+
+    test('a full batch of an erase goes at once', function (assert) {
+      for (let index = 0; index <= MAX_STROKE_POINTS; index++) {
+        h.presence.eraseEdit({ x: index, y: index }, 1);
+      }
+
+      assert.deepEqual(
+        h
+          .take()
+          .map((message) => (message.type === 'erase' ? message.points : [])),
+        [
+          [0, 0],
+          Array.from({ length: MAX_STROKE_POINTS }, (_, index) => [
+            index + 1,
+            index + 1,
+          ]).flat(),
+        ],
+      );
     });
 
     test('nothing of an edit is queued while the socket is closed', function (assert) {
@@ -635,6 +729,45 @@ module('Unit | Utility | presence', function (hooks) {
       h.receive({ ...stroke, points: [1, 1] });
       h.receive({ type: 'bye', from: ALICE.id });
       assert.deepEqual(h.presence.previews, [], 'left');
+    });
+
+    test('a peer leaving takes only what it showed', function (assert) {
+      const { strokeColor, strokeWidth } = STROKE;
+      h.receive({ type: 'welcome', peers: [ALICE, BOB] });
+      for (const [from, pathId] of [
+        [ALICE.id, STROKE.id],
+        [BOB.id, OTHER_STROKE],
+      ] as const) {
+        h.receive({
+          type: 'stroke',
+          from,
+          pathId,
+          strokeColor,
+          strokeWidth,
+          points: [1, 1],
+        });
+      }
+      h.receive({ type: 'edit', from: BOB.id, ids: [COPY], copies: [] });
+      h.receive({ type: 'transform', from: BOB.id, matrix: moveBy(1, 1) });
+      h.receive({ type: 'erase', from: ALICE.id, scale: 1, points: [1, 1] });
+      h.receive({ type: 'bye', from: ALICE.id });
+
+      assert.deepEqual(
+        h.presence.previews.map(({ id }) => id),
+        [OTHER_STROKE],
+      );
+      assert.deepEqual(
+        h.presence.edits.map(({ kind }) => kind),
+        ['transform'],
+      );
+    });
+
+    test('the cursor of a peer that never showed one cannot go', function (assert) {
+      h.receive({ type: 'welcome', peers: [ALICE] });
+      const { cursors } = h.presence;
+      h.receive({ type: 'cursorGone', from: ALICE.id });
+
+      assert.strictEqual(h.presence.cursors, cursors, 'unchanged');
     });
 
     test('a saved stroke shows until its path lands, whichever comes first', function (assert) {
@@ -773,6 +906,45 @@ module('Unit | Utility | presence', function (hooks) {
       assert.deepEqual([...(h.presence.edits[0]?.landed ?? [])], [STROKE.id]);
     });
 
+    test('the end of an edit never begun is ignored', function (assert) {
+      h.receive({ type: 'editEnd', from: ALICE.id, cancelled: false });
+
+      assert.deepEqual(h.presence.edits, []);
+    });
+
+    test('a path that lands twice lands once', function (assert) {
+      h.receive({ type: 'edit', from: ALICE.id, ids: [STROKE.id], copies: [] });
+      h.receive({ type: 'transform', from: ALICE.id, matrix: moveBy(5, 6) });
+      h.presence.landed(STROKE.id);
+      const { edits } = h.presence;
+      h.presence.landed(STROKE.id);
+
+      assert.strictEqual(h.presence.edits, edits, 'unchanged');
+      assert.deepEqual([...(edits[0]?.landed ?? [])], [STROKE.id]);
+    });
+
+    test('a quiet edit is swept, but not its sender’s next', function (assert) {
+      h.receive({ type: 'edit', from: ALICE.id, ids: [STROKE.id], copies: [] });
+      h.receive({ type: 'transform', from: ALICE.id, matrix: moveBy(5, 6) });
+      h.receive({ type: 'editEnd', from: ALICE.id, cancelled: false });
+      h.fire(SWEEP_INTERVAL);
+      h.receive({
+        type: 'edit',
+        from: ALICE.id,
+        ids: [OTHER_STROKE],
+        copies: [],
+      });
+      h.receive({ type: 'transform', from: ALICE.id, matrix: moveBy(1, 1) });
+      h.fire(SWEEP_INTERVAL);
+      h.receive({ type: 'transform', from: ALICE.id, matrix: moveBy(2, 2) });
+
+      const [edit, ...rest] = h.presence.edits;
+      if (edit?.kind !== 'transform') throw new Error('Expected a transform');
+      assert.deepEqual(rest, []);
+      assert.deepEqual(edit.ids, [OTHER_STROKE]);
+      assert.deepEqual(edit.matrix, moveBy(2, 2), 'still live');
+    });
+
     test('edits are swept once quiet, and forgotten as the socket closes', function (assert) {
       h.receive({ type: 'edit', from: ALICE.id, ids: [STROKE.id], copies: [] });
       h.receive({ type: 'transform', from: ALICE.id, matrix: moveBy(5, 6) });
@@ -832,6 +1004,9 @@ module('Unit | Utility | presence', function (hooks) {
       { type: 'nope', from: 'a' },
       { type: 'welcome', peers: [{ from: 'a', name: 'Ann' }] },
       { type: 'welcome', peers: 'a' },
+      { type: 'welcome', peers: [null] },
+      { type: 'welcome', peers: ['a'] },
+      { type: 'later', from: 'a', pathId },
       { type: 'hello', name: 'Ann', color: '#b91c1c' },
       { type: 'hello', from: 'a', name: '', color: '#b91c1c' },
       { type: 'hello', from: 'a', name: 'Ann', color: 'red' },

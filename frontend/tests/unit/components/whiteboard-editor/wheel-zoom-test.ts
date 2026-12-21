@@ -44,6 +44,11 @@ module('Unit | Component | whiteboard-editor | wheelZoom', function () {
       wheelZoom(wheel(-48)),
       'lines count as 16px',
     );
+    assert.strictEqual(
+      wheelZoom(wheel(-48, { deltaMode: 9 })),
+      wheelZoom(wheel(-48)),
+      'an unknown mode counts as pixels',
+    );
   });
 
   test('with Ctrl, as a trackpad pinches, it zooms faster', function (assert) {

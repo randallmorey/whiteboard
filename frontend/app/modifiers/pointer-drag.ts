@@ -260,12 +260,13 @@ export default class PointerDragModifier extends Modifier<Signature> {
   }
 
   /**
-   * Asserts there's a pinch.
-   *
-   * @returns its fingers' latest events
+   * @param pinch - its fingers' latest events, by pointer
+   * @returns them
    */
-  private pinchPointers(): [PointerEvent, PointerEvent] {
-    const [first, second] = this.pinch?.values() ?? [];
+  private pinchPointers(
+    pinch: Map<number, PointerEvent>,
+  ): [PointerEvent, PointerEvent] {
+    const [first, second] = pinch.values();
     assert('A pinch has two fingers', first && second);
     return [first, second];
   }
@@ -283,9 +284,10 @@ export default class PointerDragModifier extends Modifier<Signature> {
    * @param event - the `pointermove`
    */
   private onPointerMove = (event: PointerEvent): void => {
-    if (this.pinch?.has(event.pointerId)) {
-      this.pinch.set(event.pointerId, event);
-      this.onPinchMove?.(this.pinchPointers());
+    const { pinch } = this;
+    if (pinch?.has(event.pointerId)) {
+      pinch.set(event.pointerId, event);
+      this.onPinchMove?.(this.pinchPointers(pinch));
       return;
     }
     if (this.idle.has(event.pointerId)) {
@@ -309,8 +311,9 @@ export default class PointerDragModifier extends Modifier<Signature> {
    */
   private endDrag = (event: PointerEvent): void => {
     const { pointerId } = event;
-    if (this.pinch?.has(pointerId)) {
-      this.endPinch(event);
+    const { pinch } = this;
+    if (pinch?.has(pointerId)) {
+      this.endPinch(pinch, event);
       return;
     }
     if (this.idle.delete(pointerId)) {
@@ -327,13 +330,16 @@ export default class PointerDragModifier extends Modifier<Signature> {
   /**
    * Leaves the other finger idle, still captured, so its lifting reaches here.
    *
+   * @param pinch - its fingers' latest events, by pointer
    * @param event - the lifting finger's `pointerup`,
    *                `pointercancel` or `lostpointercapture`
    */
-  private endPinch(event: PointerEvent): void {
-    const pinch = this.pinch;
+  private endPinch(
+    pinch: Map<number, PointerEvent>,
+    event: PointerEvent,
+  ): void {
     this.pinch = null;
-    for (const [pointerId, other] of pinch ?? []) {
+    for (const [pointerId, other] of pinch) {
       if (pointerId !== event.pointerId) this.idle.set(pointerId, other);
     }
     this.release(event.pointerId);

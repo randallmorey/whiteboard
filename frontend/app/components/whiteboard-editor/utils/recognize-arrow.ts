@@ -1,3 +1,4 @@
+import { assert } from '@ember/debug';
 import { distanceToSegment } from 'whiteboard-frontend/utils/geometry';
 import {
   segments,
@@ -266,15 +267,15 @@ export function endDirection(subpath: Subpath): Point | undefined {
 function endingAt(subpath: Subpath, point: Point): Subpath {
   const nodes = [...subpath.nodes];
   const last = nodes.pop();
-  if (!last) return subpath;
+  assert('A subpath has an anchor', last);
   const moved: Node = { point };
+  // An open subpath's last anchor has no handle out.
   if (last.in) {
     moved.in = {
       x: last.in.x + point.x - last.point.x,
       y: last.in.y + point.y - last.point.y,
     };
   }
-  if (last.out) moved.out = last.out;
   return { nodes: [...nodes, moved], closed: subpath.closed };
 }
 
@@ -401,20 +402,19 @@ function cleanHead(
  * @returns them up to that far along, ending exactly there
  */
 function upTo(points: Point[], along: number): Point[] {
-  const [first] = points;
-  if (!first) return [];
-  const kept = [first];
+  const kept: Point[] = [];
   let walked = 0;
-  for (const point of points.slice(1)) {
-    const from = kept.at(-1) ?? first;
-    const step = distance(from, point);
-    if (walked + step >= along) {
-      const t = step ? (along - walked) / step : 0;
+  for (const point of points) {
+    const from = kept.at(-1);
+    const step = from ? distance(from, point) : 0;
+    // Short of `along` until now, so a step that gets there has length.
+    if (from && walked + step >= along) {
+      const t = (along - walked) / step;
       kept.push({
         x: from.x + (point.x - from.x) * t,
         y: from.y + (point.y - from.y) * t,
       });
-      return kept;
+      break;
     }
     walked += step;
     kept.push(point);
@@ -447,12 +447,12 @@ export function recognizeArrow(
   const spaced = resample(points, RESAMPLE_PX);
   const corners = findCorners(spaced, 1);
   if (corners.length < 3) return undefined;
-  const [c1 = 0, c2 = 0, c3 = 0] = corners.slice(-3);
+  const [c1, c2, c3] = corners.slice(-3) as [number, number, number];
   const tip = spaced[c1];
   const first = spaced[c2];
   const turn = spaced[c3];
   const end = spaced.at(-1);
-  if (!tip || !first || !turn || !end) return undefined;
+  assert('Each corner is a point', tip && first && turn && end);
   const barb = distance(tip, first);
   let ends: [Point, Point];
   if (distance(turn, tip) <= RETURN_GAP * barb) {
@@ -480,6 +480,8 @@ export function recognizeArrow(
   const trimmed = upTo(points, Math.max(length - TIP_TRIM_PX, length / 2));
   const tail = endingAt(subpathOf(smoothPath(trimmed, tolerance, 1)), tip);
   const direction = endDirection(tail);
+  /* istanbul ignore if -- a smoothed tail, ended at the tip, always ends
+     with some length, but better no arrow than a crash if it didn't */
   if (!direction) return undefined;
   const fitted = fit({ tip, ends }, { x: -direction.x, y: -direction.y });
   if (!fitted || !longEnough(fitted, length)) return undefined;
@@ -499,12 +501,13 @@ export function recognizeArrowHead(points: Point[]): Head[] {
   const corners = findCorners(spaced, 1);
   const [start] = spaced;
   const end = spaced.at(-1);
-  if (corners.length === 1 && start && end) {
-    const tip = spaced[corners[0] ?? 0];
+  const [corner, ...more] = corners;
+  if (corner !== undefined && more.length === 0) {
+    const tip = spaced[corner];
+    assert('A corner is a point', start && end && tip);
     if (
-      tip &&
-      straight(spaced.slice(0, (corners[0] ?? 0) + 1), start, tip) &&
-      straight(spaced.slice(corners[0]), tip, end)
+      straight(spaced.slice(0, corner + 1), start, tip) &&
+      straight(spaced.slice(corner), tip, end)
     ) {
       return [{ tip, ends: [start, end] }];
     }
@@ -514,14 +517,20 @@ export function recognizeArrowHead(points: Point[]): Head[] {
   if (!loop || loop.length < 3) return [];
   const vertices = loopCorners(loop);
   if (vertices.length !== 3) return [];
-  const sides = vertices.map((from, index) => {
-    const to = vertices[(index + 1) % 3] ?? 0;
-    return to > from
+  const [v1, v2, v3] = vertices as [number, number, number];
+  const sides = (
+    [
+      [v1, v2],
+      [v2, v3],
+      [v3, v1],
+    ] as const
+  ).map(([from, to]) =>
+    to > from
       ? loop.slice(from, to + 1)
-      : [...loop.slice(from), ...loop.slice(0, to + 1)];
-  });
-  const [a, b, c] = vertices.map((index) => loop[index]);
-  if (!a || !b || !c) return [];
+      : [...loop.slice(from), ...loop.slice(0, to + 1)],
+  );
+  const [a, b, c] = [loop[v1], loop[v2], loop[v3]];
+  assert('Each corner is a point', a && b && c);
   const straightSides = sides.every((side) => {
     const [from] = side;
     const to = side.at(-1);

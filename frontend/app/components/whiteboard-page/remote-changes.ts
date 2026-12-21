@@ -51,7 +51,7 @@ export interface RemoteChangesOptions {
  * how it went.
  */
 interface Read {
-  version: number;
+  version: number | undefined;
   result?: PromiseSettledResult<StoredPath>;
 }
 
@@ -208,7 +208,7 @@ export default class RemoteChanges {
    * @param id - a pending path's
    */
   private read(id: string): void {
-    const read: Read = { version: this.versions.get(id) ?? 0 };
+    const read: Read = { version: this.versions.get(id) };
     this.reads.set(id, read);
     this.inFlight++;
     const token = waiter.beginAsync();

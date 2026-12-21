@@ -1,5 +1,8 @@
 import { module, test } from 'qunit';
-import { historyCommand } from 'whiteboard-frontend/components/whiteboard-editor';
+import {
+  historyCommand,
+  historyShortcuts,
+} from 'whiteboard-frontend/components/whiteboard-editor';
 
 /**
  * @param key - the key
@@ -78,5 +81,18 @@ module('Unit | Component | whiteboard-editor | historyCommand', function () {
         );
       }
     }
+  });
+});
+
+module('Unit | Component | whiteboard-editor | historyShortcuts', function () {
+  test('they name ⌘ on Apple platforms, and Ctrl elsewhere', function (assert) {
+    assert.deepEqual(historyShortcuts(true), {
+      undo: 'Meta+Z',
+      redo: 'Meta+Shift+Z Meta+Y',
+    });
+    assert.deepEqual(historyShortcuts(false), {
+      undo: 'Control+Z',
+      redo: 'Control+Shift+Z Control+Y',
+    });
   });
 });

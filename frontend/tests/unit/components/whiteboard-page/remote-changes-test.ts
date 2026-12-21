@@ -128,6 +128,30 @@ module('Unit | Component | whiteboard-page | remote-changes', function (hooks) {
     assert.strictEqual(applied.length, 2);
   });
 
+  test('held while a read is in flight, those read after it are read again', async function (assert) {
+    const slow = new Deferred<ApiAnswer>();
+    stub().respond(({ call }) =>
+      idIn(call) === 'a'
+        ? slow.promise
+        : { status: 200, json: pathOf(idIn(call)) },
+    );
+    remote.receive('a', false);
+    remote.receive('b', false);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    held = true;
+    remote.drain();
+    held = false;
+    slow.resolve({ status: 200, json: pathOf('a') });
+    await settled();
+
+    assert.deepEqual(stub().calls.map(idIn), ['a', 'b', 'b']);
+    assert.deepEqual(applied, [
+      ['put', 'a', 'M0 0L1 1'],
+      ['put', 'b', 'M0 0L1 1'],
+    ]);
+  });
+
   test('changes are held during a drag, then read once it ends', async function (assert) {
     held = true;
     remote.receive('a', false);

@@ -561,6 +561,27 @@ module('Unit | Utility | recognize-shape', function () {
       assert.strictEqual(recognizeShape(drawn(path, 900)), undefined);
     });
 
+    test('a dumbbell, which an ellipse would fit only far too large', function (assert) {
+      /**
+       * Wide where it's farthest out, narrow in the middle.
+       *
+       * @param t - how far round, from 0 to 1
+       * @returns the point there
+       */
+      const path = (t: number) => {
+        const angle = 2 * Math.PI * t;
+        const cos = Math.cos(angle);
+        return {
+          x: 250 + 150 * cos,
+          y: 250 + 60 * Math.sin(angle) * (0.2 + 0.8 * cos ** 4),
+        };
+      };
+      assert.strictEqual(
+        recognizeShape(drawn(path, 800, { wobble: 0, jitter: 0 })),
+        undefined,
+      );
+    });
+
     test('other polygons', function (assert) {
       assert.strictEqual(
         recognizeShape(polygon(star(5, 100))),

@@ -338,16 +338,23 @@ interface GestureEvent extends UIEvent {
 export const IS_APPLE = /Mac|iPhone|iPad|iPod/.test(navigator.platform);
 
 /**
- * The undo shortcut, for `aria-keyshortcuts`.
+ * The history shortcuts (see `historyCommand`), for `aria-keyshortcuts`.
+ *
+ * @param apple - whether ⌘ is the modifier
+ * @returns the undo shortcut, and the redo shortcuts
  */
-const UNDO_KEYS = IS_APPLE ? 'Meta+Z' : 'Control+Z';
+export function historyShortcuts(apple = IS_APPLE): {
+  undo: string;
+  redo: string;
+} {
+  const mod = apple ? 'Meta' : 'Control';
+  return { undo: `${mod}+Z`, redo: `${mod}+Shift+Z ${mod}+Y` };
+}
 
 /**
- * The redo shortcuts, for `aria-keyshortcuts`.
+ * This platform's history shortcuts.
  */
-const REDO_KEYS = IS_APPLE
-  ? 'Meta+Shift+Z Meta+Y'
-  : 'Control+Shift+Z Control+Y';
+const { undo: UNDO_KEYS, redo: REDO_KEYS } = historyShortcuts();
 
 /**
  * The keys of a shortcut.

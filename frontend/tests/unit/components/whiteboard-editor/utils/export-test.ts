@@ -1,4 +1,5 @@
 import { module, test } from 'qunit';
+import { replaceProperty } from 'whiteboard-frontend/tests/helpers';
 import { COLORS, type Path } from 'whiteboard-frontend/utils/drawing';
 import {
   EXPORT_MARGIN,
@@ -315,6 +316,29 @@ module('Unit | Utility | export', function () {
         new Uint8Array((await expected?.arrayBuffer()) ?? new ArrayBuffer(0)),
         `it's encoded at quality ${JPEG_QUALITY}`,
       );
+    });
+
+    test('an image the browser cannot make in the type asked for is refused', async function (assert) {
+      const svg = exportSvg([pathOf('M100 100L200 100')], COLORS_BY_CLASS);
+      const restore = replaceProperty(HTMLCanvasElement.prototype, 'toBlob', {
+        /**
+         * Makes a PNG, whatever the type, as browsers do for one they
+         * can't encode.
+         *
+         * @param callback - gets the image
+         */
+        value: (callback: BlobCallback) => {
+          callback(new Blob([], { type: 'image/png' }));
+        },
+      });
+      try {
+        await assert.rejects(
+          rasterize(svg, 'image/jpeg'),
+          /The image\/jpeg image could not be made/,
+        );
+      } finally {
+        restore();
+      }
     });
   });
 });

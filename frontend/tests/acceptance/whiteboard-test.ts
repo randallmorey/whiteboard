@@ -1128,6 +1128,42 @@ module('Acceptance | whiteboard', function (hooks) {
       assert.false(testChanges().socket.isClosed);
       assert.true(testChanges().socket.url.includes('/whiteboards/other/'));
     });
+
+    for (const [name, listed] of [
+      ['lists them', { status: 200, json: STORED }],
+      ['fails', { status: 503 }],
+    ] as const) {
+      test(`leaving as a reconnect lists the paths again, which then ${name}, is no error`, async function (assert) {
+        const slow = new Deferred<ApiAnswer>();
+        let lists = 0;
+        stub().respond((request) => {
+          if (request.call === LIST && lists++ > 0) return slow.promise;
+          if (request.call === 'GET /api/whiteboards/other') {
+            return { status: 200, json: { id: 'other-id', slug: 'other' } };
+          }
+          if (request.call === 'GET /api/whiteboards/other/paths') {
+            return { status: 200, json: [] };
+          }
+          return answer(request);
+        });
+        await visit('/team-planning');
+        testChanges().socket.drop();
+        testChanges().fire();
+        await waitUntil(() => lists === 2);
+
+        // Not `visit`, which would wait for the list.
+        this.owner.lookup('service:router').transitionTo('whiteboard', 'other');
+        await waitUntil(() => currentURL() === '/other');
+        slow.resolve(listed);
+        await settled();
+
+        assert.strictEqual(currentURL(), '/other');
+        assert.deepEqual(drawn(), []);
+        assert
+          .dom('[role="status"]')
+          .doesNotIncludeText('The whiteboard couldn’t be reloaded.');
+      });
+    }
   });
 
   module('others on the board', function () {
