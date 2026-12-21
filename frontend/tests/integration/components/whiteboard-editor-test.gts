@@ -1074,6 +1074,27 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
     assert.deepEqual(edits, [], 'selecting reports no edit');
   });
 
+  test('a blue path is outlined in white, as it shares the overlay color', async function (assert) {
+    await setup(
+      drawingOf({ d: 'M100 100L200 100', strokeColor: 'text-primary-500' }),
+      'Select',
+    );
+    await drag(path(0), [150, 100]);
+
+    assert.dom(`${OVERLAY} g`).hasClass('stroke-white');
+    assert.dom(`${OVERLAY} g`).doesNotHaveClass('stroke-primary-500');
+
+    await select('[aria-label="Color"]', 'text-danger-500');
+    assert
+      .dom(`${OVERLAY} g`)
+      .hasClass('stroke-primary-500', 'recoloring it follows');
+    assert.dom(`${OVERLAY} g`).doesNotHaveClass('stroke-white');
+
+    await undoKey();
+    assert.dom(path(0)).hasClass('text-primary-500');
+    assert.dom(`${OVERLAY} g`).hasClass('stroke-white', 'and so does undo');
+  });
+
   test('dragging a path with the select tool moves it', async function (assert) {
     await setup(TWO_PATHS, 'Select');
     await drag(path(0), [150, 100], [160, 120], [180, 140]);

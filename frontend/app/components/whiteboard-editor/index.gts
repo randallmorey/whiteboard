@@ -485,11 +485,13 @@ interface HistoryStep {
 }
 
 /**
- * A selected path as the overlay draws it.
+ * A selected path as the overlay draws it.  `color` is its color class,
+ * so the overlay can stand out from it (see `overlayStroke`).
  */
 interface Selection {
   path: SVGPathElement;
   d: string;
+  color: string | null;
 }
 
 /**
@@ -1093,7 +1095,20 @@ function toolTitle(tool: ToolButton): string {
  * @returns it, selected
  */
 function selectPath(path: SVGPathElement): Selection {
-  return { path, d: dataOf(path) };
+  return { path, d: dataOf(path), color: path.getAttribute('class') };
+}
+
+/**
+ * The overlay draws in the primary color, which a blue path shares, so over
+ * one it draws in white instead.
+ *
+ * @param selection - the selected path
+ * @param selection.color - its color class
+ * @returns the stroke class for its overlay
+ */
+function overlayStroke({ color }: Selection): string {
+  const blue: StrokeColor = 'text-primary-500';
+  return color === blue ? 'stroke-white' : 'stroke-primary-500';
 }
 
 /**
@@ -1118,7 +1133,7 @@ function transform(items: TransformItem[], matrix: AffineMatrix): Selection[] {
   return items.map(({ path, shape }) => {
     const d = formatShape(mapNodes(shape, matrix));
     path.setAttribute('d', d);
-    return { path, d };
+    return { path, d, color: path.getAttribute('class') };
   });
 }
 
@@ -2291,6 +2306,9 @@ export default class WhiteboardEditor extends Component<Signature> {
       changes.push({ id: before.id, before, after: pathOf(path) });
       this.args.onUpdate(before.id, { strokeColor: color });
     }
+    // So the overlay follows the new color (see `overlayStroke`).
+    if (changes.length > 0)
+      this.selections = this.selections.map(({ path }) => selectPath(path));
     this.record(changes);
   }
 
@@ -3079,8 +3097,9 @@ export default class WhiteboardEditor extends Component<Signature> {
 
   /**
    * After a change made elsewhere:  drops selected paths no longer drawn,
-   * redraws the overlay for those whose data changed, and shows their style
-   * in the selects.  Reads `previous`, not the tracked selection (see there).
+   * redraws the overlay for those whose data or color changed, and shows
+   * their style in the selects.  Reads `previous`, not the tracked selection
+   * (see there).
    */
   private refreshSelection(): void {
     const before = this.previous;
@@ -3089,7 +3108,10 @@ export default class WhiteboardEditor extends Component<Signature> {
       .map(({ path }) => selectPath(path));
     const same =
       after.length === before.length &&
-      after.every(({ d }, index) => d === before[index]?.d);
+      after.every(
+        ({ d, color }, index) =>
+          d === before[index]?.d && color === before[index]?.color,
+      );
     if (!same) this.selections = after;
     this.showStyleOf(after);
   }
@@ -4278,7 +4300,7 @@ export default class WhiteboardEditor extends Component<Signature> {
           {{! Keyed, so moves and marquees, which replace the selection on every
               pointer move, update these in place. }}
           {{#each this.selections key="path" as |selection|}}
-            <g data-selection fill="none" class="stroke-primary-500">
+            <g data-selection fill="none" class={{overlayStroke selection}}>
               <path
                 d={{selection.d}}
                 data-outline
