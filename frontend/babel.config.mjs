@@ -1,10 +1,10 @@
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import emberCliCodeCoverage from 'ember-cli-code-coverage';
 import {
   babelCompatSupport,
   templateCompatSupport,
 } from '@embroider/compat/babel';
+import { coveragePlugins } from './config/babel-coverage.mjs';
 
 export default {
   plugins: [
@@ -47,7 +47,7 @@ export default {
     ],
     ...babelCompatSupport(),
     // Instruments the app for coverage, only when `COVERAGE=true`.
-    ...emberCliCodeCoverage.buildBabelPlugin(),
+    ...coveragePlugins(),
   ],
 
   generatorOpts: {
