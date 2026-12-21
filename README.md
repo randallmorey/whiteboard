@@ -110,7 +110,8 @@ npm test --prefix frontend
 npm run lint --prefix frontend
 ```
 
-The frontend's tests run in Chrome.
+The frontend's tests run in Chrome. They fail if test coverage of the frontend
+is below 100%.
 
 ## Deployment
 

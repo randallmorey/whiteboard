@@ -1,5 +1,6 @@
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import emberCliCodeCoverage from 'ember-cli-code-coverage';
 import {
   babelCompatSupport,
   templateCompatSupport,
@@ -45,6 +46,8 @@ export default {
       },
     ],
     ...babelCompatSupport(),
+    // Instruments the app for coverage, only when `COVERAGE=true`.
+    ...emberCliCodeCoverage.buildBabelPlugin(),
   ],
 
   generatorOpts: {

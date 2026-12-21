@@ -32,6 +32,16 @@ Make use of the many generators for code, try `npm exec ember help generate` for
 
 - `npm run test`
 
+This builds the app with coverage instrumentation, runs the tests in headless
+Chrome, then fails unless coverage is 100% (statements, branches, functions and
+lines) for every file under `app/`. The text summary prints at the end of the
+output. The full report is in `coverage/index.html`.
+`scripts/check-coverage.mjs` enforces the 100%, and `config/coverage.js`
+configures the report.
+
+Only add a `/* istanbul ignore ... -- reason */` comment for code that can't
+run in the test build, and always give the reason.
+
 ### Linting
 
 - `npm run lint` (ESLint, Prettier, Stylelint, template lint and type checks)
