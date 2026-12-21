@@ -22,7 +22,6 @@ import {
   recognizeArrow,
   recognizeArrowHead,
   reversed,
-  startingAt,
   subpathOf,
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/recognize-arrow';
 import {
@@ -753,7 +752,7 @@ module('Unit | Utility | recognize-arrow | subpaths', function () {
     );
   });
 
-  test('a subpath moved to end or start elsewhere keeps its handles there', function (assert) {
+  test('a subpath moved to end elsewhere keeps its handle there', function (assert) {
     const [curve] = parseShape('M0 0C0 10 10 20 20 20L30 20C40 20 50 10 50 0');
     const line = present(curve, 'the curve');
 
@@ -761,21 +760,6 @@ module('Unit | Utility | recognize-arrow | subpaths', function () {
       formatShape([endingAt(line, { x: 60, y: 5 })]),
       'M0 0C0 10 10 20 20 20L30 20C40 20 60 15 60 5',
       'its end, and the handle into it',
-    );
-    assert.strictEqual(
-      formatShape([startingAt(line, { x: -5, y: 5 })]),
-      'M-5 5C-5 15 10 20 20 20L30 20C40 20 50 10 50 0',
-      'its start, and the handle out of it',
-    );
-    assert.strictEqual(
-      formatShape([
-        startingAt(present(parseShape('M0 0L10 0')[0], 'the line'), {
-          x: 1,
-          y: 1,
-        }),
-      ]),
-      'M1 1L10 0',
-      'a line has no handles to move',
     );
   });
 

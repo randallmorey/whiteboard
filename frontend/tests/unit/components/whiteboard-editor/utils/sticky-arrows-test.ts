@@ -22,7 +22,6 @@ import {
   arrowParts,
   attachedEnds,
   followArrow,
-  snapArrow,
   type ArrowParts,
   type Target,
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/sticky-arrows';
@@ -323,82 +322,6 @@ module('Unit | Utility | sticky-arrows', function () {
           `${ends}:  moved as that end moves`,
         );
       }
-    });
-  });
-
-  module('snapArrow', function () {
-    const shape = parseShape(ARROW);
-
-    /**
-     * @param targets - what it may be placed on
-     * @param from - the arrow's data
-     * @returns the arrow's data, snapped to 12 units
-     */
-    function snap(targets: Target[], from = ARROW): string {
-      return formatShape(snapArrow(parseShape(from), 4, targets, 12));
-    }
-
-    test('an end whose ink is within reach of a path is placed on its line, the head re-aimed', function (assert) {
-      assert.strictEqual(
-        snap([wall(110)]),
-        'M0 0L110 0M100 -10L110 0L100 10',
-        'the tip',
-      );
-      assert.strictEqual(
-        snap([wall(-10)]),
-        'M-10 0L100 0M90 -10L100 0L90 10',
-        'the start',
-      );
-      assert.strictEqual(
-        snap([wall(-10), target('M90 14L120 50')]),
-        'M-10 0L100 0M90 -10L100 0L90 10',
-        'only what’s in reach',
-      );
-      const snapped = snapArrow(shape, 4, [wall(110)], 12);
-      assert.strictEqual(
-        attachedEnds(present(arrowParts(snapped), 'an arrow'), 4, [wall(110)]),
-        'end',
-        'so it’s attached',
-      );
-    });
-
-    test('reach is to the inks, by both widths', function (assert) {
-      // 12 apart, plus half of each 4-wide ink.
-      assert.strictEqual(snap([wall(116)]), 'M0 0L116 0M106 -10L116 0L106 10');
-      assert.strictEqual(snap([wall(116.01)]), ARROW, 'just past it');
-    });
-
-    test('an end goes to the nearest path within reach', function (assert) {
-      assert.strictEqual(
-        snap([wall(108), wall(104), wall(112), target('M500 500L600 500')]),
-        'M0 0L104 0M94 -10L104 0L94 10',
-      );
-    });
-
-    test('a curved tail keeps its curve, and its head turns to its new end', function (assert) {
-      const snapped = snapArrow(
-        parseShape('M0 0C50 -50 100 -50 100 0M90 -10L100 0L110 -10'),
-        4,
-        [target('M90 10L130 10')],
-        12,
-      );
-      const { tip, tail } = present(arrowParts(snapped), 'an arrow');
-
-      assert.deepEqual(tip, { x: 100, y: 10 });
-      assert.deepEqual(tail[0]?.nodes[1]?.in, { x: 100, y: -40 });
-      assert.true(headSkew(snapped) < 1e-9, 'in line');
-    });
-
-    test('a tip that would leave no length to aim by stays put', function (assert) {
-      const d = 'M90 0L100 0M95 -5L100 0L95 5';
-
-      assert.strictEqual(snap([target('M90 0L90 0')], d), d);
-    });
-
-    test('anything but an arrow is given back as it is', function (assert) {
-      const line = parseShape('M0 0L100 0');
-
-      assert.strictEqual(snapArrow(line, 4, [wall(110)], 12), line);
     });
   });
 });

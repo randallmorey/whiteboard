@@ -18,27 +18,17 @@ import {
 } from 'whiteboard-frontend/utils/path-data';
 import { nearestOnShape } from 'whiteboard-frontend/components/whiteboard-editor/utils/path-geometry';
 import {
-  arrowHead,
   eitherSide,
   endDirection,
   endingAt,
-  startingAt,
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/recognize-arrow';
 
 /**
- * Screen px an arrow's end may be from another path's ink, as it's drawn,
- * and still be placed on that path's line (see `snapArrow`):
- * about a fingertip, so an arrow drawn up to a box meets it, without one
- * drawn near a box on purpose being pulled onto it.
- */
-export const SNAP_PX = 12;
-
-/**
  * Drawing units of gap an arrow's end's ink may leave to another path's and
- * still be attached to it (see `attachedEnds`):  as much as `SNAP_PX` at
- * full size, so an arrow drawn close to a box follows it, whether or not
- * it was placed on it.  In drawing units, not screen px, so whether
- * an arrow follows doesn't depend on the zoom.
+ * still be attached to it (see `attachedEnds`):  about a fingertip at full
+ * size, so an arrow drawn close to a box follows it, as drawn, without having
+ * to touch it.  In drawing units, not screen px, so whether an arrow follows
+ * doesn't depend on the zoom.
  */
 export const ATTACH_GAP = 12;
 
@@ -142,10 +132,9 @@ export function arrowParts(shape: Shape): ArrowParts | undefined {
 
 /**
  * An end is attached to a path where their inks are close:  where it's no
- * farther from the path's line than half of each's stroke width, and
- * `ATTACH_GAP`.
- * Only the line counts, so an end inside a closed shape, away from its
- * outline, isn't attached.  Paths whose bounds are out of reach
+ * farther from the path's line than half of each's stroke width,
+ * and `ATTACH_GAP`.  Only the line counts, so an end inside a closed shape,
+ * away from its outline, isn't attached.  Paths whose bounds are out of reach
  * aren't measured.
  *
  * @param arrow - the arrow's parts (see `arrowParts`)
@@ -232,67 +221,4 @@ export function followArrow(
     return { point: { x: to.x + turned.x, y: to.y + turned.y } };
   });
   return [...lines, { nodes: barbs, closed: false }];
-}
-
-/**
- * Places an arrow's ends on what they were drawn up to:  each end within
- * `within` of another path's ink (see `attachedEnds`) is moved onto
- * the nearest such path's line, so it's attached.  The tail's start and end
- * move with their handles (see `startingAt` and `endingAt`), so it keeps its
- * curve, and a moved tip gets its head back, in line with the tail's new end,
- * as long and as wide as it was (see `arrowHead`).  A tip that would leave
- * its tail's last segment with no length stays put.
- *
- * @param shape - the arrow, as stored, just recognized
- * @param width - its stroke's width
- * @param targets - the paths it may be placed on
- * @param within - how far its ends may be off their inks, in drawing units
- * @returns its new shape, or `shape` itself if it isn't an arrow
- */
-export function snapArrow(
-  shape: Shape,
-  width: number,
-  targets: readonly Target[],
-  within: number,
-): Shape {
-  const parts = arrowParts(shape);
-  if (!parts) return shape;
-  /**
-   * @param point - an end
-   * @returns the nearest point it may be placed on, if any
-   */
-  const placeFor = (point: Point): Point | undefined => {
-    let best: { point: Point; distance: number } | undefined;
-    for (const target of targets) {
-      const reach = within + (width + target.width) / 2;
-      if (!rectsIntersect(inflateRect(target.bounds, reach), rectAt(point))) {
-        continue;
-      }
-      const found = nearestOnShape(point, target.shape, TOLERANCE);
-      if (found.distance > reach) continue;
-      if (!best || found.distance < best.distance) best = found;
-    }
-    return best?.point;
-  };
-  const { tail, head, start, tip } = parts;
-  const lines = [...tail];
-  const from = placeFor(start);
-  const to = placeFor(tip);
-  const first = lines[0];
-  assert('An arrow has a tail', first);
-  if (from) lines[0] = startingAt(first, from);
-  if (!to) return [...lines, head];
-  const line = lines.pop();
-  assert('An arrow has a tail', line);
-  const ended = endingAt(line, to);
-  const direction = endDirection(ended);
-  if (!direction) return [...lines, line, head];
-  const [barb, , other] = head.nodes;
-  assert('A head has three anchors', barb && other);
-  const a = minus(barb.point, tip);
-  const b = minus(other.point, tip);
-  const length = Math.hypot(a.x, a.y);
-  const cos = dot(a, b) / (length * Math.hypot(b.x, b.y));
-  const halfAngle = Math.acos(Math.min(1, Math.max(-1, cos))) / 2;
-  return [...lines, ended, arrowHead(to, direction, length, halfAngle)];
 }

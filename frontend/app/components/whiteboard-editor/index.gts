@@ -49,11 +49,9 @@ import {
   reversed,
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/recognize-arrow';
 import {
-  SNAP_PX,
   arrowParts,
   attachedEnds,
   followArrow,
-  snapArrow,
   type ArrowParts,
   type Ends,
   type Target,
@@ -1474,15 +1472,14 @@ interface Signature {
  *
  * Arrows stick to what they point from and to:  an arrow (see `arrowParts`)
  * whose end's ink is close to a path's follows it as it's moved, scaled,
- * rotated or nudged, that end staying on it, the other staying put,
- * and the head turning to the tail's new end, the tail's hand-drawn curve
- * kept (see `followArrow`).  Nothing is stored of it:  which paths it's
+ * rotated or nudged, that end keeping its place beside it, the other staying
+ * put, and the head turning to the tail's new end, the tail's hand-drawn
+ * curve kept (see `followArrow`).  Nothing is stored of it:  which paths it's
  * attached to is read from the drawing as the gesture starts
- * (see `findFollowers`).  An arrow moved itself, even by its group,
- * moves whole, as before, and an Alt-drag's copies have nothing attached.
- * The path and its arrows are one step of the history, so one undo takes
- * back both.  As an arrow is drawn, its ends are placed on the paths they're
- * drawn up to (see `placeEnds`), so it's attached to what it was meant to be.
+ * (see `findFollowers`), so an arrow is attached as it's drawn, gap and all,
+ * without being moved.  An arrow moved itself, even by its group, moves whole,
+ * as before, and an Alt-drag's copies have nothing attached.  The path and
+ * its arrows are one step of the history, so one undo takes back both.
  *
  * Copy, cut and paste use the system clipboard (see `clipboard`), so paths
  * paste between boards.  Copies are this app's own SVG (see `copy`),
@@ -4072,8 +4069,6 @@ export default class WhiteboardEditor extends Component<Signature> {
    * (see `joinHead`).  Undo and redo report each step as any other
    * (see `replay`).  It's recognized on screen, as it's smoothed, so it works
    * alike at any zoom, and the result is mapped back into the drawing.
-   * An arrow's ends are then placed on what they're drawn up to
-   * (see `placeEnds`), in the same step as its head.
    *
    * @param gesture - the marker stroke
    */
@@ -4103,14 +4098,9 @@ export default class WhiteboardEditor extends Component<Signature> {
       return;
     }
     const outline = shape ? outlineOf(shape) : arrow;
-    let created = smoothed;
-    if (outline) {
-      const d = formatShape(mapNodes(outline, screen.inverse()));
-      created = {
-        ...drawn,
-        d: arrow ? this.placeEnds(d, drawn.strokeWidth, [drawn.id], scale) : d,
-      };
-    }
+    const created = outline
+      ? { ...drawn, d: formatShape(mapNodes(outline, screen.inverse())) }
+      : smoothed;
     path.setAttribute('d', created.d);
     this.countPaths();
     this.args.onLiveStrokeEnd?.(created.id, false);
@@ -4124,37 +4114,6 @@ export default class WhiteboardEditor extends Component<Signature> {
       assert('The stroke is recorded', step);
       this.strokeStep = { step, stroke: smoothed };
     }
-  }
-
-  /**
-   * Places a just recognized arrow's ends on the paths they're drawn up to,
-   * within `SNAP_PX` on screen (see `snapArrow`), so they're attached and
-   * follow those paths from then on (see `findFollowers`).  Any drawn path
-   * counts, but the arrow's own strokes and those hidden for others' edits,
-   * which aren't seen here.
-   *
-   * @param d - the arrow's data, as it would be stored
-   * @param width - its stroke's width
-   * @param own - the IDs of the strokes it's drawn from, which it
-   *              isn't placed on
-   * @param scale - screen px per drawing unit
-   * @returns its data, its ends placed
-   */
-  private placeEnds(
-    d: string,
-    width: number,
-    own: readonly string[],
-    scale: number,
-  ): string {
-    const targets: Target[] = [...this.drawing.querySelectorAll('path')]
-      .filter((path) => !own.includes(idOf(path)) && !isPreviewed(path))
-      .map((path) => {
-        const shape = this.shapeOf(path);
-        return { shape, width: widthOf(path), bounds: pathBounds(shape) };
-      });
-    return formatShape(
-      snapArrow(parseShape(d), width, targets, SNAP_PX / scale),
-    );
   }
 
   /**
@@ -4177,11 +4136,10 @@ export default class WhiteboardEditor extends Component<Signature> {
    * (see `attachHead`):  that stroke keeps its data, reversed if the head's
    * at its start, and gains a clean head, and the head's own stroke is
    * dropped, its live stroke ended cancelled, so others drop it too.
-   * Its ends are placed on what they're drawn up to, as a one-stroke arrow's
-   * are (see `placeEnds`).  It's two steps of the history, as a shape is:
-   * the head's smoothed stroke, then the join, which changes the tail and
-   * takes the head away at once.  So one undo puts the tail back and
-   * the head's stroke with it, and a second takes that away.
+   * It's two steps of the history, as a shape is:  the head's smoothed stroke,
+   * then the join, which changes the tail and takes the head away at once.
+   * So one undo puts the tail back and the head's stroke with it,
+   * and a second takes that away.
    *
    * @param gesture - the head's marker stroke
    * @param smoothed - the head's stroke, smoothed
@@ -4211,15 +4169,10 @@ export default class WhiteboardEditor extends Component<Signature> {
     if (!joined) return false;
     const after: Path = {
       ...tail,
-      d: this.placeEnds(
-        formatShape([
-          joined.atStart ? reversed(line) : line,
-          ...mapNodes([joined.head], screen.inverse()),
-        ]),
-        tail.strokeWidth,
-        [tail.id, drawn.id],
-        screen.a,
-      ),
+      d: formatShape([
+        joined.atStart ? reversed(line) : line,
+        ...mapNodes([joined.head], screen.inverse()),
+      ]),
     };
     gesture.path.remove();
     this.countPaths();

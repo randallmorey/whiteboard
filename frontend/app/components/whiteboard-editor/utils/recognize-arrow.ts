@@ -280,21 +280,10 @@ export function endingAt(subpath: Subpath, point: Point): Subpath {
 }
 
 /**
- * Its first anchor is moved, with its handle, as `endingAt` moves the last.
- *
- * @param subpath - an open subpath
- * @param point - where it should start
- * @returns it, starting there
- */
-export function startingAt(subpath: Subpath, point: Point): Subpath {
-  return reversed(endingAt(reversed(subpath), point));
-}
-
-/**
  * @param subpath - an open subpath
  * @returns its length, its curves measured as `LENGTH_SAMPLES` lines
  */
-export function lengthOf(subpath: Subpath): number {
+function lengthOf(subpath: Subpath): number {
   let total = 0;
   for (const segment of segments([subpath])) {
     if (!segment.controls) {

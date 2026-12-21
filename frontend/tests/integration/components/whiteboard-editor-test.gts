@@ -8008,29 +8008,6 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
           assert.dom(path(1)).hasAttribute('d', INTO);
         });
 
-        test('an arrow’s end is never placed on a path hidden for someone else’s edit', async function (assert) {
-          const others = await setupOthers(drawingOf('M680 200L680 600'));
-          others.edits = [
-            transformEdit({ ids: ['p0'], matrix: translation(0, 0) }),
-          ];
-          await settled();
-
-          await drag(
-            ...withHead(
-              polyline([
-                [300, 400],
-                [660, 400],
-              ]),
-              'retraced',
-              56,
-            ),
-          );
-
-          const d = path(1).getAttribute('d') ?? '';
-          const tip = present(arrowParts(parseShape(d)), 'an arrow').tip;
-          assert.true(Math.abs(tip.x - 660) <= 4, `as drawn: ${tip.x}`);
-        });
-
         test('an arrow taken off mid-drag, by a change made elsewhere, is not saved', async function (assert) {
           const others = await setupOthers(drawingOf(BOX, INTO), 'Select');
           const p = await press(path(0), [500, 300]);
@@ -8912,14 +8889,6 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       const side = (x: number) => `M${x} 200L${x} 600`;
 
       /**
-       * @param px - how far apart two 4-wide inks are, on screen
-       * @returns how far apart their lines are, in drawing units,
-       *          to the hundredth
-       */
-      const apart = (px: number) =>
-        Math.round((px / pxPerUnit() + 4) * 100) / 100;
-
-      /**
        * @returns the arrow, the path drawn last
        */
       const arrow = () => present(paths().at(-1), 'the arrow');
@@ -8932,14 +8901,15 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
         return present(arrowParts(parseShape(d)), `${d} as an arrow`).tip;
       }
 
-      test('an end within 12px of a path’s ink is placed on it, in the same step as the head', async function (assert) {
-        // 8px apart, at 0.5px a unit, beside the 4-wide inks.
-        await setup(drawingOf(side(660 + 16 + 4)), 'Marker');
+      test('an arrow drawn close to a path is left as drawn, and follows it', async function (assert) {
+        // Its tip about 12 units off the line, so their 4-wide inks are about
+        // 8 apart.
+        await setup(drawingOf(side(672)), 'Marker');
 
         await drag(...ARROW);
 
-        assert.strictEqual(tip().x, 680, 'on the line');
-        assert.true(Math.abs(tip().y - 400) <= 4, `beside the tip: ${tip().y}`);
+        const drawn = tip();
+        assert.true(Math.abs(drawn.x - 660) <= 4, `as drawn: ${drawn.x}`);
         const d = arrow().getAttribute('d') ?? '';
         assert.true(D.test(d), d);
         assert.deepEqual(
@@ -8948,6 +8918,24 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
         );
         assert.strictEqual((edits[0] as ['create', Path])[1].d, d);
 
+        await click('[aria-label="Select"]');
+        await drag(path(0), [672, 300]);
+        await drag(path(0), [672, 300], [712, 300]);
+        const moved = present(
+          arrowParts(parseShape(arrow().getAttribute('d') ?? '')),
+          'the arrow, still',
+        );
+        assert.strictEqual(moved.start.x, 300, 'its start stays');
+        assert.true(
+          Math.abs(moved.tip.x - (drawn.x + 40)) < 0.01,
+          `its tip follows, the gap kept: ${moved.tip.x}`,
+        );
+      });
+
+      test('an arrow is two steps of the history, as drawn', async function (assert) {
+        await setup(drawingOf(side(672)), 'Marker');
+
+        await drag(...ARROW);
         await undoKey();
         assert.false(
           !!arrowParts(parseShape(arrow().getAttribute('d') ?? '')),
@@ -8958,68 +8946,14 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
         assert.dom('[aria-label="Undo"]').isDisabled();
       });
 
-      test('an end farther than 12px from a path’s ink is left where it was drawn', async function (assert) {
-        // 20px apart, at 0.5px a unit.
-        await setup(drawingOf(side(660 + 40 + 4)), 'Marker');
-
-        await drag(...ARROW);
-
-        assert.true(Math.abs(tip().x - 660) <= 4, `as drawn: ${tip().x}`);
-      });
-
-      test('it’s 12px on screen at any zoom', async function (assert) {
-        await setup([], 'Marker');
-        for (let notch = 0; notch < 4; notch++) {
-          await wheel([480, 400], { deltaY: -100 });
-        }
-        assert.true(pxPerUnit() > 1, 'zoomed in');
-        const near = 660 + apart(8);
-        const far = 660 + apart(20);
-        await setup(drawingOf(side(near)), 'Marker');
-        for (let notch = 0; notch < 4; notch++) {
-          await wheel([480, 400], { deltaY: -100 });
-        }
-
-        await drag(...ARROW);
-        assert.strictEqual(tip().x, near, 'within it');
-
-        await setup(drawingOf(side(far)), 'Marker');
-        for (let notch = 0; notch < 4; notch++) {
-          await wheel([480, 400], { deltaY: -100 });
-        }
-        await drag(...ARROW);
-        assert.true(Math.abs(tip().x - 660) <= 4, 'past it');
-      });
-
-      test('the start is placed too, and a placed arrow follows what it’s placed on', async function (assert) {
-        await setup(drawingOf(side(280), side(680)), 'Marker');
-
-        await drag(...ARROW);
-
-        const d = arrow().getAttribute('d') ?? '';
-        const parts = present(arrowParts(parseShape(d)), 'the arrow');
-        assert.strictEqual(parts.start.x, 280, 'its start');
-        assert.strictEqual(parts.tip.x, 680, 'its tip');
-
-        await click('[aria-label="Select"]');
-        await drag(path(1), [680, 300]);
-        await drag(path(1), [680, 300], [720, 300]);
-        const moved = present(
-          arrowParts(parseShape(arrow().getAttribute('d') ?? '')),
-          'the arrow, still',
-        );
-        assert.strictEqual(moved.start.x, 280, 'its start stays');
-        assert.strictEqual(moved.tip.x, 720, 'its tip follows');
-      });
-
-      test('a head joined to the stroke before is placed as well', async function (assert) {
-        await setup(drawingOf(side(680)), 'Marker');
+      test('a head joined to the stroke before close to a path is left as drawn', async function (assert) {
+        await setup(drawingOf(side(672)), 'Marker');
         await drag(...TAIL);
 
         await drag(...separateHead([664, 404], [1, 0], 56));
 
         assert.strictEqual(paths().length, 2, 'joined');
-        assert.strictEqual(tip().x, 680);
+        assert.true(Math.abs(tip().x - 660) <= 4, `as drawn: ${tip().x}`);
         assert.deepEqual(
           edits.map(([kind]) => kind),
           ['create', 'update'],
