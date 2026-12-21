@@ -14,8 +14,10 @@ import {
 } from 'whiteboard-frontend/utils/path-data';
 import {
   cubicIntersectsRect,
+  distanceToShape,
   eraseShape,
   erasedSpans,
+  nearestOnShape,
   pathBounds,
   pointOnSegment,
   shapeIntersectsRect,
@@ -268,6 +270,127 @@ module('Unit | Utility | path-geometry', function () {
       assert.true(hits('M15 15L15 15'), 'a zero-length line');
       assert.false(hits('M5 15'));
       assert.false(hits('M5 15L5 15'));
+    });
+  });
+
+  module('nearestOnShape', function () {
+    /**
+     * The nearest of many points along the shape, for checking against.
+     *
+     * @param point - where it's looked for from
+     * @param d - path data
+     * @returns the distance to the nearest sample
+     */
+    function sampled(point: Point, d: string): number {
+      let nearest = Infinity;
+      for (const segment of segments(parseShape(d))) {
+        for (let index = 0; index <= 4000; index++) {
+          const at = pointOnSegment(segment, index / 4000);
+          nearest = Math.min(
+            nearest,
+            Math.hypot(at.x - point.x, at.y - point.y),
+          );
+        }
+      }
+      return nearest;
+    }
+
+    test('a line is measured exactly, to its nearest point', function (assert) {
+      const shape = parseShape('M0 0L10 0L10 10');
+
+      assert.deepEqual(nearestOnShape({ x: 5, y: 3 }, shape, 0.01), {
+        point: { x: 5, y: 0 },
+        distance: 3,
+      });
+      assert.deepEqual(nearestOnShape({ x: 13, y: 6 }, shape, 0.01), {
+        point: { x: 10, y: 6 },
+        distance: 3,
+      });
+      assert.strictEqual(
+        distanceToShape({ x: -3, y: -4 }, shape, 0.01),
+        5,
+        'past its start',
+      );
+    });
+
+    test('a curve is measured to within its tolerance, as dense sampling finds', function (assert) {
+      const d = 'M0 0C0 100 100 100 100 0M200 0C300 0 200 100 300 100';
+      const shape = parseShape(d);
+      for (const point of [
+        { x: 50, y: 40 },
+        { x: 50, y: 120 },
+        { x: -20, y: 30 },
+        { x: 150, y: 50 },
+        { x: 260, y: 20 },
+        { x: 250, y: 50 },
+      ]) {
+        const found = nearestOnShape(point, shape, 0.01);
+        const expected = sampled(point, d);
+        assert.true(
+          Math.abs(found.distance - expected) < 0.02,
+          `${found.distance} near ${expected} from (${point.x}, ${point.y})`,
+        );
+        assert.true(
+          Math.abs(
+            Math.hypot(found.point.x - point.x, found.point.y - point.y) -
+              found.distance,
+          ) < 1e-9,
+          'the distance is to the point found',
+        );
+      }
+    });
+
+    test('a point on a curve is on it', function (assert) {
+      const shape = parseShape('M0 0C0 100 100 100 100 0');
+      const on = pointOnSegment(segmentOf('M0 0C0 100 100 100 100 0'), 0.3);
+
+      assert.true(distanceToShape(on, shape, 0.01) < 0.01);
+    });
+
+    test('a curve is measured to its chord once halving can go no further', function (assert) {
+      const shape = parseShape('M0 0C0 100 100 100 100 0');
+
+      assert.true(
+        Math.abs(
+          distanceToShape({ x: 50, y: 120 }, shape, Number.MIN_VALUE) - 45,
+        ) < 1e-6,
+        'its top, at y = 75',
+      );
+    });
+
+    test('every anchor counts, so a lone move does, and a dot', function (assert) {
+      assert.deepEqual(
+        nearestOnShape({ x: 3, y: 4 }, parseShape('M0 0'), 0.01),
+        { point: { x: 0, y: 0 }, distance: 5 },
+      );
+      assert.deepEqual(
+        nearestOnShape({ x: 8, y: 9 }, parseShape('M0 0M5 5'), 0.01),
+        { point: { x: 5, y: 5 }, distance: 5 },
+        'the nearer move',
+      );
+      assert.strictEqual(
+        distanceToShape({ x: 3, y: 4 }, parseShape('M0 0L0 0'), 0.01),
+        5,
+        'a dot',
+      );
+    });
+
+    test('a closed shape is measured to its outline, not its inside', function (assert) {
+      const square = parseShape('M0 0L100 0L100 100L0 100Z');
+
+      assert.strictEqual(distanceToShape({ x: 50, y: 40 }, square, 0.01), 40);
+      assert.strictEqual(
+        distanceToShape({ x: 5, y: 50 }, square, 0.01),
+        5,
+        'its closing side too',
+      );
+    });
+
+    test('a shape needs an anchor', function (assert) {
+      assert.throws(
+        () => nearestOnShape({ x: 0, y: 0 }, [], 0.01),
+        /has an anchor/,
+      );
     });
   });
 

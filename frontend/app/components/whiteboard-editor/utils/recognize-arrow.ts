@@ -264,7 +264,7 @@ export function endDirection(subpath: Subpath): Point | undefined {
  * @param point - where it should end
  * @returns it, ending there
  */
-function endingAt(subpath: Subpath, point: Point): Subpath {
+export function endingAt(subpath: Subpath, point: Point): Subpath {
   const nodes = [...subpath.nodes];
   const last = nodes.pop();
   assert('A subpath has an anchor', last);
@@ -280,10 +280,21 @@ function endingAt(subpath: Subpath, point: Point): Subpath {
 }
 
 /**
+ * Its first anchor is moved, with its handle, as `endingAt` moves the last.
+ *
+ * @param subpath - an open subpath
+ * @param point - where it should start
+ * @returns it, starting there
+ */
+export function startingAt(subpath: Subpath, point: Point): Subpath {
+  return reversed(endingAt(reversed(subpath), point));
+}
+
+/**
  * @param subpath - an open subpath
  * @returns its length, its curves measured as `LENGTH_SAMPLES` lines
  */
-function lengthOf(subpath: Subpath): number {
+export function lengthOf(subpath: Subpath): number {
   let total = 0;
   for (const segment of segments([subpath])) {
     if (!segment.controls) {
@@ -298,6 +309,17 @@ function lengthOf(subpath: Subpath): number {
     }
   }
   return total;
+}
+
+/**
+ * @param backward - the unit direction back along a tail from its end
+ * @param a - one barb, from the tip
+ * @param b - the other
+ * @returns whether the barbs are on either side of the tail's line,
+ *          neither on it
+ */
+export function eitherSide(backward: Point, a: Point, b: Point): boolean {
+  return cross(backward, a) * cross(backward, b) < 0;
 }
 
 /**
@@ -328,7 +350,7 @@ function fit(head: Head, backward: Point): Fit | undefined {
   const turns = (angle: number) =>
     angle >= MIN_BARB_ANGLE && angle <= MAX_BARB_ANGLE;
   if (!turns(first) || !turns(second)) return undefined;
-  if (cross(backward, a) * cross(backward, b) >= 0) return undefined;
+  if (!eitherSide(backward, a, b)) return undefined;
   return { length: (la + lb) / 2, longest, halfAngle: (first + second) / 2 };
 }
 

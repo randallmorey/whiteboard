@@ -37,6 +37,7 @@ const VALID = {
   },
   strokeEnd: { type: 'strokeEnd', pathId, cancelled: false },
   edit: { type: 'edit', ids: [pathId], copies: [] },
+  follow: { type: 'follow', ids: [pathId], ends: ['end'] },
   transform: { type: 'transform', matrix: [1, 0, 0, 1, 10.5, -20] },
   erase: { type: 'erase', scale: 0.5, points: [0, 0, 10.25, -20] },
   editEnd: { type: 'editEnd', cancelled: false },
@@ -81,6 +82,8 @@ test('a message must have exactly its fields', () => {
     { type: 'cursor', x: 1 },
     { type: 'hello', name: 'Brave Otter' },
     { ...VALID.strokeEnd, extra: null },
+    { type: 'follow', ids: [pathId] },
+    { ...VALID.follow, copies: [] },
   ]) {
     assert.equal(parseClientMessage(sent(message)), undefined);
   }
@@ -208,6 +211,45 @@ test('an edit names 1 to 40 distinct paths, and as many distinct copies or none'
   ]) {
     assert.equal(
       parseClientMessage(sent({ ...VALID.edit, ...fields })),
+      undefined,
+      JSON.stringify(fields),
+    );
+  }
+});
+
+test('a follow names 1 to 40 distinct arrows, and an end of each', () => {
+  /**
+   * @param count how many
+   * @returns that many new IDs
+   */
+  const ids = (count: number) => Array.from({ length: count }, randomUUID);
+  const most = ids(MAX_EDIT_PATHS);
+  const ends = most.map((_, index) => ['start', 'end', 'both'][index % 3]);
+
+  assert.deepEqual(
+    parseClientMessage(sent({ ...VALID.follow, ids: most, ends })),
+    { type: 'follow', ids: most, ends },
+  );
+  assert.ok(
+    sent({ ...VALID.follow, ids: most, ends }).length < 4096,
+    'the most fit in a frame',
+  );
+
+  for (const fields of [
+    { ids: [], ends: [] },
+    { ids: [...most, randomUUID()], ends: [...ends, 'end'] },
+    { ids: [pathId, pathId], ends: ['end', 'end'] },
+    { ids: ['not-a-uuid'] },
+    { ids: pathId },
+    { ends: [] },
+    { ends: ['end', 'end'] },
+    { ends: ['tip'] },
+    { ends: ['End'] },
+    { ends: [null] },
+    { ends: 'end' },
+  ]) {
+    assert.equal(
+      parseClientMessage(sent({ ...VALID.follow, ...fields })),
       undefined,
       JSON.stringify(fields),
     );

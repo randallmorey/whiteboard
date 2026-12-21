@@ -47,6 +47,11 @@ export const MAX_NAME_LENGTH = 40;
 export const MAX_COORDINATE = 9_999_999.99;
 
 /**
+ * The ends of an arrow that may be attached, as a `follow` message names them.
+ */
+const ENDS: readonly unknown[] = ['start', 'end', 'both'];
+
+/**
  * A color, as `#rrggbb` in lowercase.
  */
 const COLOR = /^#[0-9a-f]{6}$/;
@@ -186,6 +191,29 @@ export interface EditMessage {
 }
 
 /**
+ * Names arrows that follow the paths of a client's edit, as their ends
+ * touch them.  Sent after the edit's `edit` messages and before its first
+ * `transform`; more add to it, so many arrows can be named in several.
+ */
+export interface FollowMessage {
+  /**
+   * The message type.
+   */
+  type: 'follow';
+
+  /**
+   * The arrows' IDs.
+   */
+  ids: string[];
+
+  /**
+   * Which end of each arrow is attached, in the same order as `ids`:
+   * `start`, `end` or `both`.
+   */
+  ends: string[];
+}
+
+/**
  * Where the paths of a client's edit are, as one affine transform from their
  * stored data.
  */
@@ -249,6 +277,7 @@ export type ClientMessage =
   | StrokeMessage
   | StrokeEndMessage
   | EditMessage
+  | FollowMessage
   | TransformMessage
   | EraseMessage
   | EditEndMessage;
@@ -263,6 +292,7 @@ const FIELDS: Record<ClientMessage['type'], readonly string[]> = {
   stroke: ['pathId', 'strokeColor', 'strokeWidth', 'points'],
   strokeEnd: ['pathId', 'cancelled'],
   edit: ['ids', 'copies'],
+  follow: ['ids', 'ends'],
   transform: ['matrix'],
   erase: ['scale', 'points'],
   editEnd: ['cancelled'],
@@ -426,6 +456,17 @@ export function parseClientMessage(data: string): ClientMessage | undefined {
         (copies.length === 0 || copies.length === ids.length) &&
         !copies.some((id) => ids.includes(id))
         ? { type, ids, copies }
+        : undefined;
+    }
+
+    case 'follow': {
+      const { ids, ends } = record;
+
+      return isIds(ids, 1) &&
+        Array.isArray(ends) &&
+        ends.length === ids.length &&
+        ends.every((end): end is string => ENDS.includes(end))
+        ? { type, ids, ends }
         : undefined;
     }
 

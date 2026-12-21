@@ -83,9 +83,16 @@ import type {
   StrokePreview,
 } from 'whiteboard-frontend/utils/presence';
 import {
+  rotationAbout,
   translation,
   type AffineMatrix,
 } from 'whiteboard-frontend/utils/geometry';
+import {
+  arrowParts,
+  followArrow,
+  type ArrowParts,
+  type Ends,
+} from 'whiteboard-frontend/components/whiteboard-editor/utils/sticky-arrows';
 import {
   clipboardMarkup,
   parseClipboard,
@@ -4629,6 +4636,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
           key: 1,
           ids: ['p0'],
           copies: [],
+          follows: [],
           matrix: { a: 1, b: 0, c: 0, d: 1, e: 900, f: 900 },
           landed: new Set(),
         },
@@ -7406,6 +7414,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
           key: 1,
           ids: ['p0'],
           copies: [],
+          follows: [],
           matrix: translation(0, 50),
           landed: new Set(),
           ...edit,
@@ -7434,7 +7443,11 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
 
         const reported = transforms(others);
         assert.strictEqual(reported.length, 2);
-        assert.deepEqual(reported[0]?.[0], { ids: ['p0'], copies: [] });
+        assert.deepEqual(reported[0]?.[0], {
+          ids: ['p0'],
+          copies: [],
+          follows: [],
+        });
         assert.strictEqual(reported[0]?.[0], reported[1]?.[0], 'one object');
         assert.deepEqual(
           reported.map(([, { e, f }]) => round({ x: e, y: f })),
@@ -7535,7 +7548,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
 
         const [[paths, matrix] = []] = transforms(others);
         const copy = present(paths?.copies[0], 'the copy');
-        assert.deepEqual(paths, { ids: ['p0'], copies: [copy] });
+        assert.deepEqual(paths, { ids: ['p0'], copies: [copy], follows: [] });
         assert.deepEqual(round({ x: matrix?.e ?? 0, y: matrix?.f ?? 0 }), {
           x: 50,
           y: 50,
@@ -7849,6 +7862,190 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
           ],
         );
         assert.true(isHidden('p1'), 'and theirs again, once it’s done');
+      });
+
+      module('sticky arrows', function () {
+        // A square from (400, 300) to (600, 500), and an arrow from
+        // (100, 400) to the middle of its left side.
+        const BOX = 'M400 300L600 300L600 500L400 500Z';
+        const INTO = 'M100 400L400 400M380 390L400 400L380 410';
+
+        /**
+         * @param d - an arrow's data
+         * @param ends - which are attached
+         * @param matrix - what they're attached to is moved by
+         * @returns its data, as it follows
+         */
+        function followed(d: string, ends: Ends, matrix: AffineMatrix): string {
+          const parts = present(arrowParts(parseShape(d)), `${d} as an arrow`);
+          return formatShape(followArrow(parts, ends, matrix));
+        }
+
+        /**
+         * @param id - a path's
+         * @returns what someone else's edit draws of it, if anything
+         */
+        function editOf(id: string): string | null | undefined {
+          return find(`${EDIT}[data-edit="${id}"]`)?.getAttribute('d');
+        }
+
+        test('a move reports the arrows that follow it, by their ends, and saves them with it', async function (assert) {
+          const others = await setupOthers(drawingOf(BOX, INTO), 'Select');
+
+          await drag(path(0), [500, 300], [550, 350]);
+
+          const [[paths] = []] = transforms(others);
+          assert.deepEqual(paths, {
+            ids: ['p0'],
+            copies: [],
+            follows: [{ id: 'p1', ends: 'end' }],
+          });
+          assert.deepEqual(
+            editLog(others)
+              .slice(1)
+              .map(([kind, id]) => [kind, id]),
+            [
+              ['editEnd', false],
+              ['update', 'p0'],
+              ['update', 'p1'],
+            ],
+          );
+        });
+
+        test('someone else’s move draws the arrows that follow it, as they follow', async function (assert) {
+          const others = await setupOthers(drawingOf(BOX, INTO));
+
+          others.edits = [
+            transformEdit({ follows: [{ id: 'p1', ends: 'end' }] }),
+          ];
+          await settled();
+
+          const move = translation(0, 50);
+          assert.true(isHidden('p0'));
+          assert.true(isHidden('p1'), 'the arrow too');
+          assert.strictEqual(editOf('p0'), mapped(BOX, move));
+          assert.strictEqual(editOf('p1'), followed(INTO, 'end', move));
+          assert.true(D.test(editOf('p1') ?? ''));
+
+          others.edits = [
+            transformEdit({
+              follows: [{ id: 'p1', ends: 'end' }],
+              landed: new Set(['p1']),
+            }),
+          ];
+          await settled();
+          assert.false(isHidden('p1'), 'until it lands');
+          assert.strictEqual(editOf('p1'), undefined);
+        });
+
+        test('an arrow said to follow is drawn as it is if it’s moved itself, is gone, or is no longer an arrow', async function (assert) {
+          const headless = 'M100 450L400 450M380 440L400 450';
+          const others = await setupOthers(drawingOf(BOX, INTO, headless));
+
+          others.edits = [
+            transformEdit({
+              ids: ['p0', 'p1'],
+              follows: [
+                { id: 'p1', ends: 'end' },
+                { id: 'p2', ends: 'end' },
+                { id: 'gone', ends: 'both' },
+              ],
+            }),
+          ];
+          await settled();
+
+          const move = translation(0, 50);
+          assert.strictEqual(editOf('p1'), mapped(INTO, move), 'moved whole');
+          assert.false(isHidden('p2'), 'no longer an arrow');
+          assert.strictEqual(editOf('p2'), undefined);
+          assert.strictEqual(editOf('gone'), undefined);
+        });
+
+        test('this tab’s own move, and the arrows following it, show over someone else’s', async function (assert) {
+          const others = await setupOthers(drawingOf(BOX, INTO), 'Select');
+          const p = await press(path(0), [500, 300]);
+          await p.move(550, 300);
+          const ours = path(1).getAttribute('d');
+
+          others.edits = [
+            transformEdit({ follows: [{ id: 'p1', ends: 'end' }] }),
+          ];
+          await settled();
+          assert.false(isHidden('p1'), 'ours, following');
+          assert.strictEqual(editOf('p1'), undefined);
+          assert.strictEqual(path(1).getAttribute('d'), ours);
+
+          await p.up();
+          assert.true(isHidden('p1'), 'and theirs again, once it’s done');
+        });
+
+        test('an arrow hidden for someone else’s edit doesn’t follow', async function (assert) {
+          const others = await setupOthers(drawingOf(BOX, INTO), 'Select');
+          others.edits = [transformEdit({ ids: ['p1'] })];
+          await settled();
+
+          await drag(path(0), [500, 300], [550, 300]);
+
+          assert.dom(path(1)).hasAttribute('d', INTO);
+          assert.deepEqual(
+            editLog(others)
+              .filter(([kind]) => kind === 'update')
+              .map(([, id]) => id),
+            ['p0'],
+          );
+        });
+
+        test('a path hidden for someone else’s edit has no arrows following its nudge', async function (assert) {
+          const others = await setupOthers(drawingOf(BOX, INTO), 'Select');
+          await drag(path(0), [500, 300]);
+          others.edits = [transformEdit({ ids: ['p0'] })];
+          await settled();
+
+          await pressShortcut('ArrowRight', {}, canvas());
+          assert
+            .dom(path(0))
+            .hasAttribute('d', 'M401 300L601 300L601 500L401 500Z');
+          assert.dom(path(1)).hasAttribute('d', INTO);
+        });
+
+        test('an arrow’s end is never placed on a path hidden for someone else’s edit', async function (assert) {
+          const others = await setupOthers(drawingOf('M680 200L680 600'));
+          others.edits = [
+            transformEdit({ ids: ['p0'], matrix: translation(0, 0) }),
+          ];
+          await settled();
+
+          await drag(
+            ...withHead(
+              polyline([
+                [300, 400],
+                [660, 400],
+              ]),
+              'retraced',
+              56,
+            ),
+          );
+
+          const d = path(1).getAttribute('d') ?? '';
+          const tip = present(arrowParts(parseShape(d)), 'an arrow').tip;
+          assert.true(Math.abs(tip.x - 660) <= 4, `as drawn: ${tip.x}`);
+        });
+
+        test('an arrow taken off mid-drag, by a change made elsewhere, is not saved', async function (assert) {
+          const others = await setupOthers(drawingOf(BOX, INTO), 'Select');
+          const p = await press(path(0), [500, 300]);
+          await p.move(550, 300);
+
+          present(others.remote, 'the handle').remove('p1');
+          await p.up();
+
+          assert.deepEqual(
+            editLog(others)
+              .filter(([kind]) => kind === 'update')
+              .map(([, id]) => id),
+            ['p0'],
+          );
+        });
       });
     });
   });
@@ -8299,6 +8496,541 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
         outer,
         'each paste in a group of its own',
       );
+    });
+  });
+
+  module('sticky arrows', function () {
+    // A square, 200 wide, from (400, 300) to (600, 500), centred on
+    // (500, 400).
+    const BOX = 'M400 300L600 300L600 500L400 500Z';
+
+    // An arrow from (100, 400) to the middle of the box's left side, its
+    // barbs 20 back and 10 off.
+    const INTO = 'M100 400L400 400M380 390L400 400L380 410';
+
+    // An arrow from the middle of the box's right side out to (800, 400).
+    const OUT_OF = 'M600 400L800 400M780 390L800 400L780 410';
+
+    // A barb's length, as each of these arrows' is.
+    const BARB = Math.round(Math.hypot(20, 10) * 100) / 100;
+
+    /**
+     * @param index - which path, from the bottom
+     * @returns its arrow's parts
+     */
+    function arrowOf(index: number): ArrowParts {
+      const d = path(index).getAttribute('d') ?? '';
+      return present(arrowParts(parseShape(d)), `${d} as an arrow`);
+    }
+
+    /**
+     * @param point - a point
+     * @returns it, rounded to hundredths, off float error
+     */
+    function roundPoint(point: Point): Point {
+      return {
+        x: Math.round(point.x * 100) / 100,
+        y: Math.round(point.y * 100) / 100,
+      };
+    }
+
+    /**
+     * @param index - which path, from the bottom
+     * @returns its arrow's start and tip, rounded to hundredths
+     */
+    function endsOf(index: number): [Point, Point] {
+      const { start, tip } = arrowOf(index);
+      return [roundPoint(start), roundPoint(tip)];
+    }
+
+    /**
+     * @param index - which path, from the bottom
+     * @returns its arrow's barbs' lengths, rounded to hundredths
+     */
+    function barbsOf(index: number): number[] {
+      const { head, tip } = arrowOf(index);
+      return [head.nodes[0], head.nodes[2]].map((node) => {
+        const { x, y } = present(node, 'a barb').point;
+        return Math.round(Math.hypot(x - tip.x, y - tip.y) * 100) / 100;
+      });
+    }
+
+    /**
+     * @param d - an arrow's data
+     * @param ends - which are attached
+     * @param matrix - what they're attached to is moved by
+     * @returns its data, as it follows
+     */
+    function followed(d: string, ends: Ends, matrix: AffineMatrix): string {
+      const parts = present(arrowParts(parseShape(d)), `${d} as an arrow`);
+      return formatShape(followArrow(parts, ends, matrix));
+    }
+
+    /**
+     * @returns the data each edit reported wrote
+     */
+    function written(): string[] {
+      return edits.flatMap((edit) =>
+        edit[0] === 'update' && edit[2].d ? [edit[2].d] : [],
+      );
+    }
+
+    test('an arrow drawn to a path follows it as it moves, one step of the history with it', async function (assert) {
+      await setup(drawingOf(BOX, INTO), 'Select');
+      await drag(path(0), [500, 300]);
+
+      await drag(path(0), [500, 300], [550, 350]);
+
+      const box = 'M450 350L650 350L650 550L450 550Z';
+      const arrow = followed(INTO, 'end', translation(50, 50));
+      assert.deepEqual(pathData(), [box, arrow]);
+      assert.deepEqual(
+        endsOf(1),
+        [
+          { x: 100, y: 400 },
+          { x: 450, y: 450 },
+        ],
+        'its start stays, and its tip goes with the box',
+      );
+      assert.deepEqual(barbsOf(1), [BARB, BARB], 'its head keeps its size');
+      assert.deepEqual(outlined(), [box], 'it isn’t selected');
+      assert.deepEqual(edits, [
+        ['update', 'p0', { d: box }],
+        ['update', 'p1', { d: arrow }],
+      ]);
+      for (const d of written()) assert.true(D.test(d), d);
+
+      edits = [];
+      await undoKey();
+      assert.deepEqual(pathData(), [BOX, INTO], 'one undo takes back both');
+      assert.deepEqual(edits, [
+        ['update', 'p0', { d: BOX }],
+        ['update', 'p1', { d: INTO }],
+      ]);
+      assert.dom('[aria-label="Undo"]').isDisabled();
+
+      edits = [];
+      await redoKey();
+      assert.deepEqual(pathData(), [box, arrow], 'one redo makes both again');
+      assert.strictEqual(edits.length, 2);
+    });
+
+    test('an arrow drawn from a path follows by its start', async function (assert) {
+      await setup(drawingOf(BOX, OUT_OF), 'Select');
+      await drag(path(0), [500, 300]);
+
+      await drag(path(0), [500, 300], [500, 200]);
+
+      assert
+        .dom(path(1))
+        .hasAttribute('d', followed(OUT_OF, 'start', translation(0, -100)));
+      assert.deepEqual(endsOf(1), [
+        { x: 600, y: 300 },
+        { x: 800, y: 400 },
+      ]);
+      assert.deepEqual(barbsOf(1), [BARB, BARB]);
+    });
+
+    test('arrows follow a scale, their heads keeping their size', async function (assert) {
+      await setup(drawingOf(BOX, INTO, OUT_OF), 'Select');
+      await drag(path(0), [500, 300]);
+
+      // The bottom right corner, half as far again from the top left.
+      await drag([600, 500], [700, 600]);
+
+      assert
+        .dom(path(0))
+        .hasAttribute('d', 'M400 300L700 300L700 600L400 600Z');
+      assert.deepEqual(endsOf(1), [
+        { x: 100, y: 400 },
+        { x: 400, y: 450 },
+      ]);
+      assert.deepEqual(endsOf(2), [
+        { x: 700, y: 450 },
+        { x: 800, y: 400 },
+      ]);
+      assert.deepEqual(barbsOf(1), [BARB, BARB]);
+      assert.deepEqual(barbsOf(2), [BARB, BARB]);
+      assert.strictEqual(edits.length, 3);
+
+      await undoKey();
+      assert.deepEqual(pathData(), [BOX, INTO, OUT_OF]);
+    });
+
+    test('an arrow follows a turn, snapped with Shift, and undo turns the box back too', async function (assert) {
+      await setup(drawingOf(BOX, INTO), 'Select');
+      await drag(path(0), [500, 300]);
+      // Just outside the top right corner, 30 out along its diagonal.
+      const from: XY = [600 + 30 / Math.SQRT2, 300 - 30 / Math.SQRT2];
+
+      await drag(from, [500 + 170, 400 + 95, SHIFT]);
+
+      const turn = rotationAbout({ x: 500, y: 400 }, Math.PI / 2);
+      assert
+        .dom(path(0))
+        .hasAttribute('d', 'M600 300L600 500L400 500L400 300Z');
+      assert.dom(path(1)).hasAttribute('d', followed(INTO, 'end', turn));
+      assert.deepEqual(endsOf(1), [
+        { x: 100, y: 400 },
+        { x: 500, y: 300 },
+      ]);
+      assert.strictEqual(boxDirection(), 90);
+
+      await undoKey();
+      assert.deepEqual(pathData(), [BOX, INTO]);
+      assert.strictEqual(boxDirection(), 0, 'the box turns back');
+      await redoKey();
+      assert.strictEqual(boxDirection(), 90, 'and on again');
+    });
+
+    test('an arrow between two moved paths moves whole with them', async function (assert) {
+      const other = 'M900 300L1100 300L1100 500L900 500Z';
+      const between = 'M600 400L900 400M880 390L900 400L880 410';
+      await setup(drawingOf(BOX, other, between), 'Select');
+      await drag(path(0), [500, 300]);
+      await drag(path(1), SHIFT, [1000, 300]);
+
+      await drag(path(1), [1000, 300], [1030, 260]);
+
+      assert
+        .dom(path(2))
+        .hasAttribute(
+          'd',
+          formatShape(mapNodes(parseShape(between), translation(30, -40))),
+        );
+      assert.strictEqual(edits.length, 3);
+    });
+
+    test('an arrow in the selection, or in a group with it, moves whole', async function (assert) {
+      await setup(drawingOf(BOX, INTO), 'Select');
+      await drag(path(0), [500, 300]);
+      await drag(path(1), SHIFT, [200, 400]);
+
+      await drag(path(0), [500, 300], [500, 250]);
+      const moved = formatShape(
+        mapNodes(parseShape(INTO), translation(0, -50)),
+      );
+      assert.dom(path(1)).hasAttribute('d', moved, 'selected');
+
+      await pressShortcut('g', MOD);
+      await drag([1500, 800]);
+      await drag(path(0), [500, 250]);
+      await drag(path(0), [500, 250], [500, 200]);
+      assert
+        .dom(path(1))
+        .hasAttribute(
+          'd',
+          formatShape(mapNodes(parseShape(INTO), translation(0, -100))),
+          'grouped',
+        );
+    });
+
+    test('an arrow close to the path follows it, though their inks don’t touch', async function (assert) {
+      // Its tip 8 units off the box, so their 4-wide inks are 4 apart.
+      const near = 'M100 400L392 400M372 390L392 400L372 410';
+      await setup(drawingOf(BOX, near), 'Select');
+      await drag(path(0), [500, 300]);
+
+      await drag(path(0), [500, 300], [550, 300]);
+
+      const arrow = followed(near, 'end', translation(50, 0));
+      assert.deepEqual(pathData(), [
+        'M450 300L650 300L650 500L450 500Z',
+        arrow,
+      ]);
+      assert.deepEqual(endsOf(1), [
+        { x: 100, y: 400 },
+        { x: 442, y: 400 },
+      ]);
+    });
+
+    test('an arrow farther from the path, or inside it away from its sides, stays put', async function (assert) {
+      // Its tip 20 units off the box, so their 4-wide inks are 16 apart.
+      const far = 'M100 400L380 400M360 390L380 400L360 410';
+      // Its tip inside the box, away from its sides.
+      const inside = 'M100 450L450 450M430 440L450 450L430 460';
+      await setup(drawingOf(BOX, far, inside), 'Select');
+      await drag(path(0), [500, 300]);
+
+      await drag(path(0), [500, 300], [550, 300]);
+
+      assert.deepEqual(pathData().slice(1), [far, inside]);
+      assert.deepEqual(edits, [
+        ['update', 'p0', { d: 'M450 300L650 300L650 500L450 500Z' }],
+      ]);
+    });
+
+    test('an arrow erased in two follows, both pieces', async function (assert) {
+      const split = 'M100 400L200 400M250 400L400 400M380 390L400 400L380 410';
+      await setup(drawingOf(BOX, split), 'Select');
+      await drag(path(0), [500, 300]);
+
+      await drag(path(0), [500, 300], [500, 400]);
+
+      const arrow = followed(split, 'end', translation(0, 100));
+      assert.dom(path(1)).hasAttribute('d', arrow);
+      assert.strictEqual(parseShape(arrow).length, 3, 'still in two');
+      assert.deepEqual(endsOf(1), [
+        { x: 100, y: 400 },
+        { x: 400, y: 500 },
+      ]);
+    });
+
+    test('paths that are not arrows, or arrows that are no longer arrows, stay put', async function (assert) {
+      // A stroke of two lines, ending on the box, and an arrow whose head has
+      // lost a barb.
+      const stroke = 'M300 300L350 450L400 400';
+      const headless = 'M100 400L400 400M380 390L400 400';
+      await setup(drawingOf(BOX, stroke, headless), 'Select');
+      await drag(path(0), [500, 300]);
+
+      await drag(path(0), [500, 300], [550, 300]);
+
+      assert.deepEqual(pathData().slice(1), [stroke, headless]);
+      assert.strictEqual(edits.length, 1);
+    });
+
+    test('a run of nudges moves the arrow too, as one step', async function (assert) {
+      await setup(drawingOf(BOX, INTO), 'Select');
+      await drag(path(0), [500, 300]);
+
+      await pressShortcut('ArrowRight', {}, canvas());
+      await pressShortcut('ArrowDown', { shiftKey: true }, canvas());
+
+      assert
+        .dom(path(1))
+        .hasAttribute(
+          'd',
+          followed(
+            followed(INTO, 'end', translation(1, 0)),
+            'end',
+            translation(0, 10),
+          ),
+        );
+      assert.deepEqual(endsOf(1), [
+        { x: 100, y: 400 },
+        { x: 401, y: 410 },
+      ]);
+      assert.strictEqual(edits.length, 4, 'both, on each press');
+
+      edits = [];
+      await undoKey();
+      assert.deepEqual(pathData(), [BOX, INTO]);
+      assert.strictEqual(edits.length, 2);
+      assert.dom('[aria-label="Undo"]').isDisabled('one step');
+    });
+
+    test('once the arrow is nudged off the path, the path is nudged alone', async function (assert) {
+      await setup(drawingOf(BOX, INTO), 'Select');
+      await drag(path(0), [500, 300]);
+      await pressShortcut('ArrowRight', {}, canvas());
+
+      await drag(path(1), [200, 400]);
+      // Twice, so its tip is 20 off the box, out of reach.
+      await pressShortcut('ArrowLeft', { shiftKey: true }, canvas());
+      await pressShortcut('ArrowLeft', { shiftKey: true }, canvas());
+      await drag(path(0), [500, 300]);
+      await pressShortcut('ArrowLeft', {}, canvas());
+
+      assert.deepEqual(
+        edits.map((edit) => edit[1]),
+        ['p0', 'p1', 'p1', 'p1', 'p0'],
+        'the arrow alone, now it’s off the box, then the box alone',
+      );
+      await undoKey();
+      await undoKey();
+      await undoKey();
+      assert.deepEqual(pathData(), [BOX, INTO], 'three steps');
+    });
+
+    test('Escape puts the arrow back with the path', async function (assert) {
+      await setup(drawingOf(BOX, INTO), 'Select');
+      await drag(path(0), [500, 300]);
+
+      const p = await press(path(0), [500, 300]);
+      await p.move(550, 350);
+      assert.notStrictEqual(path(1).getAttribute('d'), INTO, 'following');
+      await pressKey(canvas(), 'Escape');
+      await p.up();
+
+      assert.deepEqual(pathData(), [BOX, INTO]);
+      assert.deepEqual(edits, []);
+
+      const q = await press(path(0), [500, 300]);
+      await pressKey(canvas(), 'Escape');
+      await q.up();
+      assert.deepEqual(pathData(), [BOX, INTO], 'before it was a drag');
+    });
+
+    test('an Alt-drag’s copy has nothing following it', async function (assert) {
+      await setup(drawingOf(BOX, INTO), 'Select');
+      await drag(path(0), [500, 300]);
+
+      await drag(path(0), { altKey: true }, [500, 300], [550, 350]);
+
+      assert.deepEqual(pathData().slice(0, 2), [BOX, INTO]);
+      assert.deepEqual(
+        edits.map(([kind]) => kind),
+        ['create'],
+      );
+    });
+
+    test('an arrow that would leave the range the API takes stays as it was', async function (assert) {
+      // Its tail bulges nearly as far as data may go, so stretching it by
+      // a tenth would take it past.
+      const bulging =
+        'M300 400C300 9500000 400 9500000 400 400M390 410L400 400L410 410';
+      await setup(drawingOf(BOX, bulging), 'Select');
+      await drag(path(0), [500, 300]);
+
+      await pressShortcut('ArrowRight', { shiftKey: true }, canvas());
+      assert.deepEqual(pathData(), [BOX, bulging], 'a nudge does nothing');
+      assert.deepEqual(edits, []);
+
+      await drag(path(0), [500, 300], [530, 300]);
+      assert
+        .dom(path(0))
+        .hasAttribute('d', 'M430 300L630 300L630 500L430 500Z');
+      assert.dom(path(1)).hasAttribute('d', bulging, 'a drag leaves it');
+      assert.strictEqual(edits.length, 1);
+    });
+
+    module('as an arrow is drawn', function () {
+      // A line 360 units, 180px, long, ending at (660, 400), heading right.
+      const TAIL = polyline([
+        [300, 400],
+        [660, 400],
+      ]);
+
+      // The tail with a head drawn at its end, in one stroke.
+      const ARROW = withHead(TAIL, 'retraced', 56);
+
+      /**
+       * @param x - where it is
+       * @returns a tall line there, 4 wide, as the arrows are
+       */
+      const side = (x: number) => `M${x} 200L${x} 600`;
+
+      /**
+       * @param px - how far apart two 4-wide inks are, on screen
+       * @returns how far apart their lines are, in drawing units,
+       *          to the hundredth
+       */
+      const apart = (px: number) =>
+        Math.round((px / pxPerUnit() + 4) * 100) / 100;
+
+      /**
+       * @returns the arrow, the path drawn last
+       */
+      const arrow = () => present(paths().at(-1), 'the arrow');
+
+      /**
+       * @returns the arrow's tip
+       */
+      function tip(): Point {
+        const d = arrow().getAttribute('d') ?? '';
+        return present(arrowParts(parseShape(d)), `${d} as an arrow`).tip;
+      }
+
+      test('an end within 12px of a path’s ink is placed on it, in the same step as the head', async function (assert) {
+        // 8px apart, at 0.5px a unit, beside the 4-wide inks.
+        await setup(drawingOf(side(660 + 16 + 4)), 'Marker');
+
+        await drag(...ARROW);
+
+        assert.strictEqual(tip().x, 680, 'on the line');
+        assert.true(Math.abs(tip().y - 400) <= 4, `beside the tip: ${tip().y}`);
+        const d = arrow().getAttribute('d') ?? '';
+        assert.true(D.test(d), d);
+        assert.deepEqual(
+          edits.map(([kind]) => kind),
+          ['create'],
+        );
+        assert.strictEqual((edits[0] as ['create', Path])[1].d, d);
+
+        await undoKey();
+        assert.false(
+          !!arrowParts(parseShape(arrow().getAttribute('d') ?? '')),
+          'one undo, and it’s the smoothed stroke',
+        );
+        await undoKey();
+        assert.strictEqual(paths().length, 1, 'two, and it’s gone');
+        assert.dom('[aria-label="Undo"]').isDisabled();
+      });
+
+      test('an end farther than 12px from a path’s ink is left where it was drawn', async function (assert) {
+        // 20px apart, at 0.5px a unit.
+        await setup(drawingOf(side(660 + 40 + 4)), 'Marker');
+
+        await drag(...ARROW);
+
+        assert.true(Math.abs(tip().x - 660) <= 4, `as drawn: ${tip().x}`);
+      });
+
+      test('it’s 12px on screen at any zoom', async function (assert) {
+        await setup([], 'Marker');
+        for (let notch = 0; notch < 4; notch++) {
+          await wheel([480, 400], { deltaY: -100 });
+        }
+        assert.true(pxPerUnit() > 1, 'zoomed in');
+        const near = 660 + apart(8);
+        const far = 660 + apart(20);
+        await setup(drawingOf(side(near)), 'Marker');
+        for (let notch = 0; notch < 4; notch++) {
+          await wheel([480, 400], { deltaY: -100 });
+        }
+
+        await drag(...ARROW);
+        assert.strictEqual(tip().x, near, 'within it');
+
+        await setup(drawingOf(side(far)), 'Marker');
+        for (let notch = 0; notch < 4; notch++) {
+          await wheel([480, 400], { deltaY: -100 });
+        }
+        await drag(...ARROW);
+        assert.true(Math.abs(tip().x - 660) <= 4, 'past it');
+      });
+
+      test('the start is placed too, and a placed arrow follows what it’s placed on', async function (assert) {
+        await setup(drawingOf(side(280), side(680)), 'Marker');
+
+        await drag(...ARROW);
+
+        const d = arrow().getAttribute('d') ?? '';
+        const parts = present(arrowParts(parseShape(d)), 'the arrow');
+        assert.strictEqual(parts.start.x, 280, 'its start');
+        assert.strictEqual(parts.tip.x, 680, 'its tip');
+
+        await click('[aria-label="Select"]');
+        await drag(path(1), [680, 300]);
+        await drag(path(1), [680, 300], [720, 300]);
+        const moved = present(
+          arrowParts(parseShape(arrow().getAttribute('d') ?? '')),
+          'the arrow, still',
+        );
+        assert.strictEqual(moved.start.x, 280, 'its start stays');
+        assert.strictEqual(moved.tip.x, 720, 'its tip follows');
+      });
+
+      test('a head joined to the stroke before is placed as well', async function (assert) {
+        await setup(drawingOf(side(680)), 'Marker');
+        await drag(...TAIL);
+
+        await drag(...separateHead([664, 404], [1, 0], 56));
+
+        assert.strictEqual(paths().length, 2, 'joined');
+        assert.strictEqual(tip().x, 680);
+        assert.deepEqual(
+          edits.map(([kind]) => kind),
+          ['create', 'update'],
+        );
+
+        await undoKey();
+        assert.strictEqual(paths().length, 3, 'the head’s stroke is back');
+        await undoKey();
+        await undoKey();
+        assert.dom('[aria-label="Undo"]').isDisabled('in three steps');
+      });
     });
   });
 });

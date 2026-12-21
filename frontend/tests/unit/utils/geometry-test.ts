@@ -1,18 +1,23 @@
 import { module, test } from 'qunit';
+import { present } from 'whiteboard-frontend/tests/helpers';
 import {
+  angleOf,
   applyMatrix,
   boundsOfPoints,
   centroid,
   distanceToPolyline,
   distanceToSegment,
   inflateRect,
+  MIN_CHORD,
   multiplyMatrices,
+  nearestOnSegment,
   pointsOf,
   rectFromPoints,
   rectsIntersect,
   rotationAbout,
   scalingAbout,
   segmentIntersectsRect,
+  similarityBetween,
   translation,
   unionRects,
   type AffineMatrix,
@@ -168,6 +173,18 @@ module('Unit | Utility | geometry', function () {
     });
   });
 
+  module('nearestOnSegment', function () {
+    const a = { x: 0, y: 0 };
+    const b = { x: 10, y: 0 };
+
+    test('it finds the point along the segment, or its nearer end', function (assert) {
+      assert.deepEqual(nearestOnSegment({ x: 5, y: 3 }, a, b), { x: 5, y: 0 });
+      assert.deepEqual(nearestOnSegment({ x: -3, y: 4 }, a, b), a);
+      assert.deepEqual(nearestOnSegment({ x: 13, y: -4 }, a, b), b);
+      assert.deepEqual(nearestOnSegment({ x: 3, y: 4 }, a, a), a, 'a point');
+    });
+  });
+
   module('distanceToPolyline', function () {
     test('it measures to the nearest of its segments', function (assert) {
       const line = [
@@ -265,6 +282,87 @@ module('Unit | Utility | geometry', function () {
 
       const mirror = scalingAbout(origin, 0, -1, 1);
       assert.deepEqual(mapped(mirror, 15, 25), { x: 5, y: 25 }, 'mirrored');
+    });
+
+    test('similarityBetween takes one chord to another, turning and scaling it uniformly', function (assert) {
+      const turn = present(
+        similarityBetween(
+          { x: 10, y: 20 },
+          { x: 20, y: 20 },
+          { x: 0, y: 0 },
+          { x: 0, y: 20 },
+        ),
+        'the similarity',
+      );
+
+      assert.deepEqual(mapped(turn, 10, 20), { x: 0, y: 0 }, 'start to start');
+      assert.deepEqual(mapped(turn, 20, 20), { x: 0, y: 20 }, 'end to end');
+      assert.deepEqual(
+        mapped(turn, 10, 30),
+        { x: -20, y: 0 },
+        'turned 90° clockwise and doubled, not mirrored',
+      );
+      assert.strictEqual(angleOf(turn), Math.PI / 2);
+    });
+
+    test('similarityBetween gives back a move, turn or uniform scale that maps the chord', function (assert) {
+      const [a0, a1] = [
+        { x: 3, y: -4 },
+        { x: 40, y: 17 },
+      ];
+      const matrix = multiplyMatrices(
+        translation(5, 6),
+        multiplyMatrices(
+          rotationAbout({ x: 1, y: 2 }, 0.7),
+          scalingAbout({ x: 0, y: 0 }, 0, 1.5, 1.5),
+        ),
+      );
+      const found = present(
+        similarityBetween(
+          a0,
+          a1,
+          applyMatrix(matrix, a0),
+          applyMatrix(matrix, a1),
+        ),
+        'the similarity',
+      );
+
+      for (const key of ['a', 'b', 'c', 'd', 'e', 'f'] as const) {
+        assert.true(Math.abs(found[key] - matrix[key]) < 1e-9, key);
+      }
+      assert.true(Math.abs(angleOf(found) - 0.7) < 1e-12, 'its turn');
+    });
+
+    test('similarityBetween is exactly the identity for a chord that stays put', function (assert) {
+      const a0 = { x: 0.1, y: 0.7 };
+      const a1 = { x: 123.45, y: -6.78 };
+
+      assert.deepEqual(similarityBetween(a0, a1, a0, a1), {
+        a: 1,
+        b: 0,
+        c: -0,
+        d: 1,
+        e: 0,
+        f: 0,
+      });
+    });
+
+    test('similarityBetween needs a chord with a direction', function (assert) {
+      const a0 = { x: 5, y: 5 };
+      const b = { x: 9, y: 9 };
+
+      assert.strictEqual(similarityBetween(a0, a0, b, b), undefined);
+      const origin = { x: 0, y: 0 };
+      assert.strictEqual(
+        similarityBetween(origin, { x: MIN_CHORD / 2, y: 0 }, b, b),
+        undefined,
+        'shorter than a hundredth',
+      );
+      assert.notStrictEqual(
+        similarityBetween(origin, { x: MIN_CHORD, y: 0 }, b, b),
+        undefined,
+        'a hundredth',
+      );
     });
   });
 

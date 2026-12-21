@@ -1,7 +1,9 @@
+import { assert } from '@ember/debug';
 import {
   applyMatrix,
   boundsOfPoints,
   distanceToSegment,
+  nearestOnSegment,
   rectsIntersect,
   segmentIntersectsRect,
   type AffineMatrix,
@@ -213,6 +215,128 @@ export function shapeIntersectsRect(
         : segmentIntersectsRect(start, end, rect),
     )
   );
+}
+
+/**
+ * A point on a shape, and how far it is from where it was looked for from.
+ */
+export interface Nearest {
+  point: Point;
+  distance: number;
+}
+
+/**
+ * @param point - where it's looked for from
+ * @param candidate - a point
+ * @returns the candidate, and how far it is
+ */
+function measured(point: Point, candidate: Point): Nearest {
+  return {
+    point: candidate,
+    distance: Math.hypot(point.x - candidate.x, point.y - candidate.y),
+  };
+}
+
+/**
+ * Halves a cubic as `cubicIntersectsRect` does, but toward a point:  a half
+ * whose start, handles and end are all farther than the nearest yet can't
+ * hold anything nearer, so it's dropped, and the nearer half is looked at
+ * first, so the other is mostly dropped.  A half within `tolerance` of its
+ * chord is measured as that chord.
+ *
+ * @param point - where it's looked for from
+ * @param start - the curve's start
+ * @param controls - its handles
+ * @param end - its end
+ * @param best - the nearest yet
+ * @param tolerance - how far off the curve the answer may be, above zero
+ * @param halvings - how many times it's been halved already
+ * @returns the nearer of `best` and the curve's nearest point
+ */
+function nearestOnCubic(
+  point: Point,
+  start: Point,
+  controls: [Point, Point],
+  end: Point,
+  best: Nearest,
+  tolerance: number,
+  halvings = 0,
+): Nearest {
+  const hull = boundsOfPoints([start, ...controls, end]);
+  const dx = Math.max(hull.x - point.x, 0, point.x - hull.x - hull.width);
+  const dy = Math.max(hull.y - point.y, 0, point.y - hull.y - hull.height);
+  if (Math.hypot(dx, dy) >= best.distance) return best;
+  const flat = controls.every(
+    (control) => distanceToSegment(control, start, end) <= tolerance,
+  );
+  if (flat || halvings >= MAX_HALVINGS) {
+    const found = measured(point, nearestOnSegment(point, start, end));
+    return found.distance < best.distance ? found : best;
+  }
+  const halves = halveCubic(start, controls, end);
+  /**
+   * @param half - one half, as `halveCubic` gives it
+   * @returns how far its middle is, to look at the nearer half first
+   */
+  const away = (half: (typeof halves)[number]) =>
+    measured(point, midpoint(half[0], half[2])).distance;
+  halves.sort((a, b) => away(a) - away(b));
+  return halves.reduce(
+    (nearest, half) =>
+      nearestOnCubic(point, ...half, nearest, tolerance, halvings + 1),
+    best,
+  );
+}
+
+/**
+ * The shape's point nearest a point, on its line, not its ink, so stroke
+ * width is left out, as with `pathBounds`, and its inside doesn't count.
+ * Lines are exact; curves are to within `tolerance` (see `nearestOnCubic`).
+ * Every anchor counts, so a lone move, which may be a dot, does too.
+ *
+ * @param point - where it's looked for from, in the shape's coordinates
+ * @param shape - with at least one anchor
+ * @param tolerance - how far off a curve the answer may be, above zero
+ * @returns the nearest point, and how far it is
+ */
+export function nearestOnShape(
+  point: Point,
+  shape: Shape,
+  tolerance: number,
+): Nearest {
+  const anchors = allNodes(shape).map((node) => measured(point, node.point));
+  const [first, ...rest] = anchors;
+  assert('A shape has an anchor', first);
+  let best = rest.reduce(
+    (nearest, anchor) =>
+      anchor.distance < nearest.distance ? anchor : nearest,
+    first,
+  );
+  for (const { start, controls, end } of segments(shape)) {
+    if (controls) {
+      best = nearestOnCubic(point, start, controls, end, best, tolerance);
+    } else {
+      const found = measured(point, nearestOnSegment(point, start, end));
+      if (found.distance < best.distance) best = found;
+    }
+  }
+  return best;
+}
+
+/**
+ * See `nearestOnShape`.
+ *
+ * @param point - where it's measured from, in the shape's coordinates
+ * @param shape - with at least one anchor
+ * @param tolerance - how far off a curve the answer may be, above zero
+ * @returns how far the shape's line is from it
+ */
+export function distanceToShape(
+  point: Point,
+  shape: Shape,
+  tolerance: number,
+): number {
+  return nearestOnShape(point, shape, tolerance).distance;
 }
 
 /**

@@ -19,6 +19,10 @@ view, edit and delete it.
   symmetrical one that lines up with the end of the line. Draw it in one
   stroke, line then head, or draw the line, then the head on its own at
   either end. The line stays as you drew it.
+- Arrows stick to what they point at. Draw an arrow up to a stroke, and its
+  end is placed on it; move, scale, rotate or nudge a stroke an arrow ends
+  on or close to, and the arrow follows, keeping its curve, with its head
+  turned to match. Others see it follow as you drag.
 - Rub out strokes with the eraser. It erases only what it passes over, so it
   can cut a stroke in two; a stroke erased completely is deleted.
 - Pan around the board by dragging with the hand tool, by dragging with any

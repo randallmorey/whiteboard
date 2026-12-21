@@ -49,6 +49,16 @@ import {
   reversed,
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/recognize-arrow';
 import {
+  SNAP_PX,
+  arrowParts,
+  attachedEnds,
+  followArrow,
+  snapArrow,
+  type ArrowParts,
+  type Ends,
+  type Target,
+} from 'whiteboard-frontend/components/whiteboard-editor/utils/sticky-arrows';
+import {
   applyMatrix,
   distanceToSegment,
   inflateRect,
@@ -477,11 +487,13 @@ interface PathChange {
 /**
  * One edit, as undo and redo take it:  every path it changed, bottom to top,
  * and for a move, scale or rotate, the bounding box's angle before and after,
- * so the box turns back and forth with its paths.
+ * so the box turns back and forth with its paths, and the arrows that
+ * followed them (see `FollowItem`), which the box doesn't frame.
  */
 interface HistoryStep {
   changes: PathChange[];
   angles?: { before: number; after: number };
+  followers?: readonly string[];
 }
 
 /**
@@ -524,6 +536,25 @@ interface TransformItem {
 }
 
 /**
+ * An arrow attached to what a move, scale or rotate moves (see `followArrow`),
+ * which follows it, though it isn't selected.  `parts` and `start` are as it
+ * was at the start, as for a `TransformItem`, and so is `original`, for undo.
+ */
+interface FollowItem {
+  path: SVGPathElement;
+  parts: ArrowParts;
+  ends: Ends;
+  start: string;
+  original: string;
+}
+
+/**
+ * Data that may be an arrow's (see `arrowParts`):  its last subpath is a move
+ * and two lines.  Tested before a path is parsed, so most paths never are.
+ */
+const ARROW_DATA = /M[^A-Z]+L[^A-Z]+L[^A-Z]+$/;
+
+/**
  * A path's shape and bounds, for testing it against a marquee.
  */
 interface MarqueeGeometry {
@@ -563,6 +594,11 @@ interface TransformBase {
    * Its paths, once reported live (see `reportTransform`).
    */
   live?: LiveEditPaths;
+  /**
+   * The arrows that follow its paths, found once it's a drag
+   * (see `findFollowers`).
+   */
+  followers?: FollowItem[];
 }
 
 /**
@@ -623,6 +659,11 @@ interface MoveDrag {
    * Its paths, once reported live (see `reportTransform`).
    */
   live?: LiveEditPaths;
+  /**
+   * The arrows that follow its paths, found once it's a drag
+   * (see `findFollowers`):  none for copies, which nothing is attached to.
+   */
+  followers?: FollowItem[];
 }
 
 /**
@@ -677,6 +718,14 @@ function isPreviewed(path: SVGPathElement): boolean {
 
 /**
  * @param path - a drawn path
+ * @returns its stroke's width, in drawing units
+ */
+function widthOf(path: SVGPathElement): number {
+  return Number(path.getAttribute('stroke-width'));
+}
+
+/**
+ * @param path - a drawn path
  * @returns it, for the eraser, nothing erased yet
  */
 function eraseItem(path: SVGPathElement): EraseItem {
@@ -686,7 +735,7 @@ function eraseItem(path: SVGPathElement): EraseItem {
     path,
     original,
     shape,
-    width: Number(path.getAttribute('stroke-width')),
+    width: widthOf(path),
     bounds: pathBounds(shape),
     erased: false,
   };
@@ -1138,10 +1187,27 @@ function transform(items: TransformItem[], matrix: AffineMatrix): Selection[] {
 }
 
 /**
- * @param items - the dragged paths
+ * Maps each arrow as what it's attached to is mapped (see `followArrow`),
+ * and redraws it.  One that would leave the API's range (see `isPathData`)
+ * stays as it was.
+ *
+ * @param followers - the arrows following the dragged paths
+ * @param matrix - in drawing coordinates
+ */
+function follow(followers: readonly FollowItem[], matrix: AffineMatrix): void {
+  for (const { path, parts, ends, original } of followers) {
+    const d = formatShape(followArrow(parts, ends, matrix));
+    path.setAttribute('d', isPathData(d) ? d : original);
+  }
+}
+
+/**
+ * @param items - the dragged paths, or the arrows following them
  * @returns those that aren't where they started
  */
-function movedItems(items: TransformItem[]): TransformItem[] {
+function movedItems<T extends { path: SVGPathElement; start: string }>(
+  items: readonly T[],
+): T[] {
   return items.filter(
     ({ path, start }) => formatShape(parseShape(dataOf(path))) !== start,
   );
@@ -1301,9 +1367,10 @@ interface Signature {
      */
     previews?: readonly StrokePreview[];
     /**
-     * Called as a move, scale or rotate moves its paths, with them, the same
-     * object throughout the gesture, and the transform from their data as
-     * it started.  An Alt-drag's are its copies' (see `LiveEditPaths`).
+     * Called as a move, scale or rotate moves its paths, with them and
+     * the arrows that follow them, the same object throughout the gesture,
+     * and the transform from their data as it started.  An Alt-drag's are its
+     * copies' (see `LiveEditPaths`).
      */
     onLiveTransform?: (paths: LiveEditPaths, matrix: AffineMatrix) => void;
     /**
@@ -1404,6 +1471,18 @@ interface Signature {
  * a corner, in 45° steps with Shift.  The box turns with its paths until
  * the selection changes, and its angle is never saved.  Both rewrite path
  * data (see `mapNodes`), leaving stroke widths alone.
+ *
+ * Arrows stick to what they point from and to:  an arrow (see `arrowParts`)
+ * whose end's ink is close to a path's follows it as it's moved, scaled,
+ * rotated or nudged, that end staying on it, the other staying put,
+ * and the head turning to the tail's new end, the tail's hand-drawn curve
+ * kept (see `followArrow`).  Nothing is stored of it:  which paths it's
+ * attached to is read from the drawing as the gesture starts
+ * (see `findFollowers`).  An arrow moved itself, even by its group,
+ * moves whole, as before, and an Alt-drag's copies have nothing attached.
+ * The path and its arrows are one step of the history, so one undo takes
+ * back both.  As an arrow is drawn, its ends are placed on the paths they're
+ * drawn up to (see `placeEnds`), so it's attached to what it was meant to be.
  *
  * Copy, cut and paste use the system clipboard (see `clipboard`), so paths
  * paste between boards.  Copies are this app's own SVG (see `copy`),
@@ -2241,13 +2320,13 @@ export default class WhiteboardEditor extends Component<Signature> {
    * Puts back what the drag did, reporting nothing, as nothing is reported
    * until a drag ends:  a stroke is taken off, a pan goes back to its view,
    * erased paths, even those erased whole, go back to their data, byte for
-   * byte, and moved, scaled or rotated paths go back to their data, byte for
-   * byte, and the box to its angle, an Alt-drag's copies are taken off,
-   * reselecting the originals, and a marquee's selection goes back to
-   * its base.  What the press itself did stays, as with a click:  a path
-   * grabbed stays selected, and a marquee started without Shift
-   * has deselected.  The pointer may still be down; the rest of its drag does
-   * nothing, as with no gesture (see `onDragMove`).
+   * byte, and moved, scaled or rotated paths, and the arrows that followed
+   * them, go back to their data, byte for byte, and the box to its angle,
+   * an Alt-drag's copies are taken off, reselecting the originals,
+   * and a marquee's selection goes back to its base.  What the press itself
+   * did stays, as with a click:  a path grabbed stays selected, and a marquee
+   * started without Shift has deselected.  The pointer may still be down;
+   * the rest of its drag does nothing, as with no gesture (see `onDragMove`).
    */
   private cancelGesture(): void {
     const gesture = this.gesture;
@@ -2279,7 +2358,10 @@ export default class WhiteboardEditor extends Component<Signature> {
       this.boxAngle = angle;
     } else {
       this.args.onLiveEditEnd?.(true);
-      for (const { path, original } of gesture.items) {
+      for (const { path, original } of [
+        ...gesture.items,
+        ...(gesture.followers ?? []),
+      ]) {
         path.setAttribute('d', original);
       }
       this.selections = gesture.items.map(({ path }) => selectPath(path));
@@ -2611,24 +2693,37 @@ export default class WhiteboardEditor extends Component<Signature> {
   /**
    * Moves the selection by whole drawing units (see `NUDGE`), reporting each
    * path's data at once, as there's no end to wait for, as a drag has.
-   * Nudges in a row of the same paths are one step of the history, as a drag
-   * is however far it goes:  each extends the last, until any other edit,
+   * The arrows attached to it follow, as they do a move (see `findFollowers`),
+   * found afresh on each press.  Nudges in a row of the same paths,
+   * with the same arrows following, are one step of the history, as a drag is
+   * however far it goes:  each extends the last, until any other edit,
    * undo or redo, or another selection, ends the run (see `nudged`).  A nudge
-   * that would take a path out of the API's range (see `isPathData`)
-   * does nothing.  The box keeps its angle, as a move's does.
+   * that would take a path or an arrow out of the API's range
+   * (see `isPathData`) does nothing.  The box keeps its angle,
+   * as a move's does.
    *
    * @param by - how far, in drawing units
    */
   private nudge(by: Point): void {
     const matrix = translation(by.x, by.y);
-    const items = transformItems(this.selections)
-      .map((item) => ({
-        ...item,
-        d: formatShape(mapNodes(item.shape, matrix)),
-      }))
-      .sort((a, b) => byDrawingOrder(a.path, b.path));
-    if (!items.every(({ d }) => isPathData(d))) return;
-    const changes = items.map(({ path, d, original }) => {
+    const items = transformItems(this.selections).sort((a, b) =>
+      byDrawingOrder(a.path, b.path),
+    );
+    const followers = this.findFollowers(items);
+    const moves = [
+      ...items.map(({ path, shape, original }) => ({
+        path,
+        original,
+        d: formatShape(mapNodes(shape, matrix)),
+      })),
+      ...followers.map(({ path, parts, ends, original }) => ({
+        path,
+        original,
+        d: formatShape(followArrow(parts, ends, matrix)),
+      })),
+    ].sort((a, b) => byDrawingOrder(a.path, b.path));
+    if (!moves.every(({ d }) => isPathData(d))) return;
+    const changes = moves.map(({ path, d, original }) => {
       path.setAttribute('d', d);
       const after = pathOf(path);
       this.args.onUpdate(after.id, { d });
@@ -2655,7 +2750,11 @@ export default class WhiteboardEditor extends Component<Signature> {
       this.done = [...this.done.slice(0, -1), extended];
       this.nudged = extended;
     } else {
-      this.record(changes, { before: this.boxAngle, after: this.boxAngle });
+      this.record(
+        changes,
+        { before: this.boxAngle, after: this.boxAngle },
+        followers.map(({ path }) => idOf(path)),
+      );
       this.nudged = this.done.at(-1);
     }
   }
@@ -2758,10 +2857,18 @@ export default class WhiteboardEditor extends Component<Signature> {
    *
    * @param changes - the paths it changed; none, and it isn't an edit
    * @param angles - the box's angle before and after, for a transform
+   * @param followers - the arrows among `changes` that followed
+   *                    a transform's paths
    */
-  private record(changes: PathChange[], angles?: HistoryStep['angles']): void {
+  private record(
+    changes: PathChange[],
+    angles?: HistoryStep['angles'],
+    followers?: readonly string[],
+  ): void {
     if (changes.length === 0) return;
-    this.done = [...this.done, { changes, angles }].slice(-HISTORY_DEPTH);
+    this.done = [...this.done, { changes, angles, followers }].slice(
+      -HISTORY_DEPTH,
+    );
     this.undone = [];
     this.renderEdits();
   }
@@ -2797,7 +2904,11 @@ export default class WhiteboardEditor extends Component<Signature> {
       .filter(({ path }) => path.isConnected)
       .map(({ path }) => selectPath(path));
     this.selections = selections;
-    const ids = new Set(step.changes.map(({ id }) => id));
+    // The arrows that followed are no part of what the box framed.
+    const followed = new Set(step.followers);
+    const ids = new Set(
+      step.changes.map(({ id }) => id).filter((id) => !followed.has(id)),
+    );
     const sameItems =
       selections.length === ids.size &&
       selections.every(({ path }) => ids.has(idOf(path)));
@@ -2865,45 +2976,102 @@ export default class WhiteboardEditor extends Component<Signature> {
   }
 
   /**
-   * Reports where a move, scale or rotate has taken its paths, naming them
-   * once for the whole gesture.
+   * Reports where a move, scale or rotate has taken its paths, naming them,
+   * and the arrows that follow them, once for the whole gesture.
    *
    * @param gesture - the move, scale or rotate
    * @param matrix - from its paths' data as it started
+   * @param followers - the arrows that follow its paths
    */
   private reportTransform(
     gesture: MoveDrag | ScaleDrag | RotateDrag,
     matrix: AffineMatrix,
+    followers: readonly FollowItem[],
   ): void {
     const report = this.args.onLiveTransform;
     if (!report) return;
-    const ids = gesture.items.map(({ path }) => idOf(path));
-    gesture.live ??=
-      gesture.tool === 'move' && gesture.originals
-        ? { ids: gesture.originals.map(idOf), copies: ids }
-        : { ids, copies: [] };
+    if (!gesture.live) {
+      const ids = gesture.items.map(({ path }) => idOf(path));
+      const follows = followers.map(({ path, ends }) => ({
+        id: idOf(path),
+        ends,
+      }));
+      gesture.live =
+        gesture.tool === 'move' && gesture.originals
+          ? { ids: gesture.originals.map(idOf), copies: ids, follows }
+          : { ids, copies: [], follows };
+    }
     report(gesture.live, matrix);
   }
 
   /**
    * Others' edits never show over this tab's own:  the paths it's moving,
-   * scaling or rotating, or that its eraser may reach (those not hidden for
-   * others' edits as it started).  An Alt-drag's originals stay put,
-   * so they're not its own.
+   * scaling or rotating, and the arrows following them, or that its eraser
+   * may reach (those not hidden for others' edits as it started).
+   * An Alt-drag's originals stay put, so they're not its own.
    *
    * @returns the paths this tab's gesture is changing
    */
   private ownPaths(): Set<SVGPathElement> {
     const gesture = this.gesture;
+    if (gesture?.tool === 'eraser') {
+      return new Set(gesture.items.map(({ path }) => path));
+    }
     if (
       gesture?.tool === 'move' ||
       gesture?.tool === 'scale' ||
-      gesture?.tool === 'rotate' ||
-      gesture?.tool === 'eraser'
+      gesture?.tool === 'rotate'
     ) {
-      return new Set(gesture.items.map(({ path }) => path));
+      return new Set(
+        [...gesture.items, ...(gesture.followers ?? [])].map(
+          ({ path }) => path,
+        ),
+      );
     }
     return new Set();
+  }
+
+  /**
+   * Finds the arrows that follow a move, scale or rotate, or a nudge:
+   * every drawn arrow (see `arrowParts`) with an end attached to any of
+   * the paths it moves (see `attachedEnds`), but those it moves itself,
+   * which move whole, as an arrow selected with a box does.  Paths hidden for
+   * others' edits (see `renderEdits`) are neither arrows that follow nor what
+   * they follow, as they're not seen here, and an arrow that follows has
+   * nothing following it in turn.  Only data that may be an arrow's is parsed
+   * (see `ARROW_DATA`), so this costs little more than reading every
+   * path's data.
+   *
+   * @param items - the paths it moves, as they were at the start
+   * @returns the arrows, as they were at the start, bottom to top
+   */
+  private findFollowers(items: readonly TransformItem[]): FollowItem[] {
+    const moving = new Set(items.map(({ path }) => path));
+    const targets: Target[] = items
+      .filter(({ path }) => !isPreviewed(path))
+      .map(({ path, shape }) => ({
+        shape,
+        width: widthOf(path),
+        bounds: pathBounds(shape),
+      }));
+    const followers: FollowItem[] = [];
+    for (const path of this.drawing.querySelectorAll('path')) {
+      const original = dataOf(path);
+      if (moving.has(path) || isPreviewed(path)) continue;
+      if (!ARROW_DATA.test(original)) continue;
+      const shape = parseShape(original);
+      const parts = arrowParts(shape);
+      const ends = parts && attachedEnds(parts, widthOf(path), targets);
+      if (!parts || !ends) continue;
+      followers.push({
+        path,
+        parts,
+        ends,
+        start: formatShape(shape),
+        original,
+      });
+    }
+    return followers;
   }
 
   /**
@@ -2925,8 +3093,11 @@ export default class WhiteboardEditor extends Component<Signature> {
    * but still exported as stored), and drawn in the edit layer as they
    * change it.  A transform maps each path's data as it's drawn here;
    * an Alt-drag's copies are drawn by their new IDs, their originals left be.
-   * An erase is replayed over the drawn paths (see `replayErase`), so it cuts
-   * what it cuts for its sender.  A path drawn as stored since
+   * The arrows that follow a transform's paths are drawn as they follow
+   * (see `followArrow`), from their data as it's drawn here, unless they're
+   * among its paths, or are no longer arrows (see `arrowParts`).  An erase is
+   * replayed over the drawn paths (see `replayErase`), so it cuts what it
+   * cuts for its sender.  A path drawn as stored since
    * (see `EditPreview.landed`), or one this tab's gesture is changing
    * (see `ownPaths`), shows as it is here; a copy already drawn isn't
    * drawn again.  Where two edits change one path, the later shows.
@@ -2948,7 +3119,7 @@ export default class WhiteboardEditor extends Component<Signature> {
       keys.add(edit.key);
       const { landed } = edit;
       if (edit.kind === 'transform') {
-        const { copies, ids, matrix } = edit;
+        const { copies, follows, ids, matrix } = edit;
         ids.forEach((id, index) => {
           const path = drawn.get(id);
           if (!path || own.has(path)) return;
@@ -2959,6 +3130,17 @@ export default class WhiteboardEditor extends Component<Signature> {
           shown.set(previewId, { ...pathWith(path, d), id: previewId });
           if (!copy) hidden.add(path);
         });
+        for (const { id, ends } of follows) {
+          const path = drawn.get(id);
+          if (!path || own.has(path) || landed.has(id) || ids.includes(id)) {
+            continue;
+          }
+          const parts = arrowParts(this.shapeOf(path));
+          if (!parts) continue;
+          const d = formatShape(followArrow(parts, ends, matrix));
+          shown.set(id, pathWith(path, d));
+          hidden.add(path);
+        }
         continue;
       }
       for (const { path, shape } of this.replayErase(edit, drawn)) {
@@ -3302,8 +3484,10 @@ export default class WhiteboardEditor extends Component<Signature> {
     );
     gesture.last = { clientX: at.clientX, clientY: at.clientY };
     const matrix = scaleMatrix(box, corner, kx, ky);
+    gesture.followers ??= this.findFollowers(items);
     this.selections = transform(items, matrix);
-    this.reportTransform(gesture, matrix);
+    follow(gesture.followers, matrix);
+    this.reportTransform(gesture, matrix, gesture.followers);
     this.dragCursor = {
       kind: 'scale',
       angle: cursorAngle(box, corner, kx, ky),
@@ -3329,8 +3513,10 @@ export default class WhiteboardEditor extends Component<Signature> {
       gesture.theta;
     const theta = snap ? snapAngle(gesture.theta) : gesture.theta;
     const matrix = rotationAbout(box.center, theta);
+    gesture.followers ??= this.findFollowers(items);
     this.selections = transform(items, matrix);
-    this.reportTransform(gesture, matrix);
+    follow(gesture.followers, matrix);
+    this.reportTransform(gesture, matrix, gesture.followers);
     this.boxAngle = normalizeAngle(box.angle + theta);
     this.dragCursor = {
       kind: 'rotate',
@@ -3743,10 +3929,12 @@ export default class WhiteboardEditor extends Component<Signature> {
     } else if (gesture.tool === 'move') {
       if (gesture.copy && !gesture.originals) this.startCopies(gesture);
       const { inverse, items, origin } = gesture;
+      gesture.followers ??= gesture.copy ? [] : this.findFollowers(items);
       const point = toDrawing(event, inverse);
       const matrix = translation(point.x - origin.x, point.y - origin.y);
       this.selections = transform(items, matrix);
-      this.reportTransform(gesture, matrix);
+      follow(gesture.followers, matrix);
+      this.reportTransform(gesture, matrix, gesture.followers);
     } else if (gesture.tool === 'scale') {
       this.scaleTo(gesture, event, event.shiftKey);
     } else if (gesture.tool === 'rotate') {
@@ -3812,7 +4000,8 @@ export default class WhiteboardEditor extends Component<Signature> {
 
   /**
    * Reports only real changes:  a smoothed marker stroke, an erase that
-   * erased something, or a move, scale or rotate that moved something.
+   * erased something, or a move, scale or rotate that moved something,
+   * with the arrows that followed it, all one step of the history.
    * Clicks, marquees and pans only change the view.  However the drag ends,
    * even by choosing a tool or deleting, what it showed is kept.
    */
@@ -3831,16 +4020,21 @@ export default class WhiteboardEditor extends Component<Signature> {
       this.endCopies(gesture, gesture.originals);
     } else if (gesture.tool !== 'pan') {
       const moved = movedItems(gesture.items);
-      this.args.onLiveEditEnd?.(moved.length === 0);
+      // One taken off meanwhile, as by a change made elsewhere, isn't written.
+      const followed = movedItems(gesture.followers ?? []).filter(
+        ({ path }) => path.isConnected,
+      );
+      const changed = [...moved, ...followed];
+      this.args.onLiveEditEnd?.(changed.length === 0);
       // A turn back to the start undoes the pointer's drift, too.
       if (gesture.tool === 'rotate' && moved.length === 0) {
         this.boxAngle = gesture.box.angle;
       }
-      for (const { path } of moved) {
+      for (const { path } of changed) {
         this.args.onUpdate(idOf(path), { d: dataOf(path) });
       }
       this.record(
-        moved
+        changed
           .map(({ path, original }) => {
             const after = pathOf(path);
             return {
@@ -3859,6 +4053,7 @@ export default class WhiteboardEditor extends Component<Signature> {
           before: 'box' in gesture ? gesture.box.angle : this.boxAngle,
           after: this.boxAngle,
         },
+        followed.map(({ path }) => idOf(path)),
       );
     }
     // Others' edits of its paths show again.
@@ -3877,6 +4072,8 @@ export default class WhiteboardEditor extends Component<Signature> {
    * (see `joinHead`).  Undo and redo report each step as any other
    * (see `replay`).  It's recognized on screen, as it's smoothed, so it works
    * alike at any zoom, and the result is mapped back into the drawing.
+   * An arrow's ends are then placed on what they're drawn up to
+   * (see `placeEnds`), in the same step as its head.
    *
    * @param gesture - the marker stroke
    */
@@ -3906,9 +4103,14 @@ export default class WhiteboardEditor extends Component<Signature> {
       return;
     }
     const outline = shape ? outlineOf(shape) : arrow;
-    const created = outline
-      ? { ...drawn, d: formatShape(mapNodes(outline, screen.inverse())) }
-      : smoothed;
+    let created = smoothed;
+    if (outline) {
+      const d = formatShape(mapNodes(outline, screen.inverse()));
+      created = {
+        ...drawn,
+        d: arrow ? this.placeEnds(d, drawn.strokeWidth, [drawn.id], scale) : d,
+      };
+    }
     path.setAttribute('d', created.d);
     this.countPaths();
     this.args.onLiveStrokeEnd?.(created.id, false);
@@ -3922,6 +4124,37 @@ export default class WhiteboardEditor extends Component<Signature> {
       assert('The stroke is recorded', step);
       this.strokeStep = { step, stroke: smoothed };
     }
+  }
+
+  /**
+   * Places a just recognized arrow's ends on the paths they're drawn up to,
+   * within `SNAP_PX` on screen (see `snapArrow`), so they're attached and
+   * follow those paths from then on (see `findFollowers`).  Any drawn path
+   * counts, but the arrow's own strokes and those hidden for others' edits,
+   * which aren't seen here.
+   *
+   * @param d - the arrow's data, as it would be stored
+   * @param width - its stroke's width
+   * @param own - the IDs of the strokes it's drawn from, which it
+   *              isn't placed on
+   * @param scale - screen px per drawing unit
+   * @returns its data, its ends placed
+   */
+  private placeEnds(
+    d: string,
+    width: number,
+    own: readonly string[],
+    scale: number,
+  ): string {
+    const targets: Target[] = [...this.drawing.querySelectorAll('path')]
+      .filter((path) => !own.includes(idOf(path)) && !isPreviewed(path))
+      .map((path) => {
+        const shape = this.shapeOf(path);
+        return { shape, width: widthOf(path), bounds: pathBounds(shape) };
+      });
+    return formatShape(
+      snapArrow(parseShape(d), width, targets, SNAP_PX / scale),
+    );
   }
 
   /**
@@ -3944,10 +4177,11 @@ export default class WhiteboardEditor extends Component<Signature> {
    * (see `attachHead`):  that stroke keeps its data, reversed if the head's
    * at its start, and gains a clean head, and the head's own stroke is
    * dropped, its live stroke ended cancelled, so others drop it too.
-   * It's two steps of the history, as a shape is:  the head's smoothed stroke,
-   * then the join, which changes the tail and takes the head away at once.
-   * So one undo puts the tail back and the head's stroke with it,
-   * and a second takes that away.
+   * Its ends are placed on what they're drawn up to, as a one-stroke arrow's
+   * are (see `placeEnds`).  It's two steps of the history, as a shape is:
+   * the head's smoothed stroke, then the join, which changes the tail and
+   * takes the head away at once.  So one undo puts the tail back and
+   * the head's stroke with it, and a second takes that away.
    *
    * @param gesture - the head's marker stroke
    * @param smoothed - the head's stroke, smoothed
@@ -3977,10 +4211,15 @@ export default class WhiteboardEditor extends Component<Signature> {
     if (!joined) return false;
     const after: Path = {
       ...tail,
-      d: formatShape([
-        joined.atStart ? reversed(line) : line,
-        ...mapNodes([joined.head], screen.inverse()),
-      ]),
+      d: this.placeEnds(
+        formatShape([
+          joined.atStart ? reversed(line) : line,
+          ...mapNodes([joined.head], screen.inverse()),
+        ]),
+        tail.strokeWidth,
+        [tail.id, drawn.id],
+        screen.a,
+      ),
     };
     gesture.path.remove();
     this.countPaths();

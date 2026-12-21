@@ -99,15 +99,15 @@ export function inflateRect(rect: Rect, by: number): Rect {
 }
 
 /**
- * Measures to the segment, not its line, so a point past an end isn't near it,
+ * On the segment, not its line, so a point past an end is nearest that end,
  * and a zero-length segment (a closed stroke's chord) still works.
  *
  * @param point - the point
  * @param a - the segment's start
  * @param b - the segment's end
- * @returns the distance
+ * @returns the segment's point nearest it
  */
-export function distanceToSegment(point: Point, a: Point, b: Point): number {
+export function nearestOnSegment(point: Point, a: Point, b: Point): Point {
   const dx = b.x - a.x;
   const dy = b.y - a.y;
   const lengthSquared = dx * dx + dy * dy;
@@ -121,7 +121,20 @@ export function distanceToSegment(point: Point, a: Point, b: Point): number {
             ((point.x - a.x) * dx + (point.y - a.y) * dy) / lengthSquared,
           ),
         );
-  return Math.hypot(point.x - (a.x + t * dx), point.y - (a.y + t * dy));
+  return { x: a.x + t * dx, y: a.y + t * dy };
+}
+
+/**
+ * Measures to the segment, not its line (see `nearestOnSegment`).
+ *
+ * @param point - the point
+ * @param a - the segment's start
+ * @param b - the segment's end
+ * @returns the distance
+ */
+export function distanceToSegment(point: Point, a: Point, b: Point): number {
+  const nearest = nearestOnSegment(point, a, b);
+  return Math.hypot(point.x - nearest.x, point.y - nearest.y);
 }
 
 /**
@@ -268,6 +281,61 @@ export function scalingAbout(
     e: origin.x - (a * origin.x + c * origin.y),
     f: origin.y - (b * origin.x + d * origin.y),
   };
+}
+
+/**
+ * Drawing units a chord must span for `similarityBetween`:  a hundredth,
+ * as path data keeps no finer, so a shorter one says nothing of its direction.
+ */
+export const MIN_CHORD = 0.01;
+
+/**
+ * The turn, uniform scale and shift that take one chord to another, found as
+ * the ratio of the two as complex numbers.  It never mirrors.
+ * Where the first chord is mapped by a matrix that only moves, turns and
+ * scales uniformly, this is that matrix.
+ *
+ * @param a0 - the first chord's start
+ * @param a1 - its end
+ * @param b0 - where its start goes
+ * @param b1 - where its end goes
+ * @returns the matrix, or `undefined` if the first chord is shorter than
+ *          `MIN_CHORD`, so it has no direction to turn
+ */
+export function similarityBetween(
+  a0: Point,
+  a1: Point,
+  b0: Point,
+  b1: Point,
+): AffineMatrix | undefined {
+  const ax = a1.x - a0.x;
+  const ay = a1.y - a0.y;
+  const lengthSquared = ax * ax + ay * ay;
+  if (Math.sqrt(lengthSquared) < MIN_CHORD) return undefined;
+  const bx = b1.x - b0.x;
+  const by = b1.y - b0.y;
+  // (bx + i·by) / (ax + i·ay), as p + i·q.
+  const p = (bx * ax + by * ay) / lengthSquared;
+  const q = (by * ax - bx * ay) / lengthSquared;
+  return {
+    a: p,
+    b: q,
+    c: -q,
+    d: p,
+    e: b0.x - (p * a0.x - q * a0.y),
+    f: b0.y - (q * a0.x + p * a0.y),
+  };
+}
+
+/**
+ * For a similarity, its turn; for any other matrix, how far it
+ * turns the x axis.
+ *
+ * @param matrix - the matrix
+ * @returns the angle, in radians, clockwise on screen (see `rotationAbout`)
+ */
+export function angleOf(matrix: AffineMatrix): number {
+  return Math.atan2(matrix.b, matrix.a);
 }
 
 /**

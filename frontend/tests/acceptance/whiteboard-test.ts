@@ -1490,6 +1490,17 @@ module('Acceptance | whiteboard', function (hooks) {
       const COPY_ID = 'd4e5f6a7-b8c9-4d0e-8f12-3456789abcde';
       const MOVED = 'M100 150L300 150';
 
+      // An arrow from (200, 250) up to the first path, which it follows,
+      // and where it goes as the first path moves 50 down (see `MOVED`).
+      const ARROW: StoredPath = {
+        id: 'e5f6a7b8-c9d0-4e1f-8a23-456789abcdef',
+        whiteboardId: BOARD.id,
+        strokeColor: 'text-foreground',
+        strokeWidth: 4,
+        d: 'M200 250L200 100M190 120L200 100L210 120',
+      };
+      const FOLLOWED = 'M200 250L200 150M190 170L200 150L210 170';
+
       /**
        * What the API stores, by ID, for this test.
        */
@@ -1572,7 +1583,7 @@ module('Acceptance | whiteboard', function (hooks) {
        */
       function sentEdits(): ClientMessage[] {
         return testChanges().socket.said.filter(({ type }) =>
-          ['edit', 'transform', 'erase', 'editEnd'].includes(type),
+          ['edit', 'follow', 'transform', 'erase', 'editEnd'].includes(type),
         );
       }
 
@@ -1598,6 +1609,26 @@ module('Acceptance | whiteboard', function (hooks) {
         ]);
         assert.deepEqual(writes(), [
           [`PATCH /api/paths/${FIRST.id}`, { d: 'M180 190L380 190' }],
+        ]);
+      });
+
+      test('a move names the arrows that follow it after its paths, before its transform, and saves them', async function (assert) {
+        stored.set(ARROW.id, ARROW);
+        await visit('/team-planning');
+        await click('[aria-label="Select"]');
+
+        await drag(path(0), [150, 100], [150, 150]);
+        await settled();
+
+        assert.deepEqual(sentEdits(), [
+          { type: 'edit', ids: [FIRST.id], copies: [] },
+          { type: 'follow', ids: [ARROW.id], ends: ['end'] },
+          { type: 'transform', matrix: [1, 0, 0, 1, 0, 50] },
+          { type: 'editEnd', cancelled: false },
+        ]);
+        assert.deepEqual(writes(), [
+          [`PATCH /api/paths/${FIRST.id}`, { d: MOVED }],
+          [`PATCH /api/paths/${ARROW.id}`, { d: FOLLOWED }],
         ]);
       });
 
@@ -1709,6 +1740,41 @@ module('Acceptance | whiteboard', function (hooks) {
         assert.dom(EDIT).doesNotExist();
         assert.deepEqual(shown(FIRST.id), [MOVED]);
         assert.deepEqual(drawn(), [MOVED, SECOND.d]);
+      });
+
+      test('others’ arrows follow their moves live, then give way to what’s saved', async function (assert) {
+        stored.set(ARROW.id, ARROW);
+        await visit('/team-planning');
+        const socket = testChanges().socket;
+        socket.welcome(ALICE);
+        socket.peer({
+          type: 'edit',
+          from: ALICE.id,
+          ids: [FIRST.id],
+          copies: [],
+        });
+        socket.peer({
+          type: 'follow',
+          from: ALICE.id,
+          ids: [ARROW.id],
+          ends: ['end'],
+        });
+        moveFirst(ALICE.id, [1, 0, 0, 1, 0, 50]);
+        await settled();
+
+        assert.true(isHidden(ARROW.id));
+        assert.deepEqual(shown(FIRST.id), [MOVED]);
+        assert.deepEqual(shown(ARROW.id), [FOLLOWED], 'as it follows');
+
+        socket.peer({ type: 'editEnd', from: ALICE.id, cancelled: false });
+        stored.set(FIRST.id, { ...FIRST, d: MOVED });
+        stored.set(ARROW.id, { ...ARROW, d: FOLLOWED });
+        socket.push({ id: FIRST.id });
+        socket.push({ id: ARROW.id });
+        await settled();
+        assert.dom(EDIT).doesNotExist();
+        assert.false(isHidden(ARROW.id));
+        assert.deepEqual(drawn(), [MOVED, SECOND.d, FOLLOWED]);
       });
 
       test('a move saved before its preview ends is never previewed again', async function (assert) {
