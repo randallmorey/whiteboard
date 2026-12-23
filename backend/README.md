@@ -96,6 +96,12 @@ npm test
 Each test file gets a new, migrated, in-memory database, so the tests need no
 setup and leave nothing behind. The tests never use `DATABASE_PATH`.
 
+The tests run under [c8](https://github.com/bcoe/c8), which fails unless
+coverage is 100% (statements, branches, functions and lines) for every file in
+`src/`, even one that no test loads. Tests and their helpers (`src/testing.ts`)
+don't count. The summary prints at the end of the output, and the full report is
+in `coverage/index.html`. [`.c8rc.json`](.c8rc.json) configures this.
+
 ## Environment variables
 
 | Variable        | Purpose                     | Default              |
@@ -110,7 +116,7 @@ setup and leave nothing behind. The tests never use `DATABASE_PATH`.
 | `npm run dev`         | Run from source and restart on changes |
 | `npm run build`       | Compile `src/` to `dist/`              |
 | `npm start`           | Run the compiled server                |
-| `npm test`            | Run the tests                          |
+| `npm test`            | Run the tests and check their coverage |
 | `npm run lint`        | Check with ESLint and Prettier         |
 | `npm run lint:fix`    | Fix what ESLint and Prettier can fix   |
 | `npm run lint:format` | Check formatting with Prettier         |

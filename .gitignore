@@ -19,6 +19,7 @@ node_modules/
 
 # caches, coverage and logs
 .eslintcache
+/backend/coverage/
 /frontend/coverage/
 *.log
 npm-debug.log*
