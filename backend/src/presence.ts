@@ -299,6 +299,16 @@ const FIELDS: Record<ClientMessage['type'], readonly string[]> = {
 };
 
 /**
+ * Checks whether a value is a message type.
+ *
+ * @param value the value
+ * @returns whether clients may send messages of that type
+ */
+function isType(value: unknown): value is ClientMessage['type'] {
+  return typeof value === 'string' && Object.hasOwn(FIELDS, value);
+}
+
+/**
  * Checks whether a value is a coordinate.
  *
  * @param value the value
@@ -391,15 +401,11 @@ export function parseClientMessage(data: string): ClientMessage | undefined {
   const record = message as Record<string, unknown>;
   const { type } = record;
 
-  if (
-    record.v !== PRESENCE_VERSION ||
-    typeof type !== 'string' ||
-    !Object.hasOwn(FIELDS, type)
-  ) {
+  if (record.v !== PRESENCE_VERSION || !isType(type)) {
     return undefined;
   }
 
-  const fields = FIELDS[type as ClientMessage['type']];
+  const fields = FIELDS[type];
   const keys = Object.keys(record);
 
   if (
@@ -496,8 +502,5 @@ export function parseClientMessage(data: string): ClientMessage | undefined {
 
       return typeof cancelled === 'boolean' ? { type, cancelled } : undefined;
     }
-
-    default:
-      return undefined;
   }
 }

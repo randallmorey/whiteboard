@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { after, test } from 'node:test';
 
 import { IN_MEMORY, openDatabase } from './db.js';
@@ -39,13 +40,25 @@ test('when the database fails, /api/health works and the API returns a 500', asy
 
   try {
     assert.equal((await offline.request('GET', '/api/health')).status, 200);
-    assert.deepEqual(await offline.request('GET', '/api/whiteboards/a'), {
-      status: 500,
-      body: {
-        error: { code: 'internal_error', message: 'Something went wrong.' },
-      },
-    });
-    assert.equal(log.mock.callCount(), 1);
+
+    for (const [method, url, body] of [
+      ['GET', '/api/whiteboards/a', undefined],
+      ['PATCH', '/api/whiteboards/a', { slug: 'b' }],
+      ['POST', '/api/paths', newPath(randomUUID())],
+    ] as const) {
+      log.mock.resetCalls();
+      assert.deepEqual(
+        await offline.request(method, url, body),
+        {
+          status: 500,
+          body: {
+            error: { code: 'internal_error', message: 'Something went wrong.' },
+          },
+        },
+        `${method} ${url}`,
+      );
+      assert.equal(log.mock.callCount(), 1);
+    }
   } finally {
     await offline.close();
   }

@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { IncomingMessage, Server } from 'node:http';
+import { Socket } from 'node:net';
+import { Duplex } from 'node:stream';
 import { after, mock, test, type TestContext } from 'node:test';
 
 import { WebSocket } from 'ws';
@@ -13,9 +16,11 @@ import {
   RATE_BURST,
   RATE_LIMIT,
 } from './changes.js';
+import { IN_MEMORY, openDatabase } from './db.js';
 import {
   assertError,
   newPath,
+  serve,
   startTestApi,
   type TestSocket,
   uniqueSlug,
@@ -275,6 +280,91 @@ test('an upgrade is refused for a bad client ID, board or path', async () => {
     404,
     'not_found',
   );
+});
+
+test('an upgrade is refused with a 500 when the database fails', async (t) => {
+  // Every query fails, because the database has no tables.
+  const offline = await serve(openDatabase(IN_MEMORY));
+  t.after(() => offline.close());
+  const log = t.mock.method(console, 'error', () => undefined);
+
+  assertError(
+    await offline.upgrade(
+      `/api/whiteboards/a/changes?clientId=${randomUUID()}`,
+    ),
+    500,
+    'internal_error',
+  );
+  assert.equal(log.mock.callCount(), 1);
+});
+
+/**
+ * Upgrades a connection whose client never reads, so that nothing written to
+ * it is ever finished.
+ *
+ * @param t the test
+ * @param url the URL of the request, if it has one
+ * @param prepare changes the connection before the upgrade
+ * @returns the hub, the connection and what was written to it
+ */
+function upgradeStalled(
+  t: TestContext,
+  url: string | undefined,
+  prepare: (connection: Duplex) => void = () => undefined,
+): { hub: ChangeHub; connection: Duplex; written: string[] } {
+  const hub = new ChangeHub();
+  const server = new Server();
+  const written: string[] = [];
+  const connection = new Duplex({
+    /**
+     * Has nothing to read.
+     */
+    read(): void {},
+    /**
+     * Records a write, and never finishes it.
+     *
+     * @param chunk what's written
+     */
+    write(chunk: Buffer): void {
+      written.push(String(chunk));
+    },
+  });
+  const req = new IncomingMessage(new Socket());
+
+  t.after(() => {
+    hub.close();
+    connection.destroy();
+  });
+  req.url = url;
+  prepare(connection);
+  hub.attach(server, api.db);
+  server.emit('upgrade', req, connection, Buffer.alloc(0));
+
+  return { hub, connection, written };
+}
+
+test('a connection that fails while it is refused is closed', (t) => {
+  // Without a URL, there's no endpoint.
+  const { connection, written } = upgradeStalled(t, undefined);
+
+  assert.match(written.join(''), /^HTTP\/1\.1 404 Not Found\r\n/);
+  assert.equal(connection.destroyed, false);
+
+  // Without a listener, this would throw.
+  connection.emit('error', new Error('read ECONNRESET'));
+  assert.equal(connection.destroyed, true);
+});
+
+test('a connection that closed before its upgrade joins no board', async (t) => {
+  const { slug } = await api.createWhiteboard();
+  const { hub, written } = upgradeStalled(
+    t,
+    `/api/whiteboards/${slug}/changes?clientId=${randomUUID()}`,
+    (connection) => connection.destroy(),
+  );
+
+  assert.deepEqual(written, []);
+  assert.equal(hub.rooms.size, 0);
 });
 
 test('a socket that sends an invalid message is closed with 1008', async (t) => {
@@ -695,6 +785,23 @@ test('close drops every socket', () => {
 });
 
 const HELLO = { type: 'hello', name: 'Brave Otter', color: '#0e7490' };
+
+test('a message is read in each form that ws may give it', (t) => {
+  const hub = new ChangeHub();
+  t.after(() => hub.close());
+  const data = Buffer.from(JSON.stringify({ v: 1, ...HELLO }));
+
+  for (const form of [
+    data,
+    [data.subarray(0, 10), data.subarray(10)],
+    new Uint8Array(data).buffer,
+  ]) {
+    const socket = new FakeSocket().joins(hub, randomUUID());
+
+    socket.emit('message', form, false);
+    assert.deepEqual(socket.received, [{ type: 'welcome', peers: [] }]);
+  }
+});
 
 test('a client over the rate limit has its messages dropped, not its socket', (t) => {
   let now = 0;

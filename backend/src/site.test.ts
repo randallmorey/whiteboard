@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 
+import express from 'express';
+
+import { addSiteRoutes } from './site.js';
 import { assertError, startTestApi } from './testing.js';
 
 const INDEX = '<!DOCTYPE html><title>Site</title>';
@@ -159,4 +164,53 @@ test('without a built site, everything outside /api is a 404', async () => {
   }
 
   assert.equal((await missing.request('GET', '/api/health')).status, 200);
+});
+
+test("a file that can't be read is a 500 that says nothing more", async (t) => {
+  const log = t.mock.method(console, 'error', () => undefined);
+  const dir = join(root, 'broken');
+
+  // Links to themselves, which exist but can't be followed.
+  await mkdir(dir);
+  await symlink('index.html', join(dir, 'index.html'));
+  await symlink('robots.txt', join(dir, 'robots.txt'));
+
+  const broken = await startTestApi(dir);
+  t.after(() => broken.close());
+
+  for (const path of ['/robots.txt', '/a/b']) {
+    log.mock.resetCalls();
+
+    const response = await fetch(`${broken.origin}${path}`);
+
+    assert.equal(response.status, 500, path);
+    assert.equal(await response.text(), 'Internal Server Error');
+    assert.equal(log.mock.callCount(), 1);
+  }
+});
+
+test('an error after the response has started cuts it short', async (t) => {
+  const log = t.mock.method(console, 'error', () => undefined);
+  const app = express();
+
+  // Express doesn't log the error too.
+  app.set('env', 'test');
+  app.use((_req, res, next) => {
+    res.write('partial');
+    next();
+  });
+  addSiteRoutes(app, siteDir);
+
+  const server = app.listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await once(server, 'listening');
+
+  const { port } = server.address() as AddressInfo;
+
+  // The connection may drop before or after the client sees the headers.
+  await assert.rejects(async () => {
+    const response = await fetch(`http://127.0.0.1:${port}/a/b`);
+    await response.text();
+  });
+  assert.equal(log.mock.callCount(), 1);
 });
