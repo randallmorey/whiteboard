@@ -1583,7 +1583,14 @@ module('Acceptance | whiteboard', function (hooks) {
        */
       function sentEdits(): ClientMessage[] {
         return testChanges().socket.said.filter(({ type }) =>
-          ['edit', 'follow', 'transform', 'erase', 'editEnd'].includes(type),
+          [
+            'edit',
+            'reshape',
+            'follow',
+            'transform',
+            'erase',
+            'editEnd',
+          ].includes(type),
         );
       }
 
@@ -1630,6 +1637,54 @@ module('Acceptance | whiteboard', function (hooks) {
           [`PATCH /api/paths/${FIRST.id}`, { d: MOVED }],
           [`PATCH /api/paths/${ARROW.id}`, { d: FOLLOWED }],
         ]);
+      });
+
+      test('a point dragged is sent live, as only that point of its path', async function (assert) {
+        stored.set(ARROW.id, ARROW);
+        await visit('/team-planning');
+        await click('[aria-label="Direct selection"]');
+
+        await drag([300, 100], [300, 180]);
+        await settled();
+
+        assert.deepEqual(sentEdits(), [
+          { type: 'reshape', id: FIRST.id, anchors: [1], handle: null },
+          { type: 'follow', ids: [ARROW.id], ends: ['end'] },
+          { type: 'transform', matrix: [1, 0, 0, 1, 0, 80] },
+          { type: 'editEnd', cancelled: false },
+        ]);
+        assert.deepEqual(writes(), [
+          [`PATCH /api/paths/${FIRST.id}`, { d: 'M100 100L300 180' }],
+          [
+            `PATCH /api/paths/${ARROW.id}`,
+            { d: 'M200 250L200 140M190 160L200 140L210 160' },
+          ],
+        ]);
+      });
+
+      test('others’ points show moving live, then give way to what’s saved', async function (assert) {
+        await visit('/team-planning');
+        const socket = testChanges().socket;
+        const reshaped = 'M100 100L300 150';
+        socket.welcome(ALICE);
+        socket.peer({
+          type: 'reshape',
+          from: ALICE.id,
+          id: FIRST.id,
+          anchors: [1],
+          handle: null,
+        });
+        moveFirst(ALICE.id, [1, 0, 0, 1, 0, 50]);
+        await settled();
+        assert.true(isHidden(FIRST.id));
+        assert.deepEqual(shown(FIRST.id), [reshaped]);
+
+        socket.peer({ type: 'editEnd', from: ALICE.id, cancelled: false });
+        stored.set(FIRST.id, { ...FIRST, d: reshaped });
+        socket.push({ id: FIRST.id });
+        await settled();
+        assert.dom(EDIT).doesNotExist();
+        assert.deepEqual(shown(FIRST.id), [reshaped]);
       });
 
       test('Escape sends a move’s end, cancelled', async function (assert) {

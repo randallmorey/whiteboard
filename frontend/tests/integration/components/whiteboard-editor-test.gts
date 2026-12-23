@@ -4638,6 +4638,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
           key: 1,
           ids: ['p0'],
           copies: [],
+          reshapes: [],
           follows: [],
           matrix: { a: 1, b: 0, c: 0, d: 1, e: 900, f: 900 },
           landed: new Set(),
@@ -7416,6 +7417,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
           key: 1,
           ids: ['p0'],
           copies: [],
+          reshapes: [],
           follows: [],
           matrix: translation(0, 50),
           landed: new Set(),
@@ -7448,6 +7450,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
         assert.deepEqual(reported[0]?.[0], {
           ids: ['p0'],
           copies: [],
+          reshapes: [],
           follows: [],
         });
         assert.strictEqual(reported[0]?.[0], reported[1]?.[0], 'one object');
@@ -7550,7 +7553,12 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
 
         const [[paths, matrix] = []] = transforms(others);
         const copy = present(paths?.copies[0], 'the copy');
-        assert.deepEqual(paths, { ids: ['p0'], copies: [copy], follows: [] });
+        assert.deepEqual(paths, {
+          ids: ['p0'],
+          copies: [copy],
+          reshapes: [],
+          follows: [],
+        });
         assert.deepEqual(round({ x: matrix?.e ?? 0, y: matrix?.f ?? 0 }), {
           x: 50,
           y: 50,
@@ -7872,6 +7880,9 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
         const BOX = 'M400 300L600 300L600 500L400 500Z';
         const INTO = 'M100 400L400 400M380 390L400 400L380 410';
 
+        // A line, away from both.
+        const BELOW = 'M100 800L200 800';
+
         /**
          * @param d - an arrow's data
          * @param ends - which are attached
@@ -7900,6 +7911,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
           assert.deepEqual(paths, {
             ids: ['p0'],
             copies: [],
+            reshapes: [],
             follows: [{ id: 'p1', ends: 'end' }],
           });
           assert.deepEqual(
@@ -7938,6 +7950,99 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
           await settled();
           assert.false(isHidden('p1'), 'until it lands');
           assert.strictEqual(editOf('p1'), undefined);
+        });
+
+        // The box with its bottom left corner moved 50 down, which takes
+        // the arrow 25 down, halfway along the side.
+        const CORNER = 'M400 300L600 300L600 500L400 550Z';
+        const HALFWAY = translation(0, 25);
+
+        test('a move of points reports them, not the path, and the arrows that follow', async function (assert) {
+          const others = await setupOthers(drawingOf(BOX, INTO, BELOW));
+          await click('[aria-label="Direct selection"]');
+          await drag([400, 500]);
+          // A line, with both its points, so it moves whole.
+          await drag(path(2), SHIFT, [150, 800]);
+
+          await drag([400, 500], [400, 550]);
+
+          const reported = transforms(others);
+          assert.deepEqual(reported, [
+            [
+              {
+                ids: ['p2'],
+                copies: [],
+                reshapes: [{ id: 'p0', anchors: [3], handle: null }],
+                follows: [{ id: 'p1', ends: 'end' }],
+              },
+              translation(0, 50),
+            ],
+          ]);
+          assert.strictEqual(pathData()[0], CORNER);
+        });
+
+        test('a drag of a handle reports it, by its point', async function (assert) {
+          const curved =
+            'M100 400C100 300 300 400 400 400M380 390L400 400L380 410';
+          const others = await setupOthers(drawingOf(curved));
+          await click('[aria-label="Direct selection"]');
+          await drag([400, 400]);
+
+          await drag([300, 400], [300, 350]);
+
+          assert.deepEqual(transforms(others)[0]?.[0].reshapes, [
+            { id: 'p0', anchors: [1], handle: 'in' },
+          ]);
+        });
+
+        test('someone else’s reshape draws just as it’s saved, arrows and all, whichever lands first', async function (assert) {
+          const others = await setupOthers(drawingOf(BOX, INTO));
+          const edit = {
+            ids: [],
+            reshapes: [{ id: 'p0', anchors: [3], handle: null }],
+            follows: [{ id: 'p1', ends: 'end' as const }],
+          };
+          const arrow = followed(INTO, 'end', HALFWAY);
+
+          others.edits = [transformEdit(edit)];
+          await settled();
+          assert.true(isHidden('p0'));
+          assert.true(isHidden('p1'), 'the arrow too');
+          assert.strictEqual(editOf('p0'), CORNER);
+          assert.strictEqual(editOf('p1'), arrow);
+
+          path(0).setAttribute('d', CORNER);
+          others.edits = [transformEdit({ ...edit, landed: new Set(['p0']) })];
+          await settled();
+          assert.false(isHidden('p0'));
+          assert.strictEqual(editOf('p1'), arrow, 'it doesn’t go twice as far');
+
+          others.edits = [];
+          await settled();
+          assert.false(isHidden('p1'));
+        });
+
+        test('someone else’s reshape of a path that’s gone draws nothing, and its arrows go as the rest does', async function (assert) {
+          const others = await setupOthers(drawingOf(BOX, INTO));
+          others.edits = [
+            transformEdit({
+              ids: ['p0'],
+              reshapes: [
+                { id: 'gone', anchors: [0], handle: null },
+                { id: 'p1', anchors: [0], handle: null },
+              ],
+              follows: [{ id: 'p1', ends: 'end' }],
+            }),
+          ];
+          await settled();
+
+          assert.strictEqual(editOf('gone'), undefined);
+          assert.strictEqual(editOf('p0'), mapped(BOX, translation(0, 50)));
+          assert.strictEqual(
+            editOf('p1'),
+            'M100 450L400 400M378.63 393.42L400 400L381.92 413.15',
+            'reshaped, not following',
+          );
         });
 
         test('an arrow said to follow is drawn as it is if it’s moved itself, is gone, or is no longer an arrow', async function (assert) {

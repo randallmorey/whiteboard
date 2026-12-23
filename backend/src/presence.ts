@@ -26,6 +26,18 @@ export const MAX_STROKE_POINTS = 128;
 export const MAX_EDIT_PATHS = 40;
 
 /**
+ * The most points that one `reshape` message may name.  At 6 bytes for
+ * the longest in a list, 512 points stay well under `MAX_MESSAGE_BYTES`.
+ * More of a path's are named in several.
+ */
+export const MAX_RESHAPE_POINTS = 512;
+
+/**
+ * The largest index of a point in a path, more than any path's data can hold.
+ */
+export const MAX_POINT_INDEX = 99_999;
+
+/**
  * The range of an `erase` message's `scale`, in screen pixels per
  * drawing unit.
  */
@@ -191,9 +203,39 @@ export interface EditMessage {
 }
 
 /**
+ * Names a path that a client is moving only some points of, live, or a curve
+ * handle of one.  It starts an edit, or adds to one, as `edit` does,
+ * so the same `transform` places both.  A path with many points moving is
+ * named in several.
+ */
+export interface ReshapeMessage {
+  /**
+   * The message type.
+   */
+  type: 'reshape';
+
+  /**
+   * The path's ID.
+   */
+  id: string;
+
+  /**
+   * The points that move, by index, counted across the path's subpaths.
+   */
+  anchors: number[];
+
+  /**
+   * To move a handle of the one point named, not the point, which handle:
+   * `in`, before it along the path, or `out`, after it.
+   */
+  handle: 'in' | 'out' | null;
+}
+
+/**
  * Names arrows that follow the paths of a client's edit, as their ends
- * touch them.  Sent after the edit's `edit` messages and before its first
- * `transform`; more add to it, so many arrows can be named in several.
+ * touch them.  Sent after the edit's `edit` and `reshape` messages and before
+ * its first `transform`; more add to it, so many arrows can be
+ * named in several.
  */
 export interface FollowMessage {
   /**
@@ -277,6 +319,7 @@ export type ClientMessage =
   | StrokeMessage
   | StrokeEndMessage
   | EditMessage
+  | ReshapeMessage
   | FollowMessage
   | TransformMessage
   | EraseMessage
@@ -292,6 +335,7 @@ const FIELDS: Record<ClientMessage['type'], readonly string[]> = {
   stroke: ['pathId', 'strokeColor', 'strokeWidth', 'points'],
   strokeEnd: ['pathId', 'cancelled'],
   edit: ['ids', 'copies'],
+  reshape: ['id', 'anchors', 'handle'],
   follow: ['ids', 'ends'],
   transform: ['matrix'],
   erase: ['scale', 'points'],
@@ -369,6 +413,25 @@ function isIds(value: unknown, min: number): value is string[] {
     value.length >= min &&
     value.length <= MAX_EDIT_PATHS &&
     value.every(isUuid) &&
+    new Set(value).size === value.length
+  );
+}
+
+/**
+ * Checks whether a value is a list of a path's points.
+ *
+ * @param value the value
+ * @returns whether it holds 1 to `MAX_RESHAPE_POINTS` distinct indices
+ */
+function isAnchors(value: unknown): value is number[] {
+  return (
+    Array.isArray(value) &&
+    value.length >= 1 &&
+    value.length <= MAX_RESHAPE_POINTS &&
+    value.every(
+      (index) =>
+        Number.isInteger(index) && index >= 0 && index <= MAX_POINT_INDEX,
+    ) &&
     new Set(value).size === value.length
   );
 }
@@ -462,6 +525,17 @@ export function parseClientMessage(data: string): ClientMessage | undefined {
         (copies.length === 0 || copies.length === ids.length) &&
         !copies.some((id) => ids.includes(id))
         ? { type, ids, copies }
+        : undefined;
+    }
+
+    case 'reshape': {
+      const { id, anchors, handle } = record;
+
+      return isUuid(id) &&
+        isAnchors(anchors) &&
+        (handle === null ||
+          ((handle === 'in' || handle === 'out') && anchors.length === 1))
+        ? { type, id, anchors, handle }
         : undefined;
     }
 

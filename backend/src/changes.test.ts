@@ -466,6 +466,7 @@ test('cursors and strokes reach the other peers, stamped with their sender, and 
     },
     { type: 'strokeEnd', pathId, cancelled: true },
     { type: 'edit', ids: [pathId], copies: [randomUUID()] },
+    { type: 'reshape', id: randomUUID(), anchors: [2, 3], handle: null },
     { type: 'follow', ids: [randomUUID()], ends: ['both'] },
     { type: 'transform', matrix: [1, 0, 0, 1, 5, -5] },
     { type: 'editEnd', cancelled: false },

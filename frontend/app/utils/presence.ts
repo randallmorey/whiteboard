@@ -12,6 +12,7 @@ import {
 import { isName, type Identity } from 'whiteboard-frontend/utils/identity';
 import {
   formatPath,
+  type HandleSide,
   type PathCommand,
   type Point,
 } from 'whiteboard-frontend/utils/path-data';
@@ -50,6 +51,18 @@ export const MAX_COORDINATE = 9_999_999.99;
  * selection is named in several, sent together.
  */
 export const MAX_EDIT_PATHS = 40;
+
+/**
+ * The most points one `reshape` message names, as the API takes.  A path with
+ * more moving is named in several, sent together.
+ */
+export const MAX_RESHAPE_POINTS = 512;
+
+/**
+ * The most `reshape` messages one live edit sends, well within
+ * the API's burst.  Past it, the others see only the result, as it's saved.
+ */
+export const MAX_RESHAPES = 10;
 
 /**
  * The most paths a live move, scale or rotate is shown for, with the arrows
@@ -108,24 +121,37 @@ export interface LiveFollow {
 }
 
 /**
+ * A path only some of whose points a live move moves, by index (see `Shape`),
+ * or one handle of a lone one.
+ */
+export interface LiveReshape {
+  id: string;
+  anchors: readonly number[];
+  handle: HandleSide | null;
+}
+
+/**
  * The paths a live move, scale or rotate changes, as the editor reports them
- * (see `transformEdit`):  the same object for the whole gesture.
+ * (see `transformEdit`):  the same object for the whole gesture.  `ids` are
+ * those it moves whole, and `reshapes` those it moves only points of.
  * `copies` are the new IDs of an Alt-drag's copies, one for each of `ids`,
  * or empty.  `follows` are the arrows that follow them, or none.
  */
 export interface LiveEditPaths {
   ids: readonly string[];
   copies: readonly string[];
+  reshapes: readonly LiveReshape[];
   follows: readonly LiveFollow[];
 }
 
 /**
  * Someone else's edit, as it happens (see `docs/api.md` §6):  paths moved,
  * scaled or rotated by one transform from what's stored, or copies of them so
- * moved, with the arrows that follow them; or an eraser's sweep, from its
- * first point, with their screen pixels per drawing unit, as its reach is
- * on screen.  `key` tells edits apart for as long as they show.  Paths in
- * `landed` have been drawn as stored since, so they're no longer previewed.
+ * moved, or only some of their points, with the arrows that follow them;
+ * or an eraser's sweep, from its first point, with their screen pixels per
+ * drawing unit, as its reach is on screen.  `key` tells edits apart for as
+ * long as they show.  Paths in `landed` have been drawn as stored since,
+ * so they're no longer previewed.
  */
 export type EditPreview =
   | {
@@ -133,6 +159,7 @@ export type EditPreview =
       key: number;
       ids: readonly string[];
       copies: readonly string[];
+      reshapes: readonly LiveReshape[];
       follows: readonly LiveFollow[];
       matrix: AffineMatrix;
       landed: ReadonlySet<string>;
@@ -162,6 +189,12 @@ export type ClientMessage =
     }
   | { type: 'strokeEnd'; pathId: string; cancelled: boolean }
   | { type: 'edit'; ids: string[]; copies: string[] }
+  | {
+      type: 'reshape';
+      id: string;
+      anchors: number[];
+      handle: HandleSide | null;
+    }
   | { type: 'follow'; ids: string[]; ends: FollowEnds[] }
   | { type: 'transform'; matrix: number[] }
   | { type: 'erase'; scale: number; points: number[] }
@@ -194,6 +227,13 @@ export type PeerMessage =
     }
   | { type: 'strokeEnd'; from: string; pathId: string; cancelled: boolean }
   | { type: 'edit'; from: string; ids: string[]; copies: string[] }
+  | {
+      type: 'reshape';
+      from: string;
+      id: string;
+      anchors: number[];
+      handle: HandleSide | null;
+    }
   | { type: 'follow'; from: string; ids: string[]; ends: FollowEnds[] }
   | { type: 'transform'; from: string; matrix: AffineMatrix }
   | { type: 'erase'; from: string; scale: number; points: number[] }
@@ -289,8 +329,8 @@ type OutgoingEdit =
 
 /**
  * A live edit, as it's made elsewhere.  A transform shows once its first
- * `transform` comes; until then, more `edit`s add to its paths, and `follow`s
- * to the arrows that follow them.
+ * `transform` comes; until then, more `edit`s and `reshape`s add to its paths,
+ * and `follow`s to the arrows that follow them.
  */
 type IncomingEdit = {
   key: number;
@@ -302,6 +342,7 @@ type IncomingEdit = {
       kind: 'transform';
       ids: string[];
       copies: string[];
+      reshapes: LiveReshape[];
       follows: LiveFollow[];
       matrix?: AffineMatrix;
     }
@@ -406,6 +447,30 @@ function isIds(value: unknown, min: number): value is string[] {
 
 /**
  * @param value - anything
+ * @returns whether it's a list of 1 to `MAX_RESHAPE_POINTS` points, by index
+ */
+function isAnchors(value: unknown): value is number[] {
+  return (
+    Array.isArray(value) &&
+    value.length >= 1 &&
+    value.length <= MAX_RESHAPE_POINTS &&
+    value.every((index) => Number.isInteger(index) && index >= 0)
+  );
+}
+
+/**
+ * @param items - anything
+ * @param size - the most each part holds
+ * @returns them, in order, in parts
+ */
+function partsOf<T>(items: readonly T[], size: number): T[][] {
+  return Array.from({ length: Math.ceil(items.length / size) }, (_, index) =>
+    items.slice(index * size, (index + 1) * size),
+  );
+}
+
+/**
+ * @param value - anything
  * @param length - how many it must hold
  * @returns whether it's a list of that many `FollowEnds`
  */
@@ -430,6 +495,35 @@ function isPoints(value: unknown): value is number[] {
     value.length % 2 === 0 &&
     value.every(isCoordinate)
   );
+}
+
+/**
+ * Points of one path named in several messages, one after another,
+ * are one reshape.
+ *
+ * @param edit - someone else's move, scale or rotate, changed in place
+ * @param message - more of its paths
+ */
+function nameMore(
+  edit: Pick<
+    Extract<IncomingEdit, { kind: 'transform' }>,
+    'ids' | 'copies' | 'reshapes'
+  >,
+  message: Extract<PeerMessage, { type: 'edit' | 'reshape' }>,
+): void {
+  if (message.type === 'edit') {
+    edit.ids.push(...message.ids);
+    edit.copies.push(...message.copies);
+    return;
+  }
+  const { id, anchors, handle } = message;
+  const last = edit.reshapes.at(-1);
+  if (last?.id === id) {
+    edit.reshapes.pop();
+    edit.reshapes.push({ ...last, anchors: [...last.anchors, ...anchors] });
+  } else {
+    edit.reshapes.push({ id, anchors, handle });
+  }
 }
 
 /**
@@ -475,6 +569,15 @@ export function parsePeerMessage(
       isIds(copies, 0) &&
       (copies.length === 0 || copies.length === ids.length)
       ? { type, from, ids, copies }
+      : undefined;
+  }
+  if (type === 'reshape') {
+    const { id, anchors, handle } = message;
+    return typeof id === 'string' &&
+      UUID.test(id) &&
+      isAnchors(anchors) &&
+      (handle === null || handle === 'in' || handle === 'out')
+      ? { type, from, id, anchors, handle }
       : undefined;
   }
   if (type === 'follow') {
@@ -550,13 +653,13 @@ export function parsePeerMessage(
  *   is drawn (see `landed`), so there's no gap between them; anything more of
  *   it that comes after is ignored (see `isDrawn`).
  * - **Live edits.**  A move, scale or rotate here sends its paths' IDs once,
- *   in `edit`s, and the arrows that follow them in `follow`s, then its
- *   transform, spaced out like the cursor, and only when it changes; an erase
- *   sends its sweep's new points, like a stroke's.  Others' edits are kept,
- *   as `edits`, the same way:  until cancelled, their sender leaves,
- *   or a sweep, and once finished, path by path until each is drawn as stored
- *   (see `landed`), whichever comes first.  How they're drawn is up
- *   to the editor.
+ *   in `edit`s, those it moves only points of in `reshape`s, and the arrows
+ *   that follow them in `follow`s, then its transform, spaced out like
+ *   the cursor, and only when it changes; an erase sends its sweep's new
+ *   points, like a stroke's.  Others' edits are kept, as `edits`, the same
+ *   way:  until cancelled, their sender leaves, or a sweep, and once finished,
+ *   path by path until each is drawn as stored (see `landed`),
+ *   whichever comes first.  How they're drawn is up to the editor.
  */
 export class Presence {
   /**
@@ -863,6 +966,7 @@ export class Presence {
       this.receiveStroke(message);
     } else if (
       message.type === 'edit' ||
+      message.type === 'reshape' ||
       message.type === 'follow' ||
       message.type === 'transform' ||
       message.type === 'erase' ||
@@ -893,6 +997,7 @@ export class Presence {
         edit.kind === 'erase' ||
         edit.ids.includes(id) ||
         edit.copies.includes(id) ||
+        edit.reshapes.some((reshape) => reshape.id === id) ||
         edit.follows.some((follow) => follow.id === id);
       if (!involves) continue;
       edit.landed.add(id);
@@ -953,31 +1058,46 @@ export class Presence {
    * @returns the outgoing edit
    */
   private announce(paths: LiveEditPaths): OutgoingEdit & { kind: 'transform' } {
-    const { ids, copies, follows } = paths;
-    const edit = { kind: 'transform' as const, paths, announced: false };
-    if (ids.length === 0 || ids.length + follows.length > MAX_LIVE_EDIT_PATHS) {
-      return { ...edit, skipped: true };
+    const { ids, copies, reshapes, follows } = paths;
+    const edit = { kind: 'transform' as const, paths };
+    const reshaped = reshapes.flatMap(({ id, anchors, handle }) =>
+      partsOf(anchors, MAX_RESHAPE_POINTS).map((part) => ({
+        type: 'reshape' as const,
+        id,
+        anchors: part,
+        handle,
+      })),
+    );
+    if (
+      ids.length + reshapes.length === 0 ||
+      ids.length + follows.length > MAX_LIVE_EDIT_PATHS ||
+      reshaped.length > MAX_RESHAPES
+    ) {
+      return { ...edit, announced: false, skipped: true };
     }
-    for (let start = 0; start < ids.length; start += MAX_EDIT_PATHS) {
-      const end = start + MAX_EDIT_PATHS;
-      const sent = this.options.send({
-        type: 'edit',
-        ids: ids.slice(start, end),
-        copies: copies.slice(start, end),
-      });
-      // Any part missing, and what the others are shown would be wrong.
-      if (!sent) return { ...edit, announced: start > 0, skipped: true };
-    }
-    for (let start = 0; start < follows.length; start += MAX_EDIT_PATHS) {
-      const part = follows.slice(start, start + MAX_EDIT_PATHS);
-      const sent = this.options.send({
-        type: 'follow',
+    const copied = partsOf(copies, MAX_EDIT_PATHS);
+    const messages: ClientMessage[] = [
+      ...partsOf(ids, MAX_EDIT_PATHS).map((part, index) => ({
+        type: 'edit' as const,
+        ids: part,
+        copies: copied[index] ?? [],
+      })),
+      ...reshaped,
+      ...partsOf(follows, MAX_EDIT_PATHS).map((part) => ({
+        type: 'follow' as const,
         ids: part.map(({ id }) => id),
         ends: part.map(({ ends }) => ends),
-      });
-      if (!sent) return { ...edit, announced: true, skipped: true };
+      })),
+    ];
+    let announced = false;
+    for (const message of messages) {
+      // Any part missing, and what the others are shown would be wrong.
+      if (!this.options.send(message)) {
+        return { ...edit, announced, skipped: true };
+      }
+      announced = true;
     }
-    return { ...edit, announced: true, skipped: false };
+    return { ...edit, announced, skipped: false };
   }
 
   /**
@@ -1012,7 +1132,9 @@ export class Presence {
   private receiveEdit(
     message: Extract<
       PeerMessage,
-      { type: 'edit' | 'follow' | 'transform' | 'erase' | 'editEnd' }
+      {
+        type: 'edit' | 'reshape' | 'follow' | 'transform' | 'erase' | 'editEnd';
+      }
     >,
   ): void {
     const { from } = message;
@@ -1044,40 +1166,42 @@ export class Presence {
       this.showEdits();
       return;
     }
-    if (message.type === 'edit' && live?.kind === 'transform' && !live.matrix) {
-      // More of its paths.
-      live.ids.push(...message.ids);
-      live.copies.push(...message.copies);
+    if (message.type === 'erase') {
+      if (live?.kind === 'erase') {
+        live.points.push(...message.points);
+        this.touch(`edit:${live.key}`);
+        this.showEdits();
+        return;
+      }
+    } else if (live?.kind === 'transform' && !live.matrix) {
+      nameMore(live, message);
       this.touch(`edit:${live.key}`);
-      return;
-    }
-    if (message.type === 'erase' && live?.kind === 'erase') {
-      live.points.push(...message.points);
-      this.touch(`edit:${live.key}`);
-      this.showEdits();
       return;
     }
     // Another edit:  any before it, left unended, is dropped.
     if (live) this.incomingEdits.delete(live.key);
     const key = ++this.lastEditKey;
     const base = { key, from, ended: false, landed: new Set<string>() };
-    this.incomingEdits.set(
-      key,
-      message.type === 'edit'
-        ? {
-            ...base,
-            kind: 'transform',
-            ids: [...message.ids],
-            copies: [...message.copies],
-            follows: [],
-          }
-        : {
-            ...base,
-            kind: 'erase',
-            scale: message.scale,
-            points: [...message.points],
-          },
-    );
+    if (message.type === 'erase') {
+      const { scale, points } = message;
+      this.incomingEdits.set(key, {
+        ...base,
+        kind: 'erase',
+        scale,
+        points: [...points],
+      });
+    } else {
+      const edit = {
+        ...base,
+        kind: 'transform' as const,
+        ids: [],
+        copies: [],
+        reshapes: [],
+        follows: [],
+      };
+      nameMore(edit, message);
+      this.incomingEdits.set(key, edit);
+    }
     this.liveEdits.set(from, key);
     this.touch(`edit:${key}`);
     this.showEdits();
@@ -1244,13 +1368,14 @@ export class Presence {
         edits.push({ kind: 'erase', key, scale, points, landed });
         continue;
       }
-      const { ids, copies, follows, matrix } = edit;
+      const { ids, copies, reshapes, follows, matrix } = edit;
       if (!matrix) continue;
       edits.push({
         kind: 'transform',
         key,
         ids,
         copies,
+        reshapes,
         follows,
         matrix,
         landed,

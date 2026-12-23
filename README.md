@@ -40,6 +40,7 @@ view, edit and delete it.
   clicking or by dragging a box, then drag, nudge or delete them. With one
   point selected, drag its handles to change its curve. An arrow's head stays
   on the end of its line, and arrows follow the part of a stroke they point at.
+  Others see it change as you drag.
 - Select every stroke with Cmd+A (Ctrl+A elsewhere), and nudge a selection
   with the arrow keys, ten times as far with Shift.
 - Press Escape to deselect, or to cancel a drag in progress.

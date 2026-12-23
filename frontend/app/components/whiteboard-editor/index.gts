@@ -758,6 +758,15 @@ interface EraseReplay {
 }
 
 /**
+ * A path someone else is moving, whole or only some of its points, as it was
+ * when their edit first showed here.
+ */
+interface ReshapedPath {
+  shape: Shape;
+  edit?: PointsEdit;
+}
+
+/**
  * @param path - a drawn path
  * @returns whether it's hidden for someone else's edit (see `renderEdits`)
  */
@@ -1276,7 +1285,10 @@ function transformItems(
       start: formatShape(shape),
       original: d,
       points,
-      edit: partly ? { anchors: points, handle } : undefined,
+      // A handle is of one point, though others may go with that one.
+      edit: partly
+        ? { anchors: handle ? points.slice(0, 1) : points, handle }
+        : undefined,
     };
   });
 }
@@ -1296,8 +1308,23 @@ function movedShape(
 }
 
 /**
- * Maps each path from its shape at the start, and redraws it.  One whose
- * points would leave the API's range (see `isPathData`) stays as it was.
+ * @param item - a dragged path
+ * @param matrix - in drawing coordinates
+ * @returns its data, moved, or if only some of its points move, and that
+ *          would take them out of the API's range
+ *          (see `isPathData`), as it was
+ */
+function movedData(
+  item: Pick<TransformItem, 'shape' | 'edit' | 'original'>,
+  matrix: AffineMatrix,
+): string {
+  const d = formatShape(movedShape(item, matrix));
+  return item.edit && !isPathData(d) ? item.original : d;
+}
+
+/**
+ * Maps each path from its shape at the start (see `movedData`),
+ * and redraws it.
  *
  * @param items - the dragged paths
  * @param matrix - in drawing coordinates
@@ -1305,9 +1332,8 @@ function movedShape(
  */
 function transform(items: TransformItem[], matrix: AffineMatrix): Selection[] {
   return items.map((item) => {
-    const { path, points, edit, original } = item;
-    const moved = formatShape(movedShape(item, matrix));
-    const d = edit && !isPathData(moved) ? original : moved;
+    const { path, points } = item;
+    const d = movedData(item, matrix);
     path.setAttribute('d', d);
     return { path, d, color: path.getAttribute('class'), points };
   });
@@ -1713,7 +1739,7 @@ interface Signature {
  * What this tab's pointer and marker do is reported for the others as it
  * happens (`@onCursor`, `@onLiveStroke` and `@onLiveStrokeEnd`).
  *
- * So are its moves, scales, rotates, Alt-drags and erases
+ * So are its moves, of paths or points, scales, rotates, Alt-drags and erases
  * (`@onLiveTransform`, `@onLiveErase` and `@onLiveEditEnd`), and others' are
  * drawn over the canvas (`@edits`) in place of the paths they change,
  * which are made transparent, and can't be clicked, marqueed, erased or
@@ -1791,6 +1817,12 @@ export default class WhiteboardEditor extends Component<Signature> {
    * Others' erases, replayed here, by their keys.
    */
   private eraseReplays = new Map<number, EraseReplay>();
+
+  /**
+   * The paths others' edits reshape, by those edits' keys
+   * (see `reshapedPaths`).
+   */
+  private reshaped = new Map<number, ReshapedPath[]>();
 
   /**
    * Each drawn path's shape, as last parsed for others' edits,
@@ -3309,17 +3341,23 @@ export default class WhiteboardEditor extends Component<Signature> {
     followers: readonly FollowItem[],
   ): void {
     const report = this.args.onLiveTransform;
-    if (!report || gesture.items.some(({ edit }) => edit)) return;
+    if (!report) return;
     if (!gesture.live) {
-      const ids = gesture.items.map(({ path }) => idOf(path));
+      const { items } = gesture;
+      const ids = items
+        .filter(({ edit }) => !edit)
+        .map(({ path }) => idOf(path));
+      const reshapes = items.flatMap(({ path, edit }) =>
+        edit ? [{ id: idOf(path), ...edit }] : [],
+      );
       const follows = followers.map(({ path, ends }) => ({
         id: idOf(path),
         ends,
       }));
       gesture.live =
         gesture.tool === 'move' && gesture.originals
-          ? { ids: gesture.originals.map(idOf), copies: ids, follows }
-          : { ids, copies: [], follows };
+          ? { ids: gesture.originals.map(idOf), copies: ids, reshapes, follows }
+          : { ids, copies: [], reshapes, follows };
     }
     report(gesture.live, matrix);
   }
@@ -3414,14 +3452,16 @@ export default class WhiteboardEditor extends Component<Signature> {
    * but still exported as stored), and drawn in the edit layer as they
    * change it.  A transform maps each path's data as it's drawn here;
    * an Alt-drag's copies are drawn by their new IDs, their originals left be.
+   * A path only some of whose points move is reshaped (see `reshape`).
    * The arrows that follow a transform's paths are drawn as they follow
-   * (see `followArrow`), from their data as it's drawn here, unless they're
-   * among its paths, or are no longer arrows (see `arrowParts`).  An erase is
-   * replayed over the drawn paths (see `replayErase`), so it cuts what it
-   * cuts for its sender.  A path drawn as stored since
-   * (see `EditPreview.landed`), or one this tab's gesture is changing
-   * (see `ownPaths`), shows as it is here; a copy already drawn isn't
-   * drawn again.  Where two edits change one path, the later shows.
+   * (see `followArrow` and `followReshape`), from their data as it's drawn
+   * here, unless they're among its paths, or are no longer arrows
+   * (see `arrowParts`).  An erase is replayed over the drawn paths
+   * (see `replayErase`), so it cuts what it cuts for its sender.  A path
+   * drawn as stored since (see `EditPreview.landed`), or one this tab's
+   * gesture is changing (see `ownPaths`), shows as it is here; a copy already
+   * drawn isn't drawn again.  Where two edits change one path,
+   * the later shows.
    *
    * Nothing here is state:  it's redrawn from `@edits` and the drawing
    * whenever either changes.
@@ -3440,7 +3480,7 @@ export default class WhiteboardEditor extends Component<Signature> {
       keys.add(edit.key);
       const { landed } = edit;
       if (edit.kind === 'transform') {
-        const { copies, follows, ids, matrix } = edit;
+        const { copies, follows, ids, matrix, reshapes } = edit;
         ids.forEach((id, index) => {
           const path = drawn.get(id);
           if (!path || own.has(path)) return;
@@ -3451,15 +3491,32 @@ export default class WhiteboardEditor extends Component<Signature> {
           shown.set(previewId, { ...pathWith(path, d), id: previewId });
           if (!copy) hidden.add(path);
         });
+        for (const { id, ...points } of reshapes) {
+          const path = drawn.get(id);
+          if (!path || own.has(path) || landed.has(id)) continue;
+          const shape = this.shapeOf(path);
+          const item = { shape, edit: points, original: dataOf(path) };
+          shown.set(id, pathWith(path, movedData(item, matrix)));
+          hidden.add(path);
+        }
+        const changing = new Set([...ids, ...reshapes.map(({ id }) => id)]);
+        const targets = this.reshapedPaths(edit, drawn);
         for (const { id, ends } of follows) {
           const path = drawn.get(id);
-          if (!path || own.has(path) || landed.has(id) || ids.includes(id)) {
+          if (!path || own.has(path) || landed.has(id) || changing.has(id)) {
             continue;
           }
           const parts = arrowParts(this.shapeOf(path));
           if (!parts) continue;
-          const d = formatShape(followArrow(parts, ends, matrix));
-          shown.set(id, pathWith(path, d));
+          const shape =
+            targets.length > 0
+              ? followReshape(
+                  parts,
+                  findAttachments(parts, ends, targets),
+                  (target) => movedShape(target, matrix),
+                )
+              : followArrow(parts, ends, matrix);
+          shown.set(id, pathWith(path, formatShape(shape)));
           hidden.add(path);
         }
         continue;
@@ -3474,8 +3531,10 @@ export default class WhiteboardEditor extends Component<Signature> {
         }
       }
     }
-    for (const key of this.eraseReplays.keys()) {
-      if (!keys.has(key)) this.eraseReplays.delete(key);
+    for (const kept of [this.eraseReplays, this.reshaped]) {
+      for (const key of kept.keys()) {
+        if (!keys.has(key)) kept.delete(key);
+      }
     }
     for (const path of drawn.values()) {
       if (hidden.has(path)) {
@@ -3509,6 +3568,42 @@ export default class WhiteboardEditor extends Component<Signature> {
       // In order, as moving it to the end puts it on top.
       layer.append(element);
     }
+  }
+
+  /**
+   * Where the arrows that follow a reshape go depends on the paths they're
+   * attached to (see `findAttachments`), so those are kept as they were when
+   * it first showed:  they're saved, and so drawn as they end up,
+   * before the arrows are.
+   *
+   * @param edit - someone else's move
+   * @param drawn - every drawn path, by ID
+   * @returns the paths it moves, or none if it moves them all whole
+   */
+  private reshapedPaths(
+    edit: Extract<EditPreview, { kind: 'transform' }>,
+    drawn: Map<string, SVGPathElement>,
+  ): ReshapedPath[] {
+    const { key, ids, reshapes } = edit;
+    if (reshapes.length === 0) return [];
+    let paths = this.reshaped.get(key);
+    if (!paths) {
+      /**
+       * @param id - a path's
+       * @param points - which of its points move, if not all
+       * @returns it, as it is now, if it's drawn
+       */
+      const asDrawn = (id: string, points?: PointsEdit): ReshapedPath[] => {
+        const path = drawn.get(id);
+        return path ? [{ shape: this.shapeOf(path), edit: points }] : [];
+      };
+      paths = [
+        ...ids.flatMap((id) => asDrawn(id)),
+        ...reshapes.flatMap(({ id, ...points }) => asDrawn(id, points)),
+      ];
+      this.reshaped.set(key, paths);
+    }
+    return paths;
   }
 
   /**
@@ -4676,7 +4771,7 @@ export default class WhiteboardEditor extends Component<Signature> {
       <div
         role="toolbar"
         aria-label="Drawing tools"
-        class="@container overflow-clip border-b border-default-200 p-3"
+        class="overflow-clip border-b border-default-200 p-3 @container"
       >
         {{! On a narrow screen the groups wrap.  Each starts with a divider
             and a padding, the first's and the export menu's clear.  The

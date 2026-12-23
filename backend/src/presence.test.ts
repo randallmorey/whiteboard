@@ -7,6 +7,8 @@ import {
   MAX_EDIT_PATHS,
   MAX_ERASE_SCALE,
   MAX_NAME_LENGTH,
+  MAX_POINT_INDEX,
+  MAX_RESHAPE_POINTS,
   MAX_STROKE_POINTS,
   MIN_ERASE_SCALE,
   parseClientMessage,
@@ -37,6 +39,7 @@ const VALID = {
   },
   strokeEnd: { type: 'strokeEnd', pathId, cancelled: false },
   edit: { type: 'edit', ids: [pathId], copies: [] },
+  reshape: { type: 'reshape', id: pathId, anchors: [2, 3], handle: null },
   follow: { type: 'follow', ids: [pathId], ends: ['end'] },
   transform: { type: 'transform', matrix: [1, 0, 0, 1, 10.5, -20] },
   erase: { type: 'erase', scale: 0.5, points: [0, 0, 10.25, -20] },
@@ -211,6 +214,46 @@ test('an edit names 1 to 40 distinct paths, and as many distinct copies or none'
   ]) {
     assert.equal(
       parseClientMessage(sent({ ...VALID.edit, ...fields })),
+      undefined,
+      JSON.stringify(fields),
+    );
+  }
+});
+
+test('a reshape names a path and 1 to 512 distinct points, or a handle of one', () => {
+  const most = Array.from(
+    { length: MAX_RESHAPE_POINTS },
+    (_, index) => MAX_POINT_INDEX - index,
+  );
+
+  for (const fields of [
+    { anchors: most },
+    { anchors: [0] },
+    { anchors: [7], handle: 'in' },
+    { anchors: [7], handle: 'out' },
+  ]) {
+    const message = { ...VALID.reshape, ...fields };
+
+    assert.deepEqual(parseClientMessage(sent(message)), message);
+    assert.ok(sent(message).length < 4096, 'the most fit in a frame');
+  }
+
+  for (const fields of [
+    { id: 'not-a-uuid' },
+    { id: [pathId] },
+    { anchors: [] },
+    { anchors: [...most, 0] },
+    { anchors: [1, 1] },
+    { anchors: [-1] },
+    { anchors: [1.5] },
+    { anchors: [MAX_POINT_INDEX + 1] },
+    { anchors: ['1'] },
+    { anchors: 1 },
+    { anchors: [1], handle: 'both' },
+    { anchors: [1, 2], handle: 'in' },
+  ]) {
+    assert.equal(
+      parseClientMessage(sent({ ...VALID.reshape, ...fields })),
       undefined,
       JSON.stringify(fields),
     );

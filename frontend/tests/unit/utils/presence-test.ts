@@ -2,6 +2,8 @@ import { module, test } from 'qunit';
 import {
   MAX_EDIT_PATHS,
   MAX_LIVE_EDIT_PATHS,
+  MAX_RESHAPES,
+  MAX_RESHAPE_POINTS,
   MAX_STROKE_POINTS,
   parsePeerMessage,
   Presence,
@@ -452,6 +454,7 @@ module('Unit | Utility | presence', function (hooks) {
       const paths: LiveEditPaths = {
         ids: [STROKE.id],
         copies: [],
+        reshapes: [],
         follows: [],
       };
       h.presence.transformEdit(paths, moveBy(1.234, 0));
@@ -492,6 +495,7 @@ module('Unit | Utility | presence', function (hooks) {
       const paths: LiveEditPaths = {
         ids: [STROKE.id],
         copies: [COPY],
+        reshapes: [],
         follows: [],
       };
       h.presence.transformEdit(paths, moveBy(1, 1));
@@ -512,6 +516,7 @@ module('Unit | Utility | presence', function (hooks) {
       const paths: LiveEditPaths = {
         ids: [STROKE.id],
         copies: [],
+        reshapes: [],
         follows: [],
       };
       h.presence.transformEdit(paths, moveBy(1, 0));
@@ -531,6 +536,7 @@ module('Unit | Utility | presence', function (hooks) {
       const paths: LiveEditPaths = {
         ids: [STROKE.id],
         copies: [],
+        reshapes: [],
         follows: [],
       };
       h.presence.transformEdit(paths, moveBy(1, 0));
@@ -553,7 +559,10 @@ module('Unit | Utility | presence', function (hooks) {
 
     test('a long selection is named in several messages, and one too long not at all', function (assert) {
       const ids = uuids(MAX_EDIT_PATHS * 2 + 3);
-      h.presence.transformEdit({ ids, copies: [], follows: [] }, moveBy(1, 1));
+      h.presence.transformEdit(
+        { ids, copies: [], reshapes: [], follows: [] },
+        moveBy(1, 1),
+      );
       const named = h
         .take()
         .filter(
@@ -574,6 +583,7 @@ module('Unit | Utility | presence', function (hooks) {
       const tooMany = {
         ids: uuids(MAX_LIVE_EDIT_PATHS + 1),
         copies: [],
+        reshapes: [],
         follows: [],
       };
       h.presence.transformEdit(tooMany, moveBy(1, 1));
@@ -588,6 +598,7 @@ module('Unit | Utility | presence', function (hooks) {
       const paths: LiveEditPaths = {
         ids: [STROKE.id],
         copies: [],
+        reshapes: [],
         follows: ids.map((id, index) => ({
           id,
           ends: index % 2 ? 'start' : 'end',
@@ -614,13 +625,70 @@ module('Unit | Utility | presence', function (hooks) {
       );
     });
 
+    test('a path only some of whose points move is named by them, after those moved whole', function (assert) {
+      const paths: LiveEditPaths = {
+        ids: [STROKE.id],
+        copies: [],
+        reshapes: [
+          { id: OTHER_STROKE, anchors: [1, 2], handle: null },
+          { id: COPY, anchors: [4], handle: 'in' },
+        ],
+        follows: [{ id: uuids(1)[0] ?? '', ends: 'end' }],
+      };
+      h.presence.transformEdit(paths, moveBy(1, 1));
+
+      const sent = h.take();
+      assert.deepEqual(
+        sent.map(({ type }) => type),
+        ['edit', 'reshape', 'reshape', 'follow', 'transform'],
+      );
+      assert.deepEqual(sent.slice(1, 3), [
+        { type: 'reshape', id: OTHER_STROKE, anchors: [1, 2], handle: null },
+        { type: 'reshape', id: COPY, anchors: [4], handle: 'in' },
+      ]);
+    });
+
+    test('many points are named in several messages, and too many not at all', function (assert) {
+      /**
+       * @param count - how many points
+       * @returns a path with that many moving, and nothing else
+       */
+      const reshaping = (count: number): LiveEditPaths => ({
+        ids: [],
+        copies: [],
+        reshapes: [
+          {
+            id: STROKE.id,
+            anchors: Array.from({ length: count }, (_, index) => index),
+            handle: null,
+          },
+        ],
+        follows: [],
+      });
+      const most = MAX_RESHAPES * MAX_RESHAPE_POINTS;
+      h.presence.transformEdit(reshaping(most), moveBy(1, 1));
+      const sent = h
+        .take()
+        .flatMap((message) =>
+          message.type === 'reshape' ? [message.anchors] : [],
+        );
+      assert.strictEqual(sent.length, MAX_RESHAPES);
+      assert.strictEqual(new Set(sent.flat()).size, most, 'each named once');
+      h.presence.endEdit(false);
+      h.take();
+
+      h.presence.transformEdit(reshaping(most + 1), moveBy(1, 1));
+      h.presence.endEdit(false);
+      assert.deepEqual(h.take(), [], 'only its result is seen');
+    });
+
     test('a gesture whose paths and arrows are too many to show is not sent', function (assert) {
       const follows = uuids(MAX_LIVE_EDIT_PATHS).map((id) => ({
         id,
         ends: 'end' as const,
       }));
       h.presence.transformEdit(
-        { ids: [STROKE.id], copies: [], follows },
+        { ids: [STROKE.id], copies: [], reshapes: [], follows },
         moveBy(1, 1),
       );
       h.presence.endEdit(false);
@@ -628,7 +696,12 @@ module('Unit | Utility | presence', function (hooks) {
       assert.deepEqual(h.take(), [], 'only its result is seen');
 
       h.presence.transformEdit(
-        { ids: [STROKE.id], copies: [], follows: follows.slice(1) },
+        {
+          ids: [STROKE.id],
+          copies: [],
+          reshapes: [],
+          follows: follows.slice(1),
+        },
         moveBy(1, 1),
       );
       assert.strictEqual(
@@ -642,6 +715,7 @@ module('Unit | Utility | presence', function (hooks) {
       const paths: LiveEditPaths = {
         ids: [STROKE.id],
         copies: [],
+        reshapes: [],
         follows: [{ id: COPY, ends: 'both' }],
       };
       h.refused.add('follow');
@@ -660,11 +734,13 @@ module('Unit | Utility | presence', function (hooks) {
       const first: LiveEditPaths = {
         ids: [STROKE.id],
         copies: [],
+        reshapes: [],
         follows: [],
       };
       const second: LiveEditPaths = {
         ids: [STROKE.id],
         copies: [],
+        reshapes: [],
         follows: [],
       };
       h.presence.transformEdit(first, moveBy(1, 1));
@@ -709,7 +785,7 @@ module('Unit | Utility | presence', function (hooks) {
 
     test('an erase cancels a transform left unended', function (assert) {
       h.presence.transformEdit(
-        { ids: [STROKE.id], copies: [], follows: [] },
+        { ids: [STROKE.id], copies: [], reshapes: [], follows: [] },
         moveBy(1, 1),
       );
       h.presence.eraseEdit({ x: 1, y: 1 }, 0.5);
@@ -745,6 +821,7 @@ module('Unit | Utility | presence', function (hooks) {
       const paths: LiveEditPaths = {
         ids: [STROKE.id],
         copies: [],
+        reshapes: [],
         follows: [],
       };
       h.presence.transformEdit(paths, moveBy(1, 1));
@@ -1011,6 +1088,47 @@ module('Unit | Utility | presence', function (hooks) {
       );
     });
 
+    test('a transform shows the points named of a path, in however many messages', function (assert) {
+      /**
+       * @param id - a path's
+       * @param anchors - which of its points
+       */
+      const names = (id: string, ...anchors: number[]) => {
+        h.receive({
+          type: 'reshape',
+          from: ALICE.id,
+          id,
+          anchors,
+          handle: null,
+        });
+      };
+      names(STROKE.id, 1, 2);
+      names(STROKE.id, 3);
+      names(COPY, 0);
+      h.receive({
+        type: 'edit',
+        from: ALICE.id,
+        ids: [OTHER_STROKE],
+        copies: [],
+      });
+      assert.deepEqual(h.presence.edits, [], 'not before its transform');
+      h.receive({ type: 'transform', from: ALICE.id, matrix: moveBy(5, 6) });
+
+      const [edit] = h.presence.edits;
+      if (edit?.kind !== 'transform') throw new Error('Expected a transform');
+      assert.deepEqual(edit.reshapes, [
+        { id: STROKE.id, anchors: [1, 2, 3], handle: null },
+        { id: COPY, anchors: [0], handle: null },
+      ]);
+      assert.deepEqual(edit.ids, [OTHER_STROKE]);
+
+      h.presence.landed(COPY);
+      assert.deepEqual([...(h.presence.edits[0]?.landed ?? [])], [COPY]);
+
+      names(COPY, 1);
+      assert.deepEqual(h.presence.edits, [], 'one after it starts another');
+    });
+
     test('a follow with no transform named before it is ignored', function (assert) {
       h.receive({ type: 'follow', from: ALICE.id, ids: [COPY], ends: ['end'] });
       h.receive({ type: 'erase', from: BOB.id, scale: 1, points: [1, 1] });
@@ -1147,6 +1265,9 @@ module('Unit | Utility | presence', function (hooks) {
       { type: 'strokeEnd', from: 'a', pathId, cancelled: false },
       { type: 'edit', from: 'a', ids: [pathId], copies: [] },
       { type: 'edit', from: 'a', ids: [pathId], copies: [COPY] },
+      { type: 'reshape', from: 'a', id: pathId, anchors: [0, 9], handle: null },
+      { type: 'reshape', from: 'a', id: pathId, anchors: [1], handle: 'in' },
+      { type: 'reshape', from: 'a', id: pathId, anchors: [1], handle: 'out' },
       { type: 'follow', from: 'a', ids: [pathId], ends: ['end'] },
       {
         type: 'follow',
@@ -1222,6 +1343,20 @@ module('Unit | Utility | presence', function (hooks) {
       { type: 'edit', from: 'a', ids: [pathId, pathId], copies: [] },
       { type: 'edit', from: 'a', ids: [pathId], copies: [COPY, pathId] },
       { type: 'edit', from: 'a', ids: uuids(MAX_EDIT_PATHS + 1), copies: [] },
+      { type: 'reshape', from: 'a', id: 'x', anchors: [0], handle: null },
+      { type: 'reshape', from: 'a', id: 1, anchors: [0], handle: null },
+      { type: 'reshape', from: 'a', id: pathId, anchors: [], handle: null },
+      { type: 'reshape', from: 'a', id: pathId, anchors: 0, handle: null },
+      { type: 'reshape', from: 'a', id: pathId, anchors: [-1], handle: null },
+      { type: 'reshape', from: 'a', id: pathId, anchors: [0.5], handle: null },
+      {
+        type: 'reshape',
+        from: 'a',
+        id: pathId,
+        anchors: Array.from({ length: MAX_RESHAPE_POINTS + 1 }, () => 0),
+        handle: null,
+      },
+      { type: 'reshape', from: 'a', id: pathId, anchors: [0], handle: 'both' },
       { type: 'follow', from: 'a', ids: [], ends: [] },
       {
         type: 'follow',
