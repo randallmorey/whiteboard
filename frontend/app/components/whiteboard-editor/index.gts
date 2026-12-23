@@ -30,6 +30,9 @@ import {
   isPathData,
   mapNodes,
   parseShape,
+  segmentEnds,
+  type HandleSide,
+  type Node as PathNode,
   type Point,
   type Shape,
 } from 'whiteboard-frontend/utils/path-data';
@@ -37,6 +40,7 @@ import {
   eraseShape,
   pathBounds,
   shapeIntersectsRect,
+  spotOnShape,
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/path-geometry';
 import { smoothPath } from 'whiteboard-frontend/components/whiteboard-editor/utils/smooth-path';
 import {
@@ -49,10 +53,19 @@ import {
   reversed,
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/recognize-arrow';
 import {
+  deletePoints,
+  reshape,
+  withGlued,
+  type PointsEdit,
+} from 'whiteboard-frontend/components/whiteboard-editor/utils/edit-points';
+import {
   arrowParts,
   attachedEnds,
+  findAttachments,
   followArrow,
+  followReshape,
   type ArrowParts,
+  type Attachments,
   type Ends,
   type Target,
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/sticky-arrows';
@@ -60,7 +73,9 @@ import {
   applyMatrix,
   distanceToSegment,
   inflateRect,
+  nearestPoint,
   pointsOf,
+  rectContains,
   rectFromPoints,
   rectsIntersect,
   rotationAbout,
@@ -90,7 +105,12 @@ import {
   transformCursor,
   type TransformKind,
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/cursors';
-import { samePaths } from 'whiteboard-frontend/components/whiteboard-editor/utils/selection';
+import {
+  addPoints,
+  isSelected,
+  removePoints,
+  samePaths,
+} from 'whiteboard-frontend/components/whiteboard-editor/utils/selection';
 import {
   MAX_GROUP_DEPTH,
   copyGroups,
@@ -120,7 +140,7 @@ import type DownloadsService from 'whiteboard-frontend/services/downloads';
 /**
  * What dragging on the canvas does.
  */
-export type Tool = 'select' | 'pan' | 'marker' | 'eraser';
+export type Tool = 'select' | 'direct' | 'pan' | 'marker' | 'eraser';
 
 /**
  * Screen px a smoothed stroke may stray from the drawn one, so smoothing
@@ -140,9 +160,17 @@ const SIMPLIFY_TOLERANCE_PX = 6;
 const MARQUEE_TOLERANCE_PX = 0.25;
 
 /**
- * Screen px the select tool's press must travel to become a drag.  A click
- * drifts a pixel or two, and moving things by that would make every selection
- * an edit (and a save).  3px is past the drift but short of any intended move.
+ * Screen px a press may be from a point or a handle and still grab it with
+ * direct selection:  a little past how they're drawn, so they're easy to hit,
+ * but no farther, so the line between them can be pressed too.
+ */
+export const POINT_REACH_PX = 6;
+
+/**
+ * Screen px the selection tools' presses must travel to become a drag.
+ * A click drifts a pixel or two, and moving things by that would make every
+ * selection an edit (and a save).  3px is past the drift but short of any
+ * intended move.
  */
 export const DRAG_THRESHOLD_PX = 3;
 
@@ -154,7 +182,7 @@ export const DRAG_THRESHOLD_PX = 3;
 export const ERASER_RADIUS_PX = 8;
 
 /**
- * `iconPath` is a stroked 24px icon.
+ * `iconPath` is a 24px icon:  stroked, or if it's `solid`, filled.
  */
 interface ToolButton {
   id: Tool;
@@ -165,6 +193,7 @@ interface ToolButton {
    */
   key: string;
   iconPath: string;
+  solid?: boolean;
 }
 
 /**
@@ -177,6 +206,17 @@ const TOOLS: ToolButton[] = [
     label: 'Select',
     key: 'V',
     iconPath: 'M6 3v16l4-4 2.75 6 2.25-1-2.75-5.75h5.25L6 3Z',
+  },
+  {
+    // One in the same style, solid, as Illustrator's is, to tell it from
+    // Select's:  a pointer on an arc, with squares for the arc's anchors.
+    // Every subpath winds clockwise, so where they overlap, they join.
+    id: 'direct',
+    label: 'Direct selection',
+    key: 'A',
+    solid: true,
+    iconPath:
+      'M5.41 13.07A10.75 10.75 0 0 1 21.3 6.49L20.54 7.78A9.25 9.25 0 0 0 6.87 13.44ZM4.64 11.76h3v3h-3ZM10.5 5h3v3h-3ZM19.42 5.63h3v3h-3ZM12 6.5l9.38 9.38h-3.44l2.5 5.31-2.19.94-2.5-5.63-3.75 3.75V6.5Z',
   },
   {
     // Heroicons' `hand-raised`.
@@ -445,10 +485,11 @@ export function nudgeOf(event: ShortcutKeys): Point | undefined {
 }
 
 /**
- * Reads the tool keys:  V selects, H pans (the hand), M draws and E erases,
- * as in most drawing apps' V, H and E.  Plain letters, so any modifier makes
- * it another shortcut, Shift included (Figma's Shift-letters are other tools),
- * but Caps Lock, which only changes the case, doesn't.
+ * Reads the tool keys:  V selects, A selects points, H pans (the hand),
+ * M draws and E erases, as in most drawing apps' V, H and E, and as in
+ * Illustrator's A.  Plain letters, so any modifier makes it another shortcut,
+ * Shift included (Figma's Shift-letters are other tools), but Caps Lock,
+ * which only changes the case, doesn't.
  *
  * @param event - a `keydown`
  * @returns the tool the key chooses, if it's a tool key
@@ -496,12 +537,15 @@ interface HistoryStep {
 
 /**
  * A selected path as the overlay draws it.  `color` is its color class,
- * so the overlay can stand out from it (see `overlayStroke`).
+ * so the overlay can stand out from it (see `overlayStroke`).  `points` are
+ * the anchors that direct selection has selected, by index (see `Shape`);
+ * the select tool, which takes paths whole, leaves them out.
  */
 interface Selection {
   path: SVGPathElement;
   d: string;
   color: string | null;
+  points?: readonly number[] | undefined;
 }
 
 /**
@@ -513,7 +557,7 @@ interface ScreenPoint {
 }
 
 /**
- * The select tool's press, which stays a click, ignoring moves, until it
+ * A selection tool's press, which stays a click, ignoring moves, until it
  * passes `DRAG_THRESHOLD_PX`.
  */
 interface Press extends ScreenPoint {
@@ -524,24 +568,30 @@ interface Press extends ScreenPoint {
  * A selected path being moved, scaled or rotated.  `shape` is as it was at
  * the start, and `start` its data as this app writes it, which stored data
  * needn't match, so a drag back to the start is no edit.  `original` is its
- * data as it was, byte for byte, for undo.
+ * data as it was, byte for byte, for undo.  `points` are its selected anchors
+ * (see `Selection`), and `edit` which of its points move, if not all.
  */
 interface TransformItem {
   path: SVGPathElement;
   shape: Shape;
   start: string;
   original: string;
+  points?: readonly number[] | undefined;
+  edit?: PointsEdit | undefined;
 }
 
 /**
  * An arrow attached to what a move, scale or rotate moves (see `followArrow`),
  * which follows it, though it isn't selected.  `parts` and `start` are as it
  * was at the start, as for a `TransformItem`, and so is `original`, for undo.
+ * `attachments` are where on it it's attached, if only some of the points of
+ * what moves do (see `followReshape`).
  */
 interface FollowItem {
   path: SVGPathElement;
   parts: ArrowParts;
   ends: Ends;
+  attachments?: Attachments<TransformItem> | undefined;
   start: string;
   original: string;
 }
@@ -634,8 +684,9 @@ interface StrokeDrag {
 }
 
 /**
- * A move of the selection.  Alt held as it's pressed drags copies instead,
- * leaving the selected paths where they are, as in Illustrator.
+ * A move of the selection:  its paths, or with direct selection, its points,
+ * or a handle of one.  Alt held as the select tool presses drags copies
+ * instead, leaving the selected paths where they are, as in Illustrator.
  */
 interface MoveDrag {
   tool: 'move';
@@ -1146,46 +1197,155 @@ function selectPath(path: SVGPathElement): Selection {
 }
 
 /**
+ * @param selection - the selected path
+ * @param selection.color - its color class
+ * @returns whether it's in the primary color, as the overlay is
+ */
+function isBlue({ color }: Selection): boolean {
+  const blue: StrokeColor = 'text-primary-500';
+  return color === blue;
+}
+
+/**
  * The overlay draws in the primary color, which a blue path shares, so over
  * one it draws in white instead.
  *
  * @param selection - the selected path
- * @param selection.color - its color class
  * @returns the stroke class for its overlay
  */
-function overlayStroke({ color }: Selection): string {
-  const blue: StrokeColor = 'text-primary-500';
-  return color === blue ? 'stroke-white' : 'stroke-primary-500';
+function overlayStroke(selection: Selection): string {
+  return isBlue(selection) ? 'stroke-white' : 'stroke-primary-500';
+}
+
+/**
+ * Direct selection's points are drawn in the primary color even over a blue
+ * path, as its handles are, which may be off it, where white wouldn't show.
+ * They stand out from it by an edge in the background's color instead.
+ *
+ * @param selection - the selected path
+ * @returns whether its points need that edge
+ */
+function edgesPoints(selection: Selection): boolean {
+  return selection.points !== undefined && isBlue(selection);
+}
+
+/**
+ * Points are only told apart by their index, so once a path's data has
+ * changed, they only stay selected if it has as many as before.
+ *
+ * @param selection - a path as it was selected
+ * @returns it, selected, as it is now, or nothing if its points are lost
+ */
+function reselect(
+  selection: Pick<Selection, 'path' | 'd' | 'points'>,
+): Selection[] {
+  const { path, d, points } = selection;
+  const current = selectPath(path);
+  if (!points) return [current];
+  const count = allNodes(parseShape(current.d)).length;
+  if (count !== allNodes(parseShape(d)).length) return [];
+  return [{ ...current, points }];
+}
+
+/**
+ * @param items - paths dragged or nudged
+ * @returns them, selected, as they are now (see `reselect`)
+ */
+function reselectItems(items: readonly TransformItem[]): Selection[] {
+  return items.flatMap(({ path, original, points }) =>
+    reselect({ path, d: original, points }),
+  );
 }
 
 /**
  * @param selections - the selected paths
+ * @param handle - for a drag of a handle of the only point selected, which
  * @returns them, to drag from where they are
  */
-function transformItems(selections: readonly Selection[]): TransformItem[] {
-  return selections.map(({ path, d }) => {
+function transformItems(
+  selections: readonly Selection[],
+  handle: HandleSide | null = null,
+): TransformItem[] {
+  return selections.map(({ path, d, points }) => {
     const shape = parseShape(d);
-    return { path, shape, start: formatShape(shape), original: d };
+    // With every point selected, it moves whole.
+    const partly = points && (handle || points.length < allNodes(shape).length);
+    return {
+      path,
+      shape,
+      start: formatShape(shape),
+      original: d,
+      points,
+      edit: partly ? { anchors: points, handle } : undefined,
+    };
   });
 }
 
 /**
- * Maps each path from its shape at the start, and redraws it.
+ * @param item - a dragged path
+ * @param item.shape - its shape at the start
+ * @param item.edit - which of its points move, if not all
+ * @param matrix - in drawing coordinates
+ * @returns its shape, moved
+ */
+function movedShape(
+  { shape, edit }: Pick<TransformItem, 'shape' | 'edit'>,
+  matrix: AffineMatrix,
+): Shape {
+  return edit ? reshape(shape, edit, matrix) : mapNodes(shape, matrix);
+}
+
+/**
+ * Maps each path from its shape at the start, and redraws it.  One whose
+ * points would leave the API's range (see `isPathData`) stays as it was.
  *
  * @param items - the dragged paths
  * @param matrix - in drawing coordinates
  * @returns the mapped selection
  */
 function transform(items: TransformItem[], matrix: AffineMatrix): Selection[] {
-  return items.map(({ path, shape }) => {
-    const d = formatShape(mapNodes(shape, matrix));
+  return items.map((item) => {
+    const { path, points, edit, original } = item;
+    const moved = formatShape(movedShape(item, matrix));
+    const d = edit && !isPathData(moved) ? original : moved;
     path.setAttribute('d', d);
-    return { path, d, color: path.getAttribute('class') };
+    return { path, d, color: path.getAttribute('class'), points };
   });
 }
 
 /**
- * Maps each arrow as what it's attached to is mapped (see `followArrow`),
+ * Where each arrow goes as what it's attached to is mapped
+ * (see `followArrow`), or as some of its points are (see `followReshape`).
+ *
+ * @param followers - the arrows following the dragged paths
+ * @param matrix - in drawing coordinates
+ * @returns each arrow's data, in the same order
+ */
+function followedData(
+  followers: readonly FollowItem[],
+  matrix: AffineMatrix,
+): string[] {
+  const shapes = new Map<TransformItem, Shape>();
+  /**
+   * @param item - a dragged path
+   * @returns its shape, moved, found once for every arrow attached to it
+   */
+  const shapeOf = (item: TransformItem) => {
+    const shape = shapes.get(item) ?? movedShape(item, matrix);
+    shapes.set(item, shape);
+    return shape;
+  };
+  return followers.map(({ parts, ends, attachments }) =>
+    formatShape(
+      attachments
+        ? followReshape(parts, attachments, shapeOf)
+        : followArrow(parts, ends, matrix),
+    ),
+  );
+}
+
+/**
+ * Maps each arrow as what it's attached to is mapped (see `followedData`),
  * and redraws it.  One that would leave the API's range (see `isPathData`)
  * stays as it was.
  *
@@ -1193,10 +1353,11 @@ function transform(items: TransformItem[], matrix: AffineMatrix): Selection[] {
  * @param matrix - in drawing coordinates
  */
 function follow(followers: readonly FollowItem[], matrix: AffineMatrix): void {
-  for (const { path, parts, ends, original } of followers) {
-    const d = formatShape(followArrow(parts, ends, matrix));
+  const data = followedData(followers, matrix);
+  followers.forEach(({ path, original }, index) => {
+    const d = data[index];
     path.setAttribute('d', isPathData(d) ? d : original);
-  }
+  });
 }
 
 /**
@@ -1260,12 +1421,53 @@ function squares(points: Point[]): string[] {
 }
 
 /**
+ * Every anchor of a selected path is shown, so it's clear which others direct
+ * selection could select.
+ *
  * @param selection - the selected path
  * @param selection.d - its data
- * @returns each anchor's marker path data
+ * @param selection.points - its selected anchors; all, if left out
+ * @returns each anchor's marker path data, and whether it's selected
  */
-function anchorMarkers({ d }: Selection): string[] {
-  return squares(allNodes(parseShape(d)).map(({ point }) => point));
+function anchorMarkers({
+  d,
+  points,
+}: Selection): { d: string; selected: boolean }[] {
+  const selected = points && new Set(points);
+  return allNodes(parseShape(d)).map(({ point }, index) => ({
+    d: marker(point),
+    selected: !selected || selected.has(index),
+  }));
+}
+
+/**
+ * A handle as the overlay draws it:  a dot, and the line from its anchor.
+ */
+interface HandleMarker {
+  side: HandleSide;
+  point: Point;
+  line: string;
+  dot: string;
+}
+
+/**
+ * A handle on its anchor can't be seen or grabbed apart from it,
+ * so it's left out.
+ *
+ * @param node - an anchor
+ * @returns its handles, `in` first
+ */
+function handleMarkers(node: PathNode): HandleMarker[] {
+  const { x, y } = node.point;
+  return (['in', 'out'] as const).flatMap((side) => {
+    const point = node[side];
+    if (!point || (point.x === x && point.y === y)) return [];
+    const line = formatPath([
+      { type: 'M', values: [x, y] },
+      { type: 'L', values: [point.x, point.y] },
+    ]);
+    return [{ side, point, line, dot: marker(point) }];
+  });
 }
 
 /**
@@ -1398,13 +1600,14 @@ interface Signature {
 }
 
 /**
- * An SVG whiteboard editor:  marker, eraser, select and pan tools,
- * with stroke color and size.  A marker stroke is smoothed as it ends, or,
- * if it's clearly an ellipse, a rectangle or a triangle, replaced with that
- * shape, or if it's clearly an arrow, given a clean head; a head drawn on its
- * own at either end of the stroke just before joins it (see `endStroke`).
+ * An SVG whiteboard editor:  marker, eraser, select, direct selection and pan
+ * tools, with stroke color and size.  A marker stroke is smoothed as it ends,
+ * or, if it's clearly an ellipse, a rectangle or a triangle, replaced with
+ * that shape, or if it's clearly an arrow, given a clean head; a head drawn
+ * on its own at either end of the stroke just before joins it
+ * (see `endStroke`).
  *
- * V, H, M and E choose the tools (see `toolShortcut`).  Holding Space pans
+ * V, A, H, M and E choose the tools (see `toolShortcut`).  Holding Space pans
  * with any tool, as does dragging with the middle button (see `onDragStart`).
  * Escape cancels a drag, else deselects (see `onEscape`).
  *
@@ -1426,6 +1629,14 @@ interface Signature {
  * Shift-click toggles, and a Shift-marquee adds.  Mod-a selects every path
  * (see `selectAll`).  Delete and Backspace delete the selection,
  * and the arrow keys nudge it (see `nudge`).
+ *
+ * Direct selection selects a path's points, not the path (see `startDirect`),
+ * ignoring groups:  a click takes a point, or the two either side of a line,
+ * and a marquee those inside it.  Dragging or nudging them reshapes the path
+ * (see `reshape`), Delete takes them out, healing it (see `deletePoints`),
+ * and a lone one shows its handles, which drag its curve (see `handles`).
+ * Whatever else acts on a selection, such as restyling, copying and cutting,
+ * takes its paths whole.  There's no bounding box.
  *
  * Groups are stored on their paths, as a board is a flat list (see `itemOf`):
  * Mod-g groups two or more selected items, nesting groups in the new one,
@@ -1477,9 +1688,11 @@ interface Signature {
  * curve kept (see `followArrow`).  Nothing is stored of it:  which paths it's
  * attached to is read from the drawing as the gesture starts
  * (see `findFollowers`), so an arrow is attached as it's drawn, gap and all,
- * without being moved.  An arrow moved itself, even by its group, moves whole,
- * as before, and an Alt-drag's copies have nothing attached.  The path and
- * its arrows are one step of the history, so one undo takes back both.
+ * without being moved.  Where only some of a path's points move, each end
+ * goes with the part of it nearest (see `followReshape`).  An arrow moved
+ * itself, even by its group, moves whole, as before, and an Alt-drag's copies
+ * have nothing attached.  The path and its arrows are one step of the history,
+ * so one undo takes back both.
  *
  * Copy, cut and paste use the system clipboard (see `clipboard`), so paths
  * paste between boards.  Copies are this app's own SVG (see `copy`),
@@ -1717,6 +1930,12 @@ export default class WhiteboardEditor extends Component<Signature> {
   private nudged?: HistoryStep;
 
   /**
+   * Which points that nudge moved, for direct selection, so nudging others of
+   * the same path is another step.
+   */
+  private nudgedPoints = '';
+
+  /**
    * The last plain marker stroke, and the step it recorded, which a separate
    * arrowhead joins while it's still the last edit (see `lastStroke`).
    * Redo puts the same step back, so it still counts.
@@ -1843,7 +2062,8 @@ export default class WhiteboardEditor extends Component<Signature> {
       } else {
         this.copy(data);
         event.preventDefault();
-        if (event.type === 'cut') this.deleteSelection();
+        // Whole, as they were copied, even with direct selection.
+        if (event.type === 'cut') this.deletePaths();
       }
     };
 
@@ -2189,13 +2409,15 @@ export default class WhiteboardEditor extends Component<Signature> {
    * As tight as the paths' shape (see `pathBounds`), along axes turned
    * by `boxAngle`.  Derived, not stored:  every move, scale and rotate
    * replaces the selection, and scaling or turning along the box's axes keeps
-   * it tight.  None during a marquee, or for a dot, which has no size.
+   * it tight.  None during a marquee, or for a dot, which has no size, or for
+   * direct selection, whose points only move.
    *
    * @returns the box, or `null`
    */
   @cached
   get box(): OrientedBox | null {
     const { boxAngle: angle, selections } = this;
+    if (this.tool === 'direct') return null;
     if (this.marquee || selections.length === 0) return null;
     const unturn = rotationAbout({ x: 0, y: 0 }, -angle);
     const rect = unionRects(
@@ -2203,6 +2425,38 @@ export default class WhiteboardEditor extends Component<Signature> {
     );
     if (rect.width === 0 && rect.height === 0) return null;
     return orientedBounds(rect, angle);
+  }
+
+  /**
+   * Only for a lone point, as with more, which ones a drag moves would
+   * be unclear.  Points that go together count as one (see `withGlued`),
+   * the first of which has the handles, as an arrow's tail does at its tip.
+   * Derived from the selection's data, which a drag replaces on every move,
+   * so they follow it.
+   *
+   * @returns the direct selection's handles, if it has any
+   */
+  @cached
+  get handles(): HandleMarker[] {
+    const [selection, ...others] = this.selections;
+    if (!selection?.points || others.length > 0) return [];
+    const { d, points } = selection;
+    const [anchor] = points;
+    assert('A selected path has a selected point', anchor !== undefined);
+    const shape = parseShape(d);
+    if (withGlued(shape, [anchor]).length < points.length) return [];
+    const node = allNodes(shape)[anchor];
+    // Mid-drag, a closed path's last point may be on its first, as one.
+    return node ? handleMarkers(node) : [];
+  }
+
+  /**
+   * @returns what the delete button deletes
+   */
+  get deleteLabel(): string {
+    return this.tool === 'direct'
+      ? 'Delete selected points'
+      : 'Delete selected paths';
   }
 
   /**
@@ -2282,19 +2536,44 @@ export default class WhiteboardEditor extends Component<Signature> {
   }
 
   /**
-   * Only the select tool keeps the selection.
+   * Only the selection tools keep the selection:  from Select to Direct
+   * selection, with every point selected, and back, whole items
+   * (see `wholeItems`).
    *
    * @param tool - the tool
    */
   @action
   selectTool(tool: Tool): void {
     this.endGesture();
+    const previous = this.tool;
     this.tool = tool;
-    if (tool !== 'select') this.selections = [];
+    if (tool !== 'select' && tool !== 'direct') {
+      this.selections = [];
+    } else if (tool !== previous && !this.nothingSelected) {
+      const paths = this.selections.map(({ path }) => path);
+      this.selections = (
+        tool === 'select' ? this.wholeItems(paths) : paths
+      ).map(this.selectWhole);
+      this.showStyleOf(this.selections);
+    }
     // The pointer is on the toolbar, or, after a key, shows the outline once
     // it next moves (see `onHover`).
     this.eraser = null;
   }
+
+  /**
+   * @param path - a drawn path
+   * @returns it, selected as the tool does it:  with direct selection,
+   *          every point of it
+   */
+  private selectWhole = (path: SVGPathElement): Selection => {
+    const selection = selectPath(path);
+    if (this.tool !== 'direct') return selection;
+    return {
+      ...selection,
+      points: allNodes(this.shapeOf(path)).map((_, index) => index),
+    };
+  };
 
   /**
    * Mid-drag, cancels the drag (see `cancelGesture`), and nothing else,
@@ -2361,7 +2640,7 @@ export default class WhiteboardEditor extends Component<Signature> {
       ]) {
         path.setAttribute('d', original);
       }
-      this.selections = gesture.items.map(({ path }) => selectPath(path));
+      this.selections = reselectItems(gesture.items);
       if ('box' in gesture) this.boxAngle = gesture.box.angle;
     }
     this.renderEdits();
@@ -2386,8 +2665,7 @@ export default class WhiteboardEditor extends Component<Signature> {
       this.args.onUpdate(before.id, { strokeColor: color });
     }
     // So the overlay follows the new color (see `overlayStroke`).
-    if (changes.length > 0)
-      this.selections = this.selections.map(({ path }) => selectPath(path));
+    if (changes.length > 0) this.selections = this.selections.flatMap(reselect);
     this.record(changes);
   }
 
@@ -2416,10 +2694,47 @@ export default class WhiteboardEditor extends Component<Signature> {
   /**
    * The delete button, Delete and Backspace (see `onKeyDown`) all come here,
    * so they can't drift apart; each checks `nothingSelected` first.
+   * With direct selection, only the selected points go.
    */
   @action
   deleteSelection(): void {
     this.endGesture();
+    if (this.tool === 'direct') this.deleteSelectedPoints();
+    else this.deletePaths();
+  }
+
+  /**
+   * One edit:  takes out each selected path's selected points, healing it
+   * (see `deletePoints`), or deletes it, if that leaves nothing.  The arrows
+   * attached to it stay put, as when it's erased.  Nothing is left selected.
+   */
+  private deleteSelectedPoints(): void {
+    const changes = [...this.selections]
+      .sort((a, b) => byDrawingOrder(a.path, b.path))
+      .map(({ path, points }): PathChange => {
+        assert('Direct selection selects points', points);
+        const before = pathOf(path);
+        const { id } = before;
+        const left = deletePoints(parseShape(before.d), points);
+        if (left.length === 0) {
+          path.remove();
+          this.args.onDelete(id);
+          return { id, before, after: null };
+        }
+        const d = formatShape(left);
+        path.setAttribute('d', d);
+        this.args.onUpdate(id, { d });
+        return { id, before, after: pathOf(path) };
+      });
+    this.selections = [];
+    this.countPaths();
+    this.record(changes);
+  }
+
+  /**
+   * One edit:  deletes the selected paths, whole.
+   */
+  private deletePaths(): void {
     // Bottom to top, so undo puts them back in the same order.
     const changes = this.selections
       .map(({ path }) => path)
@@ -2508,10 +2823,10 @@ export default class WhiteboardEditor extends Component<Signature> {
    * with a new ID, in new groups grouped as the copied ones are
    * (see `copyGroups`), on top, in the order given, and reported as created,
    * so it's saved like a stroke.  They become the selection, switching to
-   * the select tool, which is the only one that keeps one, and focusing
-   * the canvas, so Delete and the arrow keys act on them at once
-   * (see `focusCanvas`).  Placed by `pasteOffset`; if that would take a path
-   * out of the API's range (see `isPathData`), nothing is added.
+   * the select tool from any that doesn't keep one, and focusing the canvas,
+   * so Delete and the arrow keys act on them at once (see `focusCanvas`).
+   * Placed by `pasteOffset`; if that would take a path out of the API's range
+   * (see `isPathData`), nothing is added.
    *
    * @param copied - the paths, bottom to top
    * @returns whether anything was added
@@ -2581,9 +2896,10 @@ export default class WhiteboardEditor extends Component<Signature> {
    * group, inside the groups each was in, so a group grouped with others is
    * nested in the new one.  Each path is reported with its new groups,
    * and stays where it's stacked.  The whole group becomes the selection,
-   * which it already was if the select tool chose it, so the box keeps
-   * its angle.  If it would put a path in more than `MAX_GROUP_DEPTH` groups,
-   * as the API takes, nothing is grouped.
+   * which it already was if the select tool chose it, so the box keeps its
+   * angle; direct selection, which ignores groups, keeps its points.  If it
+   * would put a path in more than `MAX_GROUP_DEPTH` groups, as the API takes,
+   * nothing is grouped.
    *
    * Mod-g (see `onEditKey`) comes here, only if `canGroup`, and never
    * mid-drag, as with undo.
@@ -2594,7 +2910,7 @@ export default class WhiteboardEditor extends Component<Signature> {
     if (paths.some((path) => groupsOf(path).length >= MAX_GROUP_DEPTH)) return;
     const groupId = randomUuid();
     this.regroup(paths, (groupIds) => [groupId, ...groupIds]);
-    this.selections = paths.map(selectPath);
+    if (this.tool !== 'direct') this.selections = paths.map(selectPath);
   }
 
   /**
@@ -2663,15 +2979,16 @@ export default class WhiteboardEditor extends Component<Signature> {
   }
 
   /**
-   * Selects the paths with the select tool, the only one that keeps
-   * a selection, shows their shared style in the selects, as a marquee does,
-   * and focuses the canvas (see `focusCanvas`).
+   * Selects the paths whole, with the select tool, unless direct selection is
+   * chosen, as only those keep a selection, shows their shared style in
+   * the selects, as a marquee does, and focuses the canvas
+   * (see `focusCanvas`).
    *
    * @param paths - at least one drawn path
    */
   private selectAs(paths: SVGPathElement[]): void {
-    this.tool = 'select';
-    this.selections = paths.map(selectPath);
+    if (this.tool !== 'direct') this.tool = 'select';
+    this.selections = paths.map(this.selectWhole);
     this.showStyleOf(this.selections);
     this.focusCanvas();
   }
@@ -2694,9 +3011,11 @@ export default class WhiteboardEditor extends Component<Signature> {
    * found afresh on each press.  Nudges in a row of the same paths,
    * with the same arrows following, are one step of the history, as a drag is
    * however far it goes:  each extends the last, until any other edit,
-   * undo or redo, or another selection, ends the run (see `nudged`).  A nudge
-   * that would take a path or an arrow out of the API's range
-   * (see `isPathData`) does nothing.  The box keeps its angle,
+   * undo or redo, or another selection, even of other points of the same
+   * paths, ends the run (see `nudged`).  Direct selection's points are nudged
+   * as they're dragged (see `reshape`), and an arrow that wouldn't move
+   * isn't changed.  A nudge that would take a path or an arrow out of
+   * the API's range (see `isPathData`) does nothing.  The box keeps its angle,
    * as a move's does.
    *
    * @param by - how far, in drawing units
@@ -2706,18 +3025,19 @@ export default class WhiteboardEditor extends Component<Signature> {
     const items = transformItems(this.selections).sort((a, b) =>
       byDrawingOrder(a.path, b.path),
     );
-    const followers = this.findFollowers(items);
+    const found = this.findFollowers(items);
+    const data = followedData(found, matrix);
+    const followers = found.flatMap(({ path, start, original }, index) => {
+      const d = data[index];
+      return d === undefined || d === start ? [] : [{ path, original, d }];
+    });
     const moves = [
-      ...items.map(({ path, shape, original }) => ({
-        path,
-        original,
-        d: formatShape(mapNodes(shape, matrix)),
+      ...items.map((item) => ({
+        path: item.path,
+        original: item.original,
+        d: formatShape(movedShape(item, matrix)),
       })),
-      ...followers.map(({ path, parts, ends, original }) => ({
-        path,
-        original,
-        d: formatShape(followArrow(parts, ends, matrix)),
-      })),
+      ...followers,
     ].sort((a, b) => byDrawingOrder(a.path, b.path));
     if (!moves.every(({ d }) => isPathData(d))) return;
     const changes = moves.map(({ path, d, original }) => {
@@ -2726,12 +3046,14 @@ export default class WhiteboardEditor extends Component<Signature> {
       this.args.onUpdate(after.id, { d });
       return { id: after.id, before: { ...after, d: original }, after };
     });
-    this.selections = items.map(({ path }) => selectPath(path));
+    this.selections = reselectItems(items);
+    const points = items.map((item) => String(item.points)).join(' ');
     const last = this.done.at(-1);
     const ids = new Set(changes.map(({ id }) => id));
     if (
       last &&
       last === this.nudged &&
+      points === this.nudgedPoints &&
       last.changes.length === ids.size &&
       last.changes.every(({ id }) => ids.has(id))
     ) {
@@ -2753,6 +3075,7 @@ export default class WhiteboardEditor extends Component<Signature> {
         followers.map(({ path }) => idOf(path)),
       );
       this.nudged = this.done.at(-1);
+      this.nudgedPoints = points;
     }
   }
 
@@ -2899,7 +3222,7 @@ export default class WhiteboardEditor extends Component<Signature> {
     this.countPaths();
     const selections = this.selections
       .filter(({ path }) => path.isConnected)
-      .map(({ path }) => selectPath(path));
+      .flatMap(reselect);
     this.selections = selections;
     // The arrows that followed are no part of what the box framed.
     const followed = new Set(step.followers);
@@ -2986,7 +3309,7 @@ export default class WhiteboardEditor extends Component<Signature> {
     followers: readonly FollowItem[],
   ): void {
     const report = this.args.onLiveTransform;
-    if (!report) return;
+    if (!report || gesture.items.some(({ edit }) => edit)) return;
     if (!gesture.live) {
       const ids = gesture.items.map(({ path }) => idOf(path));
       const follows = followers.map(({ path, ends }) => ({
@@ -3044,13 +3367,13 @@ export default class WhiteboardEditor extends Component<Signature> {
    */
   private findFollowers(items: readonly TransformItem[]): FollowItem[] {
     const moving = new Set(items.map(({ path }) => path));
-    const targets: Target[] = items
-      .filter(({ path }) => !isPreviewed(path))
-      .map(({ path, shape }) => ({
-        shape,
-        width: widthOf(path),
-        bounds: pathBounds(shape),
-      }));
+    const seen = items.filter(({ path }) => !isPreviewed(path));
+    const targets: Target[] = seen.map(({ path, shape }) => ({
+      shape,
+      width: widthOf(path),
+      bounds: pathBounds(shape),
+    }));
+    const partly = items.some(({ edit }) => edit);
     const followers: FollowItem[] = [];
     for (const path of this.drawing.querySelectorAll('path')) {
       const original = dataOf(path);
@@ -3064,6 +3387,7 @@ export default class WhiteboardEditor extends Component<Signature> {
         path,
         parts,
         ends,
+        attachments: partly ? findAttachments(parts, ends, seen) : undefined,
         start: formatShape(shape),
         original,
       });
@@ -3284,7 +3608,7 @@ export default class WhiteboardEditor extends Component<Signature> {
     const before = this.previous;
     const after = before
       .filter(({ path }) => path.isConnected)
-      .map(({ path }) => selectPath(path));
+      .flatMap(reselect);
     const same =
       after.length === before.length &&
       after.every(
@@ -3570,15 +3894,135 @@ export default class WhiteboardEditor extends Component<Signature> {
       this.selections = shift ? [...others, ...grabbed] : grabbed;
     }
     this.showStyleOf(shift ? this.selections : grabbed);
+    this.startMove(event, svg, transformItems(this.selections), event.altKey);
+  }
+
+  /**
+   * @param event - the `pointerdown`
+   * @param svg - the drawing
+   * @param items - what it moves
+   * @param copy - whether it moves copies instead (see `MoveDrag`)
+   */
+  private startMove(
+    event: PointerEvent,
+    svg: SVGSVGElement,
+    items: TransformItem[],
+    copy: boolean,
+  ): void {
     const inverse = screenMatrix(svg).inverse();
     this.gesture = {
       tool: 'move',
       press: pressAt(event),
       origin: toDrawing(event, inverse),
       inverse,
-      items: transformItems(this.selections),
-      copy: event.altKey,
+      items,
+      copy,
     };
+  }
+
+  /**
+   * Direct selection's press, in order:  a handle that shows (see `handles`);
+   * a point of any path, a selected one's first, both within `POINT_REACH_PX`;
+   * the line between two points, which takes both, or where it's nearest one,
+   * as past an end, that one; then empty canvas, which starts a marquee over
+   * points (see `startMarquee`).
+   *
+   * @param event - the `pointerdown`
+   * @param svg - the drawing
+   */
+  private startDirect(event: PointerEvent, svg: SVGSVGElement): void {
+    const screen = screenMatrix(svg);
+    const at = toDrawing(event, screen.inverse());
+    const reach = POINT_REACH_PX / screen.a;
+    const { handles } = this;
+    const dots = handles.map(({ point }) => point);
+    const handle = handles[nearestPoint(dots, at, reach) ?? -1];
+    if (handle) {
+      const items = transformItems(this.selections, handle.side);
+      this.startMove(event, svg, items, false);
+      return;
+    }
+    const near = this.pointNear(at, reach);
+    if (near) {
+      this.grabPoints(event, svg, near.path, [near.anchor], true);
+      return;
+    }
+    const path = this.pathAt(event, svg);
+    if (!path) {
+      this.startMarquee(event, svg);
+      return;
+    }
+    const shape = this.shapeOf(path);
+    const { spot } = spotOnShape(at, shape, MARQUEE_TOLERANCE_PX / screen.a);
+    const ends =
+      'anchor' in spot ? [spot.anchor] : segmentEnds(shape)[spot.segment];
+    assert('A spot is on one of the segments', ends);
+    this.grabPoints(event, svg, path, ends, false);
+  }
+
+  /**
+   * @param at - where to look, in drawing coordinates
+   * @param reach - how far, in drawing units
+   * @returns the nearest point there of a selected path, or else of any other
+   *          a click can hit (see `canHit`), and the topmost of any
+   *          equally near
+   */
+  private pointNear(
+    at: Point,
+    reach: number,
+  ): { path: SVGPathElement; anchor: number } | undefined {
+    const selected = new Set(this.selections.map(({ path }) => path));
+    const others = [...this.drawing.querySelectorAll('path')].filter(
+      (path) => !selected.has(path) && this.canHit(path),
+    );
+    for (const paths of [[...selected], others]) {
+      const points = paths.flatMap((path) =>
+        allNodes(this.shapeOf(path)).map(({ point }, anchor) => ({
+          ...point,
+          path,
+          anchor,
+        })),
+      );
+      const found = points[nearestPoint(points, at, reach) ?? -1];
+      if (found) return found;
+    }
+    return undefined;
+  }
+
+  /**
+   * As `grab`, for direct selection:  grabbing selected points drags
+   * the whole selection, and others are selected alone first, or added
+   * with Shift.  Groups don't matter, only points that go together
+   * (see `withGlued`).  Alt doesn't copy, as only paths are copied.
+   *
+   * @param event - the `pointerdown`
+   * @param svg - the drawing
+   * @param path - the path grabbed
+   * @param anchors - which of its points
+   * @param toggles - whether Shift takes them out if they're selected, as it
+   *                  does a point, but not a line, which isn't one thing
+   */
+  private grabPoints(
+    event: PointerEvent,
+    svg: SVGSVGElement,
+    path: SVGPathElement,
+    anchors: readonly number[],
+    toggles: boolean,
+  ): void {
+    const shift = event.shiftKey;
+    const points = withGlued(this.shapeOf(path), anchors);
+    const selected = isSelected(this.selections, path, points);
+    if (shift && selected && toggles) {
+      this.selections = removePoints(this.selections, path, points);
+      this.showStyleOf(this.selections);
+      return;
+    }
+    const grabbed: Selection[] = [{ ...selectPath(path), points }];
+    if (!selected) {
+      this.selections = shift ? addPoints(this.selections, grabbed) : grabbed;
+    }
+    this.showStyleOf(shift ? this.selections : grabbed);
+    this.startMove(event, svg, transformItems(this.selections), false);
   }
 
   /**
@@ -3645,16 +4089,21 @@ export default class WhiteboardEditor extends Component<Signature> {
    * to, so a Shift-click there leaves it be:  marquees reach paths too many
    * or too small to Shift-click, and mustn't undo the clicks they add to.
    *
+   * The select tool's skips base paths, which stay selected anyway;
+   * direct selection's doesn't, as they may have points left to add.
+   *
    * @param event - the `pointerdown`
    * @param svg - the drawing
    */
   private startMarquee(event: PointerEvent, svg: SVGSVGElement): void {
     const base = event.shiftKey ? this.selections : [];
     this.selections = base;
-    // Base paths aren't candidates, as they stay selected anyway.  Nothing is
-    // measured yet (see `MarqueeCandidate`).
+    const skipped = new Set(
+      this.tool === 'direct' ? [] : base.map(({ path }) => path),
+    );
+    // Nothing is measured yet (see `MarqueeCandidate`).
     const candidates = [...svg.querySelectorAll('path')]
-      .filter((path) => !base.some((selection) => selection.path === path))
+      .filter((path) => !skipped.has(path))
       .map((path) => ({ selection: selectPath(path), item: itemOfPath(path) }));
     // Others' edits are checked as it moves, as they come and go meanwhile.
     this.gesture = {
@@ -3885,7 +4334,8 @@ export default class WhiteboardEditor extends Component<Signature> {
       const canvas = event.currentTarget;
       assert('The drag is on the canvas', canvas instanceof HTMLElement);
       canvas.focus({ preventScroll: true });
-      this.startSelect(event, svg);
+      if (this.tool === 'direct') this.startDirect(event, svg);
+      else this.startSelect(event, svg);
     }
     // Others' edits of its paths give way to it.
     this.renderEdits();
@@ -3948,6 +4398,15 @@ export default class WhiteboardEditor extends Component<Signature> {
       const reachable = candidates.filter(
         ({ selection }) => !isPreviewed(selection.path),
       );
+      if (this.tool === 'direct') {
+        this.selections = addPoints(
+          base,
+          reachable.flatMap(({ selection }) =>
+            this.pointsWithin(selection, marquee),
+          ),
+        );
+        return;
+      }
       // Whole items, as a click takes (see `wholeItems`).
       const touched = new Set(
         reachable
@@ -3961,6 +4420,20 @@ export default class WhiteboardEditor extends Component<Signature> {
           .map(({ selection }) => selection),
       ];
     }
+  }
+
+  /**
+   * @param selection - a path
+   * @param marquee - in drawing coordinates
+   * @returns it, with its points in the marquee selected, if there are any
+   */
+  private pointsWithin(selection: Selection, marquee: Rect): Selection[] {
+    const shape = this.shapeOf(selection.path);
+    const inside = allNodes(shape).flatMap(({ point }, index) =>
+      rectContains(marquee, point) ? [index] : [],
+    );
+    if (inside.length === 0) return [];
+    return [{ ...selection, points: withGlued(shape, inside) }];
   }
 
   /**
@@ -4052,6 +4525,10 @@ export default class WhiteboardEditor extends Component<Signature> {
         },
         followed.map(({ path }) => idOf(path)),
       );
+      // A closed path's last point, left on its first, is one with it now.
+      if (this.tool === 'direct') {
+        this.selections = reselectItems(gesture.items);
+      }
     }
     // Others' edits of its paths show again.
     this.renderEdits();
@@ -4199,7 +4676,7 @@ export default class WhiteboardEditor extends Component<Signature> {
       <div
         role="toolbar"
         aria-label="Drawing tools"
-        class="overflow-clip border-b border-default-200 p-3"
+        class="@container overflow-clip border-b border-default-200 p-3"
       >
         {{! On a narrow screen the groups wrap.  Each starts with a divider
             and a padding, the first's and the export menu's clear.  The
@@ -4211,7 +4688,10 @@ export default class WhiteboardEditor extends Component<Signature> {
         <div
           class="-ms-[calc(--spacing(3)+1px)] -me-3 flex flex-wrap items-center gap-y-3"
         >
-          <div class="flex gap-1.5 border-s border-transparent px-3">
+          {{! Narrower on a phone, so all five fit beside the color and size. }}
+          <div
+            class="flex gap-0.5 border-s border-transparent px-3 @md:gap-1.5"
+          >
             {{#each TOOLS as |tool|}}
               <button
                 type="button"
@@ -4219,14 +4699,14 @@ export default class WhiteboardEditor extends Component<Signature> {
                 title={{toolTitle tool}}
                 aria-keyshortcuts={{tool.key}}
                 aria-pressed={{pressed tool.id this.tool}}
-                class="flex h-12 w-12 cursor-pointer items-center justify-center rounded-md text-default-500 transition-colors hover:bg-default-100 hover:text-primary-600 active:bg-primary-50 active:text-primary-700 aria-pressed:bg-primary-50 aria-pressed:text-primary-700"
+                class="flex h-12 w-10 cursor-pointer items-center justify-center rounded-md text-default-500 transition-colors hover:bg-default-100 hover:text-primary-600 active:bg-primary-50 active:text-primary-700 aria-pressed:bg-primary-50 aria-pressed:text-primary-700 @md:w-12"
                 {{on "click" (fn this.selectTool tool.id)}}
               >
                 <svg
                   xmlns="http://www.w3.org/2000/svg"
                   viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
+                  fill={{if tool.solid "currentColor" "none"}}
+                  stroke={{if tool.solid "none" "currentColor"}}
                   stroke-width="1.5"
                   aria-hidden="true"
                   class="h-7.5 w-7.5"
@@ -4285,8 +4765,8 @@ export default class WhiteboardEditor extends Component<Signature> {
           <div class="flex gap-1.5 border-s border-default-200 px-3">
             <button
               type="button"
-              aria-label="Delete selected paths"
-              title="Delete selected paths"
+              aria-label={{this.deleteLabel}}
+              title={{this.deleteLabel}}
               disabled={{this.nothingSelected}}
               class="flex h-12 w-12 cursor-pointer items-center justify-center rounded-md text-default-500 transition-colors hover:bg-default-100 hover:text-danger-600 active:bg-danger-50 active:text-danger-700 disabled:cursor-default disabled:bg-transparent disabled:text-default-300"
               {{on "click" this.deleteSelection}}
@@ -4499,15 +4979,57 @@ export default class WhiteboardEditor extends Component<Signature> {
                 stroke-width="1"
                 vector-effect="non-scaling-stroke"
               />
-              {{! See `marker` for how these draw as fixed-size squares. }}
-              {{#each (anchorMarkers selection) key="@index" as |d|}}
+              {{! Only for a lone point, so only in its path's group, under its
+                  squares.  Dots, smaller than the squares, so they're never
+                  mistaken for points. }}
+              {{#each this.handles key="side" as |handle|}}
                 <path
-                  d={{d}}
-                  data-anchor
+                  d={{handle.line}}
+                  data-handle-line={{handle.side}}
+                  class="stroke-primary-500"
+                  stroke-width="1"
+                  vector-effect="non-scaling-stroke"
+                />
+                <path
+                  d={{handle.dot}}
+                  data-handle={{handle.side}}
+                  class="stroke-primary-500"
+                  stroke-width="5"
+                  stroke-linecap="round"
+                  vector-effect="non-scaling-stroke"
+                />
+              {{/each}}
+              {{! See `marker` for how these draw as fixed-size squares. }}
+              {{#each (anchorMarkers selection) key="@index" as |anchor|}}
+                {{#if (edgesPoints selection)}}
+                  <path
+                    d={{anchor.d}}
+                    data-anchor-edge
+                    class="stroke-background"
+                    stroke-width="9"
+                    stroke-linecap="square"
+                    vector-effect="non-scaling-stroke"
+                  />
+                {{/if}}
+                <path
+                  d={{anchor.d}}
+                  data-anchor={{if anchor.selected "selected" "unselected"}}
+                  class={{if (edgesPoints selection) "stroke-primary-500"}}
                   stroke-width="7"
                   stroke-linecap="square"
                   vector-effect="non-scaling-stroke"
                 />
+                {{#unless anchor.selected}}
+                  {{! Hollows it out, leaving a ring. }}
+                  <path
+                    d={{anchor.d}}
+                    data-anchor-hollow
+                    class="stroke-background"
+                    stroke-width="5"
+                    stroke-linecap="square"
+                    vector-effect="non-scaling-stroke"
+                  />
+                {{/unless}}
               {{/each}}
             </g>
           {{/each}}

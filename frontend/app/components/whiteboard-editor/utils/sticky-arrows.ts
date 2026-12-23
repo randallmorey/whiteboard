@@ -16,7 +16,12 @@ import {
   type Shape,
   type Subpath,
 } from 'whiteboard-frontend/utils/path-data';
-import { nearestOnShape } from 'whiteboard-frontend/components/whiteboard-editor/utils/path-geometry';
+import {
+  nearestOnShape,
+  pointAt,
+  spotOnShape,
+  type Spot,
+} from 'whiteboard-frontend/components/whiteboard-editor/utils/path-geometry';
 import {
   eitherSide,
   endDirection,
@@ -167,14 +172,58 @@ export function attachedEnds(
 }
 
 /**
+ * Takes an arrow's start and tip elsewhere.  The tail is mapped by the one
+ * turn, uniform scale and shift that takes its start and tip there
+ * (see `similarityBetween`), so it keeps its hand-drawn curve exactly.
+ * The head is only turned as the tail is, and moved to the new tip, so it
+ * keeps its size, as a stroke keeps its width.
+ *
+ * @param arrow - the arrow's parts (see `arrowParts`)
+ * @param from - where its tail starts now
+ * @param to - where it points now
+ * @param whole - what maps an arrow too short to have a direction
+ *                (see `MIN_CHORD`)
+ * @returns the arrow's new shape, unrounded
+ */
+function placeArrow(
+  arrow: ArrowParts,
+  from: Point,
+  to: Point,
+  whole: AffineMatrix,
+): Shape {
+  const { tail, head, start, tip } = arrow;
+  const turn = similarityBetween(start, tip, from, to);
+  if (!turn) return mapNodes([...tail, head], whole);
+  const lines = mapNodes(tail, turn);
+  const line = lines.pop();
+  assert('An arrow has a tail', line);
+  // Exactly at the tip, as the head's middle is, so it's still an arrow.
+  lines.push(endingAt(line, to));
+  return [...lines, headAt(arrow, to, angleOf(turn))];
+}
+
+/**
+ * @param arrow - the arrow's parts (see `arrowParts`)
+ * @param to - where it points now
+ * @param angle - how far its head turns, in radians
+ * @returns its head, turned about its tip, and moved there
+ */
+function headAt(arrow: ArrowParts, to: Point, angle: number): Subpath {
+  const { head, tip } = arrow;
+  const spin = rotationAbout({ x: 0, y: 0 }, angle);
+  const nodes = head.nodes.map(({ point }) => {
+    const turned = applyMatrix(spin, minus(point, tip));
+    return { point: { x: to.x + turned.x, y: to.y + turned.y } };
+  });
+  return { nodes, closed: false };
+}
+
+/**
  * Where an arrow goes as what its ends are attached to is moved by `matrix`:
- * each attached end is mapped by it, and an end that isn't stays put.
- * The tail is mapped by the one turn, uniform scale and shift that takes its
- * start and tip there (see `similarityBetween`), so it keeps its hand-drawn
- * curve exactly; with both ends attached to a move, turn or uniform scale,
- * that's `matrix` itself.  The head is only turned as the tail is, and moved
- * to the new tip, so it keeps its size, as a stroke keeps its width.
- * If neither end moves, the arrow is as it was.
+ * each attached end is mapped by it, and an end that isn't stays put,
+ * and the rest of it goes with them (see `placeArrow`).  With both ends
+ * attached to a move, turn or uniform scale, the tail is mapped by
+ * `matrix` itself.  If neither end moves, the arrow is as it was.
  *
  * An arrow too short to have a direction (see `MIN_CHORD`) is mapped by
  * `matrix` whole, with both ends attached, or else moved as its
@@ -194,31 +243,136 @@ export function followArrow(
   ends: Ends,
   matrix: AffineMatrix,
 ): Shape {
-  const { tail, head, start, tip } = arrow;
+  const { start, tip } = arrow;
   const from = ends === 'end' ? start : applyMatrix(matrix, start);
   const to = ends === 'start' ? tip : applyMatrix(matrix, tip);
-  const turn = similarityBetween(start, tip, from, to);
-  if (!turn) {
-    const whole = [...tail, head];
-    if (ends === 'both') return mapNodes(whole, matrix);
-    // Only one end moved, so the other's part of this is nothing.
-    return mapNodes(
-      whole,
-      translation(
-        from.x - start.x + to.x - tip.x,
-        from.y - start.y + to.y - tip.y,
-      ),
+  return placeArrow(
+    arrow,
+    from,
+    to,
+    ends === 'both'
+      ? matrix
+      : // Only one end moved, so the other's part of this is nothing.
+        translation(
+          from.x - start.x + to.x - tip.x,
+          from.y - start.y + to.y - tip.y,
+        ),
+  );
+}
+
+/**
+ * What an arrow's end is attached to:  a path being reshaped, the place on it
+ * nearest the end (see `Spot`), and where that was before.
+ */
+export interface Attachment<T> {
+  target: T;
+  spot: Spot;
+  from: Point;
+}
+
+/**
+ * What each of an arrow's ends is attached to; at least one is.
+ */
+export interface Attachments<T> {
+  start?: Attachment<T>;
+  end?: Attachment<T>;
+}
+
+/**
+ * Finds where on them an arrow is attached to paths about to have some of
+ * their points moved, which no one matrix describes (see `followReshape`).
+ *
+ * @param arrow - the arrow's parts (see `arrowParts`)
+ * @param ends - which are attached (see `attachedEnds`)
+ * @param targets - the paths, at least one, as they are before
+ * @returns the nearest place to each attached end, on any of them
+ */
+export function findAttachments<T extends { shape: Shape }>(
+  arrow: ArrowParts,
+  ends: Ends,
+  targets: readonly T[],
+): Attachments<T> {
+  /**
+   * @param point - an attached end
+   * @returns what it's attached to
+   */
+  const nearest = (point: Point): Attachment<T> => {
+    const [first, ...rest] = targets.map((target) => ({
+      target,
+      ...spotOnShape(point, target.shape, TOLERANCE),
+    }));
+    assert('An arrow is attached to a path', first);
+    const { target, spot } = rest.reduce(
+      (best, found) => (found.distance < best.distance ? found : best),
+      first,
     );
-  }
-  const lines = mapNodes(tail, turn);
-  const line = lines.pop();
-  assert('An arrow has a tail', line);
-  // Exactly at the tip, as the head's middle is, so it's still an arrow.
-  lines.push(endingAt(line, to));
-  const spin = rotationAbout({ x: 0, y: 0 }, angleOf(turn));
-  const barbs = head.nodes.map(({ point }) => {
-    const turned = applyMatrix(spin, minus(point, tip));
-    return { point: { x: to.x + turned.x, y: to.y + turned.y } };
-  });
-  return [...lines, { nodes: barbs, closed: false }];
+    return { target, spot, from: pointAt(target.shape, spot) };
+  };
+  const attachments: Attachments<T> = {};
+  if (ends !== 'end') attachments.start = nearest(arrow.start);
+  if (ends !== 'start') attachments.end = nearest(arrow.tip);
+  return attachments;
+}
+
+/**
+ * Where an arrow goes as some of the points of what it's attached to move:
+ * each attached end shifts as far as the place it's attached at does, so it
+ * keeps its gap, and an end that isn't stays put, and the rest of it goes
+ * with them (see `placeArrow`).  Moved whole, a path shifts it as
+ * `followArrow` does.
+ *
+ * Peers draw others' arrows this way too (see `docs/api.md` §6).
+ *
+ * @param arrow - the arrow's parts (see `arrowParts`)
+ * @param attachments - what its ends are attached to
+ * @param shapeOf - gives a path's shape as it is now, with as many
+ *                  points as it had
+ * @returns the arrow's new shape, unrounded
+ */
+export function followReshape<T>(
+  arrow: ArrowParts,
+  attachments: Attachments<T>,
+  shapeOf: (target: T) => Shape,
+): Shape {
+  const { start, end } = attachments;
+  /**
+   * @param attachment - what an end is attached to, if anything
+   * @returns how far that has moved
+   */
+  const shift = (attachment: Attachment<T> | undefined): Point => {
+    if (!attachment) return { x: 0, y: 0 };
+    const { target, spot, from } = attachment;
+    return minus(pointAt(shapeOf(target), spot), from);
+  };
+  const a = shift(start);
+  const b = shift(end);
+  // Its ends are as good as one point, if it's mapped whole.
+  const whole = end ? b : a;
+  return placeArrow(
+    arrow,
+    { x: arrow.start.x + a.x, y: arrow.start.y + a.y },
+    { x: arrow.tip.x + b.x, y: arrow.tip.y + b.y },
+    translation(whole.x, whole.y),
+  );
+}
+
+/**
+ * Puts an arrow's head back on its tail once the tail's own points have moved,
+ * turned as far as the tail's end has (see `endDirection`).
+ *
+ * @param arrow - the arrow's parts, before (see `arrowParts`)
+ * @param tail - its tail now
+ * @returns the arrow's new shape
+ */
+export function reheaded(arrow: ArrowParts, tail: Shape): Shape {
+  const before = arrow.tail.at(-1);
+  const line = tail.at(-1);
+  const end = line?.nodes.at(-1);
+  assert('An arrow has a tail', before && line && end);
+  const was = endDirection(before);
+  // It has none if its last points now meet, so then the head keeps its own.
+  const is = endDirection(line) ?? was;
+  assert('An arrow’s tail ends in a direction', was && is);
+  const angle = Math.atan2(is.y, is.x) - Math.atan2(was.y, was.x);
+  return [...tail, headAt(arrow, end.point, angle)];
 }

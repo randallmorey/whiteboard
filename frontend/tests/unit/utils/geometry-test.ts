@@ -10,8 +10,11 @@ import {
   inflateRect,
   MIN_CHORD,
   multiplyMatrices,
+  nearestAlongSegment,
   nearestOnSegment,
+  nearestPoint,
   pointsOf,
+  rectContains,
   rectFromPoints,
   rectsIntersect,
   rotationAbout,
@@ -38,6 +41,57 @@ function hits(ax: number, ay: number, bx: number, by: number): boolean {
 }
 
 module('Unit | Utility | geometry', function () {
+  module('rectContains', function () {
+    /**
+     * @param x - a point's x
+     * @param y - its y
+     * @returns whether `RECT` contains it
+     */
+    const contains = (x: number, y: number) => rectContains(RECT, { x, y });
+
+    test('a point inside, or on an edge or corner, is contained', function (assert) {
+      assert.true(contains(15, 15), 'inside');
+      assert.true(contains(10, 15), 'on the left edge');
+      assert.true(contains(20, 20), 'on the bottom-right corner');
+    });
+
+    test('a point outside is not', function (assert) {
+      assert.false(contains(9, 15), 'to the left');
+      assert.false(contains(21, 15), 'to the right');
+      assert.false(contains(15, 9), 'above');
+      assert.false(contains(15, 21), 'below');
+    });
+  });
+
+  module('nearestPoint', function () {
+    const POINTS = [
+      { x: 0, y: 0 },
+      { x: 10, y: 0 },
+      { x: 20, y: 0 },
+    ];
+
+    test('it finds the nearest within reach, inclusive', function (assert) {
+      assert.strictEqual(nearestPoint(POINTS, { x: 9, y: 1 }, 5), 1);
+      assert.strictEqual(nearestPoint(POINTS, { x: 3, y: 4 }, 5), 0);
+      assert.strictEqual(nearestPoint(POINTS, { x: 5, y: 6 }, 5), undefined);
+      assert.strictEqual(nearestPoint([], { x: 0, y: 0 }, 5), undefined);
+    });
+
+    test('of points equally near, the last wins', function (assert) {
+      assert.strictEqual(nearestPoint(POINTS, { x: 5, y: 0 }, 5), 1);
+    });
+  });
+
+  test('nearestAlongSegment is how far along the nearest point is, ends included', function (assert) {
+    const a = { x: 0, y: 0 };
+    const b = { x: 10, y: 0 };
+
+    assert.strictEqual(nearestAlongSegment({ x: 2.5, y: 7 }, a, b), 0.25);
+    assert.strictEqual(nearestAlongSegment({ x: -5, y: 0 }, a, b), 0);
+    assert.strictEqual(nearestAlongSegment({ x: 15, y: 0 }, a, b), 1);
+    assert.strictEqual(nearestAlongSegment({ x: 5, y: 0 }, a, a), 0);
+  });
+
   module('rectFromPoints', function () {
     test('it gives the same rectangle whichever way it is dragged', function (assert) {
       const expected = { x: 10, y: 20, width: 30, height: 40 };

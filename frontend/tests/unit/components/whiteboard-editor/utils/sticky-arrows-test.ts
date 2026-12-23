@@ -21,8 +21,12 @@ import {
   ATTACH_GAP,
   arrowParts,
   attachedEnds,
+  findAttachments,
   followArrow,
+  followReshape,
+  reheaded,
   type ArrowParts,
+  type Ends,
   type Target,
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/sticky-arrows';
 
@@ -323,5 +327,97 @@ module('Unit | Utility | sticky-arrows', function () {
         );
       }
     });
+  });
+
+  module('followReshape', function () {
+    // An arrow to the middle of a wall's top half, 5 short of it.
+    const WALL = 'M105 -50L105 50L105 150';
+
+    /**
+     * @param ends - which of the arrow's ends are attached
+     * @param d - the arrow's data
+     * @param paths - each path it may be attached to, before and after
+     * @returns the arrow's data, as it follows
+     */
+    function followed(
+      ends: Ends,
+      d: string,
+      ...paths: [before: string, after: string][]
+    ): string {
+      const targets = paths.map(([before, after]) => ({
+        shape: parseShape(before),
+        after: parseShape(after),
+      }));
+      const parts = partsOf(d);
+      return formatShape(
+        followReshape(
+          parts,
+          findAttachments(parts, ends, targets),
+          ({ after }) => after,
+        ),
+      );
+    }
+
+    test('its end shifts as far as the place it’s attached at', function (assert) {
+      // The top moves 40 right, so halfway down to the next point, 20.
+      assert.strictEqual(
+        followed('end', ARROW, [WALL, 'M145 -50L105 50L105 150']),
+        formatShape(followArrow(partsOf(ARROW), 'end', translation(20, 0))),
+      );
+      assert.strictEqual(
+        followed('end', ARROW, [WALL, 'M105 -50L105 50L145 150']),
+        ARROW,
+        'and not at all where that stays put',
+      );
+    });
+
+    test('at a path moved whole, it goes as it would with that', function (assert) {
+      const move = translation(30, -10);
+      assert.strictEqual(
+        followed('end', ARROW, [WALL, 'M135 -60L135 40L135 140']),
+        formatShape(followArrow(partsOf(ARROW), 'end', move)),
+      );
+    });
+
+    test('each end goes with the path nearest it', function (assert) {
+      const arrow = present(
+        arrowParts(
+          parseShape(
+            followed(
+              'both',
+              ARROW,
+              [WALL, 'M105 -30L105 70L105 170'],
+              ['M-5 -50L-5 50', 'M-15 -50L-15 50'],
+            ),
+          ),
+        ),
+        'still an arrow',
+      );
+
+      assert.deepEqual(arrow.start, { x: -10, y: 0 });
+      assert.deepEqual(arrow.tip, { x: 100, y: 20 });
+    });
+
+    test('an arrow that ends where it starts is moved whole, by either end', function (assert) {
+      for (const ends of ['start', 'end', 'both'] as const) {
+        assert.strictEqual(
+          followed(ends, LOOP, [WALL, 'M115 -50L115 50L105 150']),
+          formatShape(mapNodes(parseShape(LOOP), translation(10, 0))),
+          ends,
+        );
+      }
+    });
+  });
+
+  test('reheaded puts the head on the tail’s new end, turned with it', function (assert) {
+    assert.strictEqual(
+      formatShape(reheaded(partsOf(ARROW), parseShape('M0 0L0 100'))),
+      'M0 0L0 100M10 90L0 100L-10 90',
+    );
+    assert.strictEqual(
+      formatShape(reheaded(partsOf(ARROW), parseShape('M50 5L50 5'))),
+      'M50 5L50 5M40 -5L50 5L40 15',
+      'with no direction left, it keeps its own',
+    );
   });
 });

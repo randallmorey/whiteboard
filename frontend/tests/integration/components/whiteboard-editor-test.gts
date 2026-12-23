@@ -58,6 +58,7 @@ import WhiteboardEditor, {
   IS_APPLE,
   NUDGE,
   PASTE_OFFSET,
+  POINT_REACH_PX,
   SHIFT_NUDGE,
   type RemotePaths,
 } from 'whiteboard-frontend/components/whiteboard-editor';
@@ -392,7 +393,7 @@ class Shown {
  */
 async function setupState(
   given: readonly Path[] = [],
-  tool?: 'Select' | 'Pan' | 'Marker' | 'Eraser',
+  tool?: 'Select' | 'Direct selection' | 'Pan' | 'Marker' | 'Eraser',
 ): Promise<State> {
   const state = new State();
   state.paths = given;
@@ -420,7 +421,7 @@ async function setupState(
  */
 async function setup(
   given: readonly Path[] = [],
-  tool?: 'Select' | 'Pan' | 'Marker' | 'Eraser',
+  tool?: 'Select' | 'Direct selection' | 'Pan' | 'Marker' | 'Eraser',
 ): Promise<void> {
   await setupState(given, tool);
 }
@@ -770,6 +771,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
       ]),
       [
         ['Select', 'Select (V)'],
+        ['Direct selection', 'Direct selection (A)'],
         ['Pan', 'Pan (H)'],
         ['Marker', 'Marker (M)'],
         ['Eraser', 'Eraser (E)'],
@@ -8965,6 +8967,645 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
         await undoKey();
         assert.dom('[aria-label="Undo"]').isDisabled('in three steps');
       });
+    });
+  });
+
+  module('direct selection', function () {
+    const POINT = `${SELECTED} > path[data-anchor]`;
+    const HANDLE = `${SELECTED} > path[data-handle]`;
+
+    // Smooth at its middle point, (200, 300), whose handles are 50 above
+    // and below it.
+    const S = 'M100 300C100 250 200 250 200 300C200 350 300 350 300 300';
+
+    // A square, 200 wide, from (400, 300) to (600, 500).
+    const BOX = 'M400 300L600 300L600 500L400 500Z';
+
+    // An arrow from (100, 400) to the middle of the box's left side.
+    const INTO = 'M100 400L400 400M380 390L400 400L380 410';
+
+    /**
+     * @returns which points of each selected path are selected, by index
+     */
+    function selectedPoints(): number[][] {
+      return findAll(SELECTED).map((group) =>
+        [...group.querySelectorAll('[data-anchor]')].flatMap((anchor, index) =>
+          anchor.getAttribute('data-anchor') === 'selected' ? [index] : [],
+        ),
+      );
+    }
+
+    /**
+     * @returns the handles that show, by side, with each one's marker's data
+     */
+    function handles(): [string | null, string | null][] {
+      return findAll(HANDLE).map((handle) => [
+        handle.getAttribute('data-handle'),
+        handle.getAttribute('d'),
+      ]);
+    }
+
+    /**
+     * Presses a key on the canvas.
+     *
+     * @param key - the key
+     * @returns whether it was default-prevented
+     */
+    const key = (key: string) => pressKey(canvas(), key);
+
+    module('choosing it', function () {
+      test('A chooses it, and from Select every point stays selected, with no box', async function (assert) {
+        await setup(TWO_PATHS, 'Select');
+        await drag(path(0), [150, 100]);
+        assert.dom(BOX_OUTLINE).exists();
+
+        await pressShortcut('a', {});
+
+        assert
+          .dom('[aria-label="Direct selection"]')
+          .hasAria('pressed', 'true');
+        assert.deepEqual(outlined(), ['M100 100L200 100']);
+        assert.deepEqual(selectedPoints(), [[0, 1]]);
+        assert.dom(BOX_OUTLINE).doesNotExist();
+        assert.dom(canvas()).hasClass('cursor-default');
+        await settledWithNoEdits(assert);
+      });
+
+      test('back to Select takes whole paths and groups, and any other tool deselects', async function (assert) {
+        const groupIds = ['4a3b2c1d-0e9f-4a8b-8c7d-6e5f4a3b2c1d'];
+        await setup(
+          drawingOf(
+            { d: 'M100 100L200 100', groupIds },
+            { d: 'M100 200L200 200', groupIds },
+          ),
+          'Direct selection',
+        );
+        await drag([100, 100]);
+        assert.deepEqual(selectedPoints(), [[0]], 'its group is ignored');
+
+        await click('[aria-label="Direct selection"]');
+        assert.deepEqual(selectedPoints(), [[0]], 'chosen again, it stays');
+
+        await click('[aria-label="Select"]');
+        assert.deepEqual(selectedPoints(), [
+          [0, 1],
+          [0, 1],
+        ]);
+        assert.dom(BOX_OUTLINE).exists();
+
+        await click('[aria-label="Direct selection"]');
+        await click('[aria-label="Marker"]');
+        assert.dom(OUTLINE).doesNotExist();
+        await click('[aria-label="Direct selection"]');
+        assert.dom(OUTLINE).doesNotExist('with nothing to bring back');
+      });
+    });
+
+    module('selecting', function () {
+      test('a press near a point selects it, and one off everything deselects', async function (assert) {
+        await setup(drawingOf(S), 'Direct selection');
+
+        // 5px on screen, as a drawing unit is half a pixel.
+        await drag([110, 300]);
+        assert.deepEqual(selectedPoints(), [[0]]);
+        assert.deepEqual(outlined(), [S]);
+
+        await drag([200, 300]);
+        assert.deepEqual(selectedPoints(), [[1]], 'instead');
+
+        await drag([100, 314]);
+        assert.dom(OUTLINE).doesNotExist('7px off');
+        await settledWithNoEdits(assert);
+      });
+
+      test('a press near a point is as near on screen at any zoom', async function (assert) {
+        await setup(drawingOf('M400 450L1200 450'), 'Direct selection');
+        // Zoomed in about the first point, so it stays where it is.
+        for (let i = 0; i < 10; i++) {
+          await wheel([400, 450], { deltaY: -100 });
+        }
+        assert.true(pxPerUnit() > 2, 'zoomed in');
+
+        await drag([400, 450 + 5 / pxPerUnit()]);
+        assert.deepEqual(selectedPoints(), [[0]]);
+        await drag([400, 450 + 7 / pxPerUnit()]);
+        assert.dom(OUTLINE).doesNotExist();
+      });
+
+      test('a selected path’s point is grabbed before another’s on top', async function (assert) {
+        await setup(
+          drawingOf('M100 100L200 100', 'M100 100L200 200'),
+          'Direct selection',
+        );
+
+        await drag([100, 100]);
+        assert.deepEqual(outlined(), ['M100 100L200 200'], 'the topmost');
+
+        await drag([200, 100]);
+        await drag([100, 100]);
+        assert.deepEqual(outlined(), ['M100 100L200 100']);
+        assert.deepEqual(selectedPoints(), [[0]]);
+      });
+
+      test('a press on the line between two points selects both, and past an end, that one', async function (assert) {
+        await setup(
+          drawingOf({ d: 'M100 100L200 100L300 100L300 200', strokeWidth: 16 }),
+          'Direct selection',
+        );
+
+        await drag(path(0), [250, 105]);
+        assert.deepEqual(selectedPoints(), [[1, 2]]);
+
+        // Zoomed in, so its round cap reaches past the point's own reach.
+        for (let i = 0; i < 10; i++) {
+          await wheel([100, 100], { deltaY: -100 });
+        }
+        assert.true(7 * pxPerUnit() > POINT_REACH_PX);
+        await drag(path(0), [93, 100]);
+        assert.deepEqual(selectedPoints(), [[0]]);
+      });
+
+      test('Shift-click toggles a point, and adds a line’s, across paths', async function (assert) {
+        await setup(TWO_PATHS, 'Direct selection');
+        await drag([100, 100]);
+
+        await drag(SHIFT, [100, 300]);
+        assert.deepEqual(selectedPoints(), [[0], [0]]);
+        await drag(path(0), SHIFT, [150, 100]);
+        assert.deepEqual(selectedPoints(), [[0, 1], [0]]);
+        await drag(path(0), SHIFT, [150, 100]);
+        assert.deepEqual(selectedPoints(), [[0, 1], [0]], 'a line only adds');
+        await drag(SHIFT, [100, 100]);
+        assert.deepEqual(selectedPoints(), [[1], [0]]);
+
+        // Shift taking a point out drags nothing.
+        await drag(SHIFT, [200, 100], [250, 150]);
+        assert.deepEqual(outlined(), ['M100 300L200 300'], 'its last point');
+        await settledWithNoEdits(assert);
+      });
+
+      test('a marquee selects the points in it, and with Shift adds them', async function (assert) {
+        await setup(TWO_PATHS, 'Direct selection');
+
+        await drag([50, 50], [150, 350]);
+        assert.deepEqual(selectedPoints(), [[0], [0]]);
+        assert.dom(MARQUEE).doesNotExist('once it ends');
+
+        await drag(SHIFT, [250, 50], [170, 150]);
+        assert.deepEqual(selectedPoints(), [[0, 1], [0]]);
+
+        await drag([120, 50], [180, 350]);
+        assert.dom(OUTLINE).doesNotExist('one across lines, but no points');
+        await settledWithNoEdits(assert);
+      });
+
+      test('Escape mid-marquee goes back to what it added to', async function (assert) {
+        await setup(TWO_PATHS, 'Direct selection');
+        await drag([100, 100]);
+
+        const p = await press(SHIFT, [250, 50]);
+        await p.move(50, 350);
+        assert.deepEqual(selectedPoints(), [
+          [0, 1],
+          [0, 1],
+        ]);
+        await key('Escape');
+        assert.deepEqual(selectedPoints(), [[0]]);
+        await p.up();
+        await key('Escape');
+        assert.dom(OUTLINE).doesNotExist('then deselects');
+      });
+
+      test('select all, and a duplicate’s copies, have every point selected', async function (assert) {
+        await setup(TWO_PATHS, 'Direct selection');
+
+        await pressShortcut('a', MOD);
+        assert.deepEqual(selectedPoints(), [
+          [0, 1],
+          [0, 1],
+        ]);
+
+        await key('Escape');
+        await drag([100, 100]);
+        await pressShortcut('d', MOD);
+        assert.strictEqual(paths().length, 3, 'the whole path');
+        assert.deepEqual(selectedPoints(), [[0, 1]]);
+        assert
+          .dom('[aria-label="Direct selection"]')
+          .hasAria('pressed', 'true', 'the tool stays');
+      });
+
+      test('unselected points are hollow, and over a blue path they’re edged', async function (assert) {
+        await setup(
+          drawingOf({ d: S, strokeColor: 'text-primary-500' }),
+          'Direct selection',
+        );
+        await drag([200, 300]);
+
+        assert.dom(`${SELECTED} > [data-anchor-hollow]`).exists({ count: 2 });
+        assert.dom(`${SELECTED} > [data-anchor-edge]`).exists({ count: 3 });
+        assert.dom(POINT).hasClass('stroke-primary-500');
+        assert.dom(HANDLE).hasClass('stroke-primary-500');
+
+        await select('[aria-label="Color"]', 'text-danger-500');
+        assert.dom(`${SELECTED} > [data-anchor-edge]`).doesNotExist();
+        assert.deepEqual(selectedPoints(), [[1]], 'recoloring keeps it');
+      });
+
+      test('grouping keeps the points selected', async function (assert) {
+        await setup(TWO_PATHS, 'Direct selection');
+        await drag([50, 50], [150, 350]);
+
+        assert.true(await pressShortcut('g', MOD));
+
+        assert.strictEqual(edits.length, 2);
+        assert.deepEqual(selectedPoints(), [[0], [0]]);
+      });
+    });
+
+    module('moving points', function () {
+      test('a drag moves the selected points, with their handles, as one edit', async function (assert) {
+        await setup(drawingOf(S), 'Direct selection');
+
+        await drag([200, 300], [220, 310], [250, 330]);
+
+        const moved =
+          'M100 300C100 250 250 280 250 330C250 380 300 350 300 300';
+        assert.deepEqual(pathData(), [moved]);
+        assert.deepEqual(outlined(), [moved]);
+        assert.deepEqual(selectedPoints(), [[1]]);
+        assert.deepEqual(edits, [['update', 'p0', { d: moved }]]);
+
+        await undoKey();
+        assert.deepEqual(pathData(), [S]);
+        assert.deepEqual(selectedPoints(), [[1]], 'still selected');
+        assert.dom('[aria-label="Undo"]').isDisabled('one step');
+        await redoKey();
+        assert.deepEqual(pathData(), [moved]);
+      });
+
+      test('a drag from a selected point moves them all, across paths', async function (assert) {
+        await setup(TWO_PATHS, 'Direct selection');
+        await drag([50, 50], [150, 350]);
+
+        await drag([100, 300], [80, 320]);
+
+        assert.deepEqual(pathData(), ['M80 120L200 100', 'M80 320L200 300']);
+        assert.strictEqual(edits.length, 2);
+      });
+
+      test('a line drags both its points, and a path with every point moves whole', async function (assert) {
+        await setup(drawingOf(BOX), 'Direct selection');
+
+        await drag(path(0), [500, 300], [500, 250]);
+        assert.deepEqual(pathData(), ['M400 250L600 250L600 500L400 500Z']);
+
+        await pressShortcut('a', MOD);
+        await drag([400, 250], [410, 260]);
+        assert.deepEqual(pathData(), ['M410 260L610 260L610 510L410 510Z']);
+      });
+
+      test('a jittery click, and a drag back to the start, edit nothing', async function (assert) {
+        // Not as the editor writes it, so an edit of nothing would show.
+        const d = 'M100.50 100L200 100';
+        await setup(drawingOf(d), 'Direct selection');
+
+        await drag([200, 100], [250, 150]);
+        await undoKey();
+        assert.deepEqual(pathData(), [d], 'undone byte for byte');
+
+        edits = [];
+        await pressAndMove([200, 100]);
+        await drag([200, 100], [250, 150], [200, 100]);
+        await settledWithNoEdits(assert);
+      });
+
+      test('Escape mid-drag puts them back, still selected', async function (assert) {
+        await setup(drawingOf(S), 'Direct selection');
+        const p = await press([200, 300]);
+        await p.move(300, 400);
+        assert.notDeepEqual(pathData(), [S]);
+
+        await key('Escape');
+        await p.up();
+
+        assert.deepEqual(pathData(), [S]);
+        assert.deepEqual(selectedPoints(), [[1]]);
+        await settledWithNoEdits(assert);
+      });
+
+      test('a point dragged out of the API’s range stays as it was', async function (assert) {
+        await setup(
+          drawingOf('M9999990 100L200 100L300 100'),
+          'Direct selection',
+        );
+        // The first point is far off, so it's selected by its line.
+        await drag(path(0), [150, 100]);
+        await drag(path(0), [400, 100], [460, 100]);
+
+        assert.deepEqual(pathData(), ['M9999990 100L200 100L300 100']);
+        await settledWithNoEdits(assert);
+      });
+
+      test('a closed path’s last point left on its first becomes one with it, so neither is selected', async function (assert) {
+        await setup(drawingOf(BOX), 'Direct selection');
+        const p = await press([400, 500]);
+        await p.move(400, 300);
+        assert.dom(HANDLE).doesNotExist();
+        await p.up();
+
+        assert.strictEqual(edits.length, 1);
+        assert.dom(OUTLINE).doesNotExist();
+        await undoKey();
+        assert.deepEqual(pathData(), [BOX]);
+      });
+
+      test('a dot’s points move as one, so it stays a dot', async function (assert) {
+        await setup(drawingOf('M100 100L100 100'), 'Direct selection');
+
+        await drag([100, 100], [150, 160]);
+
+        assert.deepEqual(pathData(), ['M150 160L150 160']);
+      });
+    });
+
+    module('handles', function () {
+      test('they show only for a lone point', async function (assert) {
+        await setup(drawingOf(S, 'M100 500L200 500'), 'Direct selection');
+
+        await drag([200, 300]);
+        assert.deepEqual(handles(), [
+          ['in', 'M200 250h0'],
+          ['out', 'M200 350h0'],
+        ]);
+        assert
+          .dom(`${SELECTED} > [data-handle-line="in"]`)
+          .hasAttribute('d', 'M200 300L200 250');
+
+        await drag([100, 300]);
+        assert.deepEqual(handles(), [['out', 'M100 250h0']], 'an end has one');
+        await drag(SHIFT, [200, 300]);
+        assert.deepEqual(handles(), [], 'two points');
+        await drag([200, 300]);
+        await drag(SHIFT, [100, 500]);
+        assert.deepEqual(handles(), [], 'two paths');
+        await drag([100, 500]);
+        assert.deepEqual(handles(), [], 'a line’s point');
+        await click('[aria-label="Select"]');
+        assert.deepEqual(handles(), [], 'the select tool');
+      });
+
+      test('at a smooth point, dragging one turns the other, keeping its length', async function (assert) {
+        await setup(drawingOf(S), 'Direct selection');
+        await drag([200, 300]);
+
+        // Pressed 4 units off, which it stays.
+        await drag([204, 350], [274, 300]);
+
+        const bent = 'M100 300C100 250 150 300 200 300C270 300 300 350 300 300';
+        assert.deepEqual(pathData(), [bent]);
+        assert.deepEqual(handles(), [
+          ['in', 'M150 300h0'],
+          ['out', 'M270 300h0'],
+        ]);
+        assert.deepEqual(selectedPoints(), [[1]]);
+        assert.deepEqual(edits, [['update', 'p0', { d: bent }]]);
+
+        await undoKey();
+        assert.deepEqual(pathData(), [S]);
+      });
+
+      test('at a corner, it moves alone', async function (assert) {
+        const corner =
+          'M100 300C100 250 150 250 200 300C200 350 300 350 300 300';
+        await setup(drawingOf(corner), 'Direct selection');
+        await drag([200, 300]);
+
+        await drag([150, 250], [180, 220]);
+
+        assert.deepEqual(pathData(), [
+          'M100 300C100 250 180 220 200 300C200 350 300 350 300 300',
+        ]);
+      });
+
+      test('one left on its point is gone, and the point can still be grabbed', async function (assert) {
+        await setup(drawingOf(S), 'Direct selection');
+        await drag([100, 300]);
+        await drag([100, 250], [100, 300]);
+        assert.deepEqual(handles(), []);
+
+        await drag([100, 300], [80, 300]);
+        assert.deepEqual(pathData(), [
+          'M80 300C80 300 200 250 200 300C200 350 300 350 300 300',
+        ]);
+      });
+    });
+
+    module('nudging', function () {
+      test('the arrow keys nudge the points, a run of the same ones one step', async function (assert) {
+        await setup(TWO_PATHS, 'Direct selection');
+        await drag([100, 100]);
+
+        await key('ArrowUp');
+        await key('ArrowUp');
+        assert.deepEqual(pathData()[0], 'M100 98L200 100');
+        assert.deepEqual(selectedPoints(), [[0]]);
+        await drag([200, 100]);
+        await key('ArrowDown');
+        assert.deepEqual(pathData()[0], 'M100 98L200 101');
+
+        await undoKey();
+        assert.deepEqual(pathData()[0], 'M100 98L200 100', 'its other point');
+        await undoKey();
+        assert.deepEqual(pathData()[0], 'M100 100L200 100');
+        assert.dom('[aria-label="Undo"]').isDisabled();
+      });
+    });
+
+    module('deleting', function () {
+      test('Delete takes out the points, healing the path, as one edit', async function (assert) {
+        await setup(
+          drawingOf(S, 'M100 500L200 500', 'M100 600L200 600L300 600'),
+          'Direct selection',
+        );
+        assert
+          .dom('[aria-label="Delete selected points"]')
+          .hasAttribute('title', 'Delete selected points')
+          .isDisabled();
+        // Bottom path last, so the order comes from the drawing.
+        await drag([200, 600]);
+        await drag(SHIFT, [200, 500]);
+        await drag(SHIFT, [200, 300]);
+
+        await key('Delete');
+
+        const healed = 'M100 300C100 250 300 350 300 300';
+        assert.deepEqual(pathData(), [healed, 'M100 600L300 600']);
+        assert.deepEqual(edits, [
+          ['update', 'p0', { d: healed }],
+          ['delete', 'p1'],
+          ['update', 'p2', { d: 'M100 600L300 600' }],
+        ]);
+        assert.dom(OUTLINE).doesNotExist();
+
+        await undoKey();
+        assert.deepEqual([...pathData()].sort(), [
+          'M100 300C100 250 200 250 200 300C200 350 300 350 300 300',
+          'M100 500L200 500',
+          'M100 600L200 600L300 600',
+        ]);
+        assert.dom('[aria-label="Undo"]').isDisabled('one step');
+      });
+
+      test('copy and cut take the whole path', async function (assert) {
+        await setup(TWO_PATHS, 'Direct selection');
+        await drag([100, 100]);
+
+        const { data } = await clipboardEvent('cut');
+
+        const [copied] = present(
+          parseClipboard(data.getData('text/html')),
+          'the copied paths',
+        );
+        assert.strictEqual(copied?.d, 'M100 100L200 100');
+        assert.deepEqual(edits, [['delete', 'p0']]);
+      });
+    });
+
+    module('arrows', function () {
+      test('an arrow follows the side it points at as its points move, in one step', async function (assert) {
+        await setup(drawingOf(BOX, INTO), 'Direct selection');
+
+        // The bottom left corner moves, so the middle of the side goes half
+        // as far.
+        await drag([400, 500], [440, 540]);
+
+        const box = 'M400 300L600 300L600 500L440 540Z';
+        const parts = present(arrowParts(parseShape(INTO)), 'an arrow');
+        const arrow = formatShape(
+          followArrow(parts, 'end', translation(20, 20)),
+        );
+        assert.deepEqual(pathData(), [box, arrow]);
+        assert.deepEqual(edits, [
+          ['update', 'p0', { d: box }],
+          ['update', 'p1', { d: arrow }],
+        ]);
+        assert.deepEqual(outlined(), [box], 'it isn’t selected');
+
+        await undoKey();
+        assert.deepEqual(pathData(), [BOX, INTO], 'one undo takes back both');
+      });
+
+      test('it stays put where what it points at does, dragged or nudged', async function (assert) {
+        await setup(drawingOf(BOX, INTO), 'Direct selection');
+
+        await drag([600, 500], [640, 540]);
+        await key('ArrowRight');
+
+        assert.strictEqual(pathData()[1], INTO);
+        assert.deepEqual(
+          edits.map(([, id]) => id),
+          ['p0', 'p0'],
+        );
+      });
+
+      test('it follows a nudge, and Escape puts it back mid-drag', async function (assert) {
+        await setup(drawingOf(BOX, INTO), 'Direct selection');
+        const p = await press([400, 500]);
+        await p.move(440, 540);
+        assert.notStrictEqual(pathData()[1], INTO);
+        await key('Escape');
+        await p.up();
+        assert.deepEqual(pathData(), [BOX, INTO]);
+
+        await pressKey(canvas(), 'ArrowLeft');
+        await pressKey(canvas(), 'ArrowLeft');
+        const { tip } = present(
+          arrowParts(parseShape(pathData()[1] ?? '')),
+          'still an arrow',
+        );
+        assert.deepEqual(tip, { x: 399, y: 400 });
+        await undoKey();
+        assert.deepEqual(pathData(), [BOX, INTO], 'one step');
+      });
+
+      test('its own tip is one point, and its head goes with it, turning', async function (assert) {
+        await setup(drawingOf(INTO), 'Direct selection');
+
+        await drag([400, 400], [100, 700]);
+
+        assert.deepEqual(selectedPoints(), [[1, 3]]);
+        assert.deepEqual(pathData(), [
+          'M100 400L100 700M110 680L100 700L90 680',
+        ]);
+      });
+
+      test('at its tip, the handle of its curve shows, and turns its head', async function (assert) {
+        const curved =
+          'M100 400C100 300 300 400 400 400M380 390L400 400L380 410';
+        await setup(drawingOf(curved), 'Direct selection');
+        await drag([400, 400]);
+        assert.deepEqual(handles(), [['in', 'M300 400h0']]);
+
+        await drag([300, 400], [400, 300]);
+
+        assert.deepEqual(pathData(), [
+          'M100 400C100 300 400 300 400 400M410 380L400 400L390 380',
+        ]);
+        assert.deepEqual(selectedPoints(), [[1, 3]]);
+      });
+
+      test('an arrow edited with what it points at moves only by its own points', async function (assert) {
+        await setup(drawingOf(BOX, INTO), 'Direct selection');
+        await drag([400, 300]);
+        await drag(SHIFT, [100, 400]);
+
+        await drag([100, 400], [100, 420]);
+
+        const [box, arrow] = pathData();
+        assert.strictEqual(box, 'M400 320L600 300L600 500L400 500Z');
+        const { start, tip } = present(
+          arrowParts(parseShape(arrow ?? '')),
+          'still an arrow',
+        );
+        assert.deepEqual(start, { x: 100, y: 420 });
+        assert.deepEqual(tip, { x: 400, y: 400 });
+      });
+    });
+
+    test('its points stay selected through a change made elsewhere, unless there are more or fewer', async function (assert) {
+      let remote: RemotePaths | undefined;
+      /**
+       * @param handle - draws changes made elsewhere
+       */
+      const onReady = (handle: RemotePaths): void => {
+        remote = handle;
+      };
+      await render(
+        <template>
+          <WhiteboardEditor
+            class="h-250 w-400"
+            @paths={{TWO_PATHS}}
+            @onCreate={{onCreate}}
+            @onUpdate={{onUpdate}}
+            @onDelete={{onDelete}}
+            @onReady={{onReady}}
+          />
+        </template>,
+      );
+      await click('[aria-label="Direct selection"]');
+      await drag([100, 100]);
+      const handle = present(remote, 'the handle');
+      const [first] = drawingOf('M110 110L200 100');
+
+      handle.put(present(first, 'a path'));
+      await settled();
+      assert.deepEqual(outlined(), ['M110 110L200 100']);
+      assert.deepEqual(selectedPoints(), [[0]]);
+
+      handle.put({ ...present(first, 'a path'), d: 'M0 0L50 50L200 100' });
+      await settled();
+      assert.dom(OUTLINE).doesNotExist();
     });
   });
 });

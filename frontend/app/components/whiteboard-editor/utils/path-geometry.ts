@@ -3,6 +3,7 @@ import {
   applyMatrix,
   boundsOfPoints,
   distanceToSegment,
+  nearestAlongSegment,
   nearestOnSegment,
   rectsIntersect,
   segmentIntersectsRect,
@@ -289,6 +290,47 @@ function nearestOnCubic(
 }
 
 /**
+ * A place on a shape, which stays on it as the shape's points move:  one of
+ * its anchors, by index (see `Shape`), or somewhere along one of its segments
+ * (see `segments`), at `t`, from `0` to `1`.
+ */
+export type Spot = { anchor: number } | { segment: number; t: number };
+
+/**
+ * An anchor wins a tie, so it's found exactly.
+ *
+ * @param point - where it's looked for from, in the shape's coordinates
+ * @param shape - with at least one anchor
+ * @param tolerance - how far off a curve the answer may be, above zero
+ * @returns the nearest point, and the anchor or the segment it's on, by index
+ */
+function findNearest(
+  point: Point,
+  shape: Shape,
+  tolerance: number,
+): { nearest: Nearest; on: { anchor: number } | { segment: number } } {
+  const anchors = allNodes(shape).map((node) => measured(point, node.point));
+  const [first] = anchors;
+  assert('A shape has an anchor', first);
+  let nearest = first;
+  let on: { anchor: number } | { segment: number } = { anchor: 0 };
+  anchors.forEach((found, anchor) => {
+    if (found.distance >= nearest.distance) return;
+    nearest = found;
+    on = { anchor };
+  });
+  segments(shape).forEach(({ start, controls, end }, segment) => {
+    const found = controls
+      ? nearestOnCubic(point, start, controls, end, nearest, tolerance)
+      : measured(point, nearestOnSegment(point, start, end));
+    if (found.distance >= nearest.distance) return;
+    nearest = found;
+    on = { segment };
+  });
+  return { nearest, on };
+}
+
+/**
  * The shape's point nearest a point, on its line, not its ink, so stroke
  * width is left out, as with `pathBounds`, and its inside doesn't count.
  * Lines are exact; curves are to within `tolerance` (see `nearestOnCubic`).
@@ -304,23 +346,7 @@ export function nearestOnShape(
   shape: Shape,
   tolerance: number,
 ): Nearest {
-  const anchors = allNodes(shape).map((node) => measured(point, node.point));
-  const [first, ...rest] = anchors;
-  assert('A shape has an anchor', first);
-  let best = rest.reduce(
-    (nearest, anchor) =>
-      anchor.distance < nearest.distance ? anchor : nearest,
-    first,
-  );
-  for (const { start, controls, end } of segments(shape)) {
-    if (controls) {
-      best = nearestOnCubic(point, start, controls, end, best, tolerance);
-    } else {
-      const found = measured(point, nearestOnSegment(point, start, end));
-      if (found.distance < best.distance) best = found;
-    }
-  }
-  return best;
+  return findNearest(point, shape, tolerance).nearest;
 }
 
 /**
@@ -383,6 +409,88 @@ export function pointOnSegment(segment: Segment, t: number): Point {
     x: bernstein(t, start.x, c1.x, c2.x, end.x),
     y: bernstein(t, start.y, c1.y, c2.y, end.y),
   };
+}
+
+/**
+ * Points a curve is first looked along at, for one's place on it
+ * (see `alongSegment`):  enough to tell a curve's bends apart.
+ */
+const SPOT_SAMPLES = 64;
+
+/**
+ * Halvings of the step between those points, which place it far finer than
+ * path data is kept.
+ */
+const SPOT_REFINE_STEPS = 16;
+
+/**
+ * @param segment - the segment
+ * @param point - a point on it, or as good as
+ * @returns where along it that is, in `t` (see `pointOnSegment`)
+ */
+function alongSegment(segment: Segment, point: Point): number {
+  const { start, end, controls } = segment;
+  if (!controls) return nearestAlongSegment(point, start, end);
+  /**
+   * @param t - along the segment
+   * @returns how far the point there is
+   */
+  const away = (t: number) =>
+    measured(point, pointOnSegment(segment, t)).distance;
+  let step = 1 / SPOT_SAMPLES;
+  let best = 0;
+  /**
+   * @param t - along the segment, if it's nearer
+   */
+  const consider = (t: number) => {
+    if (away(t) < away(best)) best = t;
+  };
+  for (let index = 1; index <= SPOT_SAMPLES; index++) consider(index * step);
+  for (let halving = 0; halving < SPOT_REFINE_STEPS; halving++) {
+    step /= 2;
+    const at = best;
+    consider(Math.max(0, at - step));
+    consider(Math.min(1, at + step));
+  }
+  return best;
+}
+
+/**
+ * Finds the same point as `nearestOnShape`, as a place on the shape, so where
+ * it goes as the shape's points move can be told (see `pointAt`).
+ *
+ * @param point - where it's looked for from, in the shape's coordinates
+ * @param shape - with at least one anchor
+ * @param tolerance - how far off a curve the answer may be, above zero
+ * @returns the nearest place, and how far it is
+ */
+export function spotOnShape(
+  point: Point,
+  shape: Shape,
+  tolerance: number,
+): { spot: Spot; distance: number } {
+  const { nearest, on } = findNearest(point, shape, tolerance);
+  const { distance } = nearest;
+  if ('anchor' in on) return { spot: on, distance };
+  const segment = segments(shape)[on.segment];
+  assert('The nearest segment is one of the shape’s', segment);
+  return { spot: { ...on, t: alongSegment(segment, nearest.point) }, distance };
+}
+
+/**
+ * @param shape - a shape
+ * @param spot - a place on it, or on it before its points moved
+ * @returns the point there
+ */
+export function pointAt(shape: Shape, spot: Spot): Point {
+  if ('anchor' in spot) {
+    const node = allNodes(shape)[spot.anchor];
+    assert('The spot’s anchor is one of the shape’s', node);
+    return node.point;
+  }
+  const segment = segments(shape)[spot.segment];
+  assert('The spot’s segment is one of the shape’s', segment);
+  return pointOnSegment(segment, spot.t);
 }
 
 /**

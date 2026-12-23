@@ -19,8 +19,10 @@ import {
   erasedSpans,
   nearestOnShape,
   pathBounds,
+  pointAt,
   pointOnSegment,
   shapeIntersectsRect,
+  spotOnShape,
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/path-geometry';
 
 /**
@@ -270,6 +272,71 @@ module('Unit | Utility | path-geometry', function () {
       assert.true(hits('M15 15L15 15'), 'a zero-length line');
       assert.false(hits('M5 15'));
       assert.false(hits('M5 15L5 15'));
+    });
+  });
+
+  module('spotOnShape', function () {
+    /**
+     * @param d - path data
+     * @param x - where it's looked for from
+     * @param y - where it's looked for from
+     * @returns the nearest place on it
+     */
+    const spotOf = (d: string, x: number, y: number) =>
+      spotOnShape({ x, y }, parseShape(d), 0.01);
+
+    test('it is an anchor where that’s nearest, else along a segment', function (assert) {
+      const d = 'M0 0L10 0L10 10M50 0L60 0';
+
+      assert.deepEqual(spotOf(d, 13, -4), { spot: { anchor: 1 }, distance: 5 });
+      assert.deepEqual(spotOf(d, 13, 2.5), {
+        spot: { segment: 1, t: 0.25 },
+        distance: 3,
+      });
+      assert.deepEqual(spotOf(d, 55, 1), {
+        spot: { segment: 2, t: 0.5 },
+        distance: 1,
+      });
+      assert.deepEqual(spotOf('M0 0', 3, 4), {
+        spot: { anchor: 0 },
+        distance: 5,
+      });
+    });
+
+    test('on a curve, it is the same point as the nearest, wherever its handles are', function (assert) {
+      for (const d of [
+        'M0 0C0 100 100 100 100 0',
+        // Straight, but far from even along its length.
+        'M0 0C0 0 0 0 100 0',
+        'M100 0C100 -100 200 0 100 0',
+      ]) {
+        const shape = parseShape(d);
+        for (const point of [
+          { x: 20, y: 60 },
+          { x: 70, y: 40 },
+          { x: 130, y: -50 },
+        ]) {
+          const { point: expected } = nearestOnShape(point, shape, 0.01);
+          const at = pointAt(shape, spotOnShape(point, shape, 0.01).spot);
+          assert.true(
+            Math.hypot(at.x - expected.x, at.y - expected.y) < 0.05,
+            `(${at.x}, ${at.y}) on ${d}`,
+          );
+        }
+      }
+    });
+
+    test('it stays on the shape as its points move', function (assert) {
+      const { spot } = spotOf('M0 0L10 0', 5, 1);
+
+      assert.deepEqual(pointAt(parseShape('M0 0L30 20'), spot), {
+        x: 15,
+        y: 10,
+      });
+      assert.deepEqual(pointAt(parseShape('M7 8L9 9'), { anchor: 0 }), {
+        x: 7,
+        y: 8,
+      });
     });
   });
 

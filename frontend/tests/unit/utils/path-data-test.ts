@@ -2,14 +2,20 @@ import { module, test } from 'qunit';
 import {
   eraseSpans,
   formatPath,
+  deleteAnchors,
   formatShape,
   isPathData,
+  isSmooth,
   MAX_PATH_DATA_LENGTH,
   mapNodes,
+  moveHandle,
   parseShape,
   PRECISION,
+  segmentEnds,
   segments,
+  SMOOTH_ANGLE,
   splitSegment,
+  type HandleSide,
   type Segment,
   type Span,
 } from 'whiteboard-frontend/utils/path-data';
@@ -169,11 +175,148 @@ module('Unit | Utility | path-data', function () {
     });
   });
 
-  test('mapNodes leaves the given shape alone', function (assert) {
+  test('mapNodes maps only the anchors given, each with its handles', function (assert) {
+    /**
+     * @param d - path data
+     * @param selected - the anchors to map
+     * @returns it, with those moved by (5, 5)
+     */
+    const moved = (d: string, selected: number[]) =>
+      formatShape(mapNodes(parseShape(d), translation(5, 5), selected));
+    const curve = 'M0 0C10 0 20 10 20 20L40 20';
+
+    assert.strictEqual(moved(curve, [0]), 'M5 5C15 5 20 10 20 20L40 20');
+    assert.strictEqual(moved(curve, [1]), 'M0 0C10 0 25 15 25 25L40 20');
+    assert.strictEqual(moved(curve, []), curve);
+    assert.strictEqual(
+      moved('M0 0L10 0L10 10ZM20 20L30 30', [0, 3]),
+      'M5 5L10 0L10 10ZM25 25L30 30',
+      'counted across subpaths',
+    );
+  });
+
+  test('segmentEnds gives each segment’s anchors, counted across subpaths', function (assert) {
+    assert.deepEqual(segmentEnds(parseShape('M0 0L10 0L10 10ZM20 20L30 30')), [
+      [0, 1],
+      [1, 2],
+      [2, 0],
+      [3, 4],
+    ]);
+    assert.deepEqual(segmentEnds(parseShape('M5 5Z')), [[0, 0]]);
+  });
+
+  module('moveHandle', function () {
+    // Anchor 1 is smooth:  its handles are straight up and down from it.
+    const S = 'M0 0C0 -10 10 -10 10 0C10 10 20 10 20 0';
+
+    /**
+     * @param anchor - which anchor's
+     * @param side - which handle
+     * @param x - where it goes
+     * @param y - where it goes
+     * @param smooth - whether the other turns too
+     * @returns `S`, with the handle there
+     */
+    const moved = (
+      anchor: number,
+      side: HandleSide,
+      x: number,
+      y: number,
+      smooth: boolean,
+    ) => formatShape(moveHandle(parseShape(S), anchor, side, { x, y }, smooth));
+
+    test('at a corner it moves alone', function (assert) {
+      assert.strictEqual(
+        moved(1, 'out', 20, 0, false),
+        'M0 0C0 -10 10 -10 10 0C20 0 20 10 20 0',
+      );
+    });
+
+    test('at a smooth anchor the other turns, keeping its length', function (assert) {
+      assert.strictEqual(
+        moved(1, 'out', 13, 4, true),
+        'M0 0C0 -10 4 -8 10 0C13 4 20 10 20 0',
+      );
+      assert.strictEqual(
+        moved(1, 'in', 13, -4, true),
+        'M0 0C0 -10 13 -4 10 0C4 8 20 10 20 0',
+      );
+    });
+
+    test('dropped on its anchor, or with no other, it moves alone', function (assert) {
+      assert.strictEqual(
+        moved(1, 'out', 10, 0, true),
+        'M0 0C0 -10 10 -10 10 0C10 0 20 10 20 0',
+      );
+      assert.strictEqual(
+        moved(0, 'out', 5, 5, true),
+        'M0 0C5 5 10 -10 10 0C10 10 20 10 20 0',
+      );
+    });
+  });
+
+  test('isSmooth is whether the handles are opposite, to within a degree', function (assert) {
+    /**
+     * @param x - a point's x
+     * @param y - its y
+     * @returns the point
+     */
+    const at = (x: number, y: number) => ({ x, y });
+    const point = at(0, 0);
+    /**
+     * @param angle - how far off opposite
+     * @returns a handle that far off
+     */
+    const tilted = (angle: number) => at(5, 5 * Math.tan(angle));
+
+    assert.true(isSmooth({ point, in: at(-10, 0), out: at(5, 0) }));
+    assert.true(
+      isSmooth({ point, in: at(-10, 0), out: tilted(SMOOTH_ANGLE / 2) }),
+    );
+    for (const node of [
+      { point, in: at(-10, 0), out: tilted(SMOOTH_ANGLE * 2) },
+      { point, in: at(-10, 0), out: at(0, 5) },
+      { point, in: at(5, 0), out: at(10, 0) },
+      { point, in: point, out: at(10, 0) },
+      { point, in: at(-10, 0), out: point },
+      { point, out: at(10, 0) },
+      { point, in: at(-10, 0) },
+    ]) {
+      assert.false(isSmooth(node), JSON.stringify(node));
+    }
+  });
+
+  test('deleteAnchors heals each gap, and drops what draws nothing', function (assert) {
+    const cases: [string, number[], string][] = [
+      ['M0 0L10 0L20 0', [1], 'M0 0L20 0'],
+      ['M0 0C0 10 10 10 10 0C10 -10 20 -10 20 0', [1], 'M0 0C0 10 20 -10 20 0'],
+      ['M0 0L10 0L20 0L30 0', [1, 2], 'M0 0L30 0'],
+      ['M0 0C0 10 10 10 10 0L20 0', [0], 'M10 0L20 0'],
+      ['M0 0L10 0C10 10 20 10 20 0', [2], 'M0 0L10 0'],
+      ['M0 0L10 0L10 10L0 10Z', [2], 'M0 0L10 0L0 10Z'],
+      ['M0 0L10 0L10 10C5 10 0 5 0 0Z', [0], 'M10 0L10 10C5 10 10 0 10 0Z'],
+      ['M0 0L10 0', [0], ''],
+      ['M0 0L10 0M20 0L30 0', [1], 'M20 0L30 0'],
+      ['M0 0L10 0ZM20 0L30 0L40 0', [3], 'M0 0L10 0ZM20 0L40 0'],
+      ['M0 0L10 0', [], 'M0 0L10 0'],
+      ['M0 0L10 0', [9], 'M0 0L10 0'],
+    ];
+    for (const [d, indices, expected] of cases) {
+      assert.strictEqual(
+        formatShape(deleteAnchors(parseShape(d), indices)),
+        expected,
+        `${d} without ${indices.join()}`,
+      );
+    }
+  });
+
+  test('edits leave the given shape alone', function (assert) {
     const shape = parseShape('M0 0C0 10 10 10 10 0L20 0Z');
     const before = structuredClone(shape);
 
     mapNodes(shape, translation(1, 1));
+    moveHandle(shape, 1, 'in', { x: 5, y: 5 }, true);
+    deleteAnchors(shape, [1]);
 
     assert.deepEqual(shape, before);
   });

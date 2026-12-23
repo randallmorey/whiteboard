@@ -146,8 +146,9 @@ module('Unit | Component | whiteboard-editor | nudgeOf', function () {
 });
 
 module('Unit | Component | whiteboard-editor | toolShortcut', function () {
-  test('V, H, M and E choose tools, in either case', function (assert) {
+  test('V, A, H, M and E choose tools, in either case', function (assert) {
     assert.strictEqual(toolShortcut(keys('v')), 'select');
+    assert.strictEqual(toolShortcut(keys('a')), 'direct');
     assert.strictEqual(toolShortcut(keys('h')), 'pan');
     assert.strictEqual(toolShortcut(keys('m')), 'marker');
     assert.strictEqual(toolShortcut(keys('e')), 'eraser');

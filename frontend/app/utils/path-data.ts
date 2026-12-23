@@ -48,7 +48,8 @@ export interface Subpath {
 }
 
 /**
- * The form every edit works on.
+ * The form every edit works on.  An anchor's index counts across every
+ * subpath, in order, as `allNodes` lists them.
  */
 export type Shape = Subpath[];
 
@@ -299,24 +300,166 @@ export function segments(shape: Shape): Segment[] {
 }
 
 /**
- * Every positional edit (move, scale, rotate) goes through here,
- * rewriting the data rather than adding a `transform`, so saved paths stay
- * plain path data and strokes aren't scaled.
+ * @param shape - the shape
+ * @returns for each segment (see `segments`), the anchors it leaves and
+ *          enters, by index (see `Shape`):  the same one twice,
+ *          where a closed subpath has only one
+ */
+export function segmentEnds(shape: Shape): [from: number, to: number][] {
+  const ends: [number, number][] = [];
+  let offset = 0;
+  for (const { nodes, closed } of shape) {
+    const count = closed ? nodes.length : nodes.length - 1;
+    for (let index = 0; index < count; index++) {
+      ends.push([offset + index, offset + ((index + 1) % nodes.length)]);
+    }
+    offset += nodes.length;
+  }
+  return ends;
+}
+
+/**
+ * @param shape - the shape
+ * @param edit - gives an anchor's replacement, by index (see `Shape`)
+ * @returns a new shape
+ */
+function editNodes(
+  shape: Shape,
+  edit: (node: Node, index: number) => Node,
+): Shape {
+  let index = 0;
+  return shape.map(({ nodes, closed }) => ({
+    nodes: nodes.map((node) => edit(node, index++)),
+    closed,
+  }));
+}
+
+/**
+ * Every positional edit (move, scale, rotate, dragged anchors) goes through
+ * here, rewriting the data rather than adding a `transform`, so saved paths
+ * stay plain path data and strokes aren't scaled.
  *
  * @param shape - the shape
  * @param matrix - the matrix
+ * @param selected - the anchors to map, each with its handles, by index
+ *                   (see `Shape`); all by default
  * @returns a new shape
  */
-export function mapNodes(shape: Shape, matrix: AffineMatrix): Shape {
-  return shape.map(({ nodes, closed }) => ({
-    nodes: nodes.map((node) => {
-      const mapped: Node = { point: applyMatrix(matrix, node.point) };
-      if (node.in) mapped.in = applyMatrix(matrix, node.in);
-      if (node.out) mapped.out = applyMatrix(matrix, node.out);
-      return mapped;
-    }),
-    closed,
-  }));
+export function mapNodes(
+  shape: Shape,
+  matrix: AffineMatrix,
+  selected?: Iterable<number>,
+): Shape {
+  const mapping = selected && new Set(selected);
+  return editNodes(shape, (node, index) => {
+    if (mapping && !mapping.has(index)) return node;
+    const mapped: Node = { point: applyMatrix(matrix, node.point) };
+    if (node.in) mapped.in = applyMatrix(matrix, node.in);
+    if (node.out) mapped.out = applyMatrix(matrix, node.out);
+    return mapped;
+  });
+}
+
+/**
+ * Which of an anchor's handles (see `Node`).
+ */
+export type HandleSide = 'in' | 'out';
+
+/**
+ * At a smooth anchor (see `isSmooth`) the other handle turns to stay opposite,
+ * keeping its length, so that side bulges as before.  A handle dropped on its
+ * anchor points nowhere, so then the other is left alone.
+ *
+ * @param shape - the shape
+ * @param anchor - the handle's anchor, by index (see `Shape`)
+ * @param side - which of its handles
+ * @param to - where it goes
+ * @param smooth - whether the other handle turns too
+ * @returns a new shape
+ */
+export function moveHandle(
+  shape: Shape,
+  anchor: number,
+  side: HandleSide,
+  to: Point,
+  smooth: boolean,
+): Shape {
+  const other = side === 'in' ? 'out' : 'in';
+  return editNodes(shape, (node, index) => {
+    if (index !== anchor) return node;
+    const { point, [other]: mirror } = node;
+    const moved: Node = { ...node, [side]: to };
+    const dx = to.x - point.x;
+    const dy = to.y - point.y;
+    const distance = Math.hypot(dx, dy);
+    if (smooth && mirror && distance > 0) {
+      const scale =
+        Math.hypot(mirror.x - point.x, mirror.y - point.y) / distance;
+      moved[other] = { x: point.x - dx * scale, y: point.y - dy * scale };
+    }
+    return moved;
+  });
+}
+
+/**
+ * About 1°, in radians.  Rounding to `PRECISION` bends a smoothed stroke's
+ * short handles by a fraction of a degree, while an intended corner
+ * turns far more.
+ */
+export const SMOOTH_ANGLE = Math.PI / 180;
+
+/**
+ * Smooth means the handles point straight away from each other, so the curve
+ * has no kink, and dragging one turns the other.  With a handle missing,
+ * or on its anchor, it can't be smooth.
+ *
+ * @param node - the anchor
+ * @returns whether its handles are opposite, to within `SMOOTH_ANGLE`
+ */
+export function isSmooth(node: Node): boolean {
+  const { point, in: a, out: b } = node;
+  if (!a || !b || samePoint(a, point) || samePoint(b, point)) return false;
+  const ux = a.x - point.x;
+  const uy = a.y - point.y;
+  const vx = point.x - b.x;
+  const vy = point.y - b.y;
+  return (
+    Math.atan2(Math.abs(ux * vy - uy * vx), ux * vx + uy * vy) <= SMOOTH_ANGLE
+  );
+}
+
+/**
+ * Heals each gap, as drawing apps do, rather than splitting the path:
+ * the anchors either side join directly, keeping their handles into the gap,
+ * so the bridging curve keeps its tangents.  An open subpath's new ends lose
+ * the handles nothing uses.  A subpath left with one anchor draws
+ * nothing, so it goes.
+ *
+ * @param shape - the shape
+ * @param indices - the anchors (see `Shape`)
+ * @returns a new shape
+ */
+export function deleteAnchors(shape: Shape, indices: Iterable<number>): Shape {
+  const deleted = new Set(indices);
+  let index = 0;
+  return shape.flatMap((subpath) => {
+    const { nodes, closed } = subpath;
+    const kept = nodes.filter(() => !deleted.has(index++));
+    if (kept.length === nodes.length) return [subpath];
+    if (kept.length < 2) return [];
+    if (closed) return [{ nodes: kept, closed }];
+    return [
+      {
+        nodes: kept.map((node, at) => {
+          const trimmed = { ...node };
+          if (at === 0) delete trimmed.in;
+          if (at === kept.length - 1) delete trimmed.out;
+          return trimmed;
+        }),
+        closed,
+      },
+    ];
+  });
 }
 
 /**

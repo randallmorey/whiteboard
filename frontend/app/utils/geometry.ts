@@ -83,6 +83,22 @@ export function rectsIntersect(a: Rect, b: Rect): boolean {
 }
 
 /**
+ * Edges count as inside, so a marquee that just touches a point holds it.
+ *
+ * @param rect - the rectangle
+ * @param point - the point
+ * @returns whether the point is inside it, or on an edge
+ */
+export function rectContains(rect: Rect, point: Point): boolean {
+  return (
+    point.x >= rect.x &&
+    point.x <= rect.x + rect.width &&
+    point.y >= rect.y &&
+    point.y <= rect.y + rect.height
+  );
+}
+
+/**
  * For what's within a distance of a rectangle, as a box around it.
  *
  * @param rect - the rectangle
@@ -105,23 +121,28 @@ export function inflateRect(rect: Rect, by: number): Rect {
  * @param point - the point
  * @param a - the segment's start
  * @param b - the segment's end
- * @returns the segment's point nearest it
+ * @returns how far along the segment its point nearest it is, from `0` to `1`
  */
-export function nearestOnSegment(point: Point, a: Point, b: Point): Point {
+export function nearestAlongSegment(point: Point, a: Point, b: Point): number {
   const dx = b.x - a.x;
   const dy = b.y - a.y;
   const lengthSquared = dx * dx + dy * dy;
-  const t =
-    lengthSquared === 0
-      ? 0
-      : Math.min(
-          1,
-          Math.max(
-            0,
-            ((point.x - a.x) * dx + (point.y - a.y) * dy) / lengthSquared,
-          ),
-        );
-  return { x: a.x + t * dx, y: a.y + t * dy };
+  if (lengthSquared === 0) return 0;
+  const t = ((point.x - a.x) * dx + (point.y - a.y) * dy) / lengthSquared;
+  return Math.min(1, Math.max(0, t));
+}
+
+/**
+ * See `nearestAlongSegment`.
+ *
+ * @param point - the point
+ * @param a - the segment's start
+ * @param b - the segment's end
+ * @returns the segment's point nearest it
+ */
+export function nearestOnSegment(point: Point, a: Point, b: Point): Point {
+  const t = nearestAlongSegment(point, a, b);
+  return { x: a.x + t * (b.x - a.x), y: a.y + t * (b.y - a.y) };
 }
 
 /**
@@ -158,6 +179,31 @@ export function distanceToPolyline(
       ),
     Infinity,
   );
+}
+
+/**
+ * Ties go to the last point, as it's drawn on top.
+ *
+ * @param points - the candidates
+ * @param target - where to look
+ * @param within - the farthest one may be, inclusive
+ * @returns the nearest one's index, or `undefined` if none is within reach
+ */
+export function nearestPoint(
+  points: readonly Point[],
+  target: Point,
+  within: number,
+): number | undefined {
+  let nearest: number | undefined;
+  let reach = within;
+  points.forEach((point, index) => {
+    const distance = Math.hypot(point.x - target.x, point.y - target.y);
+    if (distance <= reach) {
+      reach = distance;
+      nearest = index;
+    }
+  });
+  return nearest;
 }
 
 /**

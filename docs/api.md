@@ -462,6 +462,7 @@ An arrow whose end is close to another path follows that path as it's moved, sca
   - Every anchor and handle of the tail is mapped by *T*, then the tail's last point is set to exactly *P1′*, its handle in moved with it.
   - The head is turned by *T*'s angle about the tip, without scaling, and moved with the tip to *P1′*, so it keeps its size, as a stroke keeps its width.
   - If |*v*| < 0.01, the arrow has no direction to keep: with both ends attached, the whole arrow is mapped by *M*; with one, it's shifted by that end's displacement.
+  - Where only some of a path's points move (§7, *Move points*), no one *M* says where an end goes. Each attached end is then attached at the **spot** on the edited paths nearest it, the nearest path if there are several, as drawn when the edit began: an anchor, where that's nearest, or else a place along a segment, at the same parameter *t*. *P0′* or *P1′* is the end shifted by as much as its spot moves, so it keeps its gap, and stays put if its spot does. The rest is as above, but an arrow with no direction is shifted by its tip's displacement, or its start's if only that's attached.
   - The result is written as any `d` is (§2), to 2 decimals. If neither end moves, it's what it was, and nothing is written. One that wouldn't be valid path data is left as it was.
 
 ## 7. How the editor uses the API
@@ -479,15 +480,17 @@ An arrow whose end is close to another path follows that path as it's moved, sca
 | Change color / width with a selection | One `PATCH` per selected path whose value differs: `{strokeColor}` / `{strokeWidth}` |
 | Change color / width with no selection | None; it sets the next stroke's style |
 | Move, scale or rotate a selection | While dragging, `edit`, then `follow` for any arrows attached to it (§6, *Sticky arrows*), then `transform` messages on the socket (§6, *Presence*). On release, `editEnd`, then one `PATCH {d}` per path whose `d` changed, the arrows that followed included, bottom to top; none if nothing moved, and the `editEnd` is cancelled. One undo step, so undoing it puts the arrows back too |
+| Move points of a selection, or a point's handle, with direct selection | On release, one `PATCH {d}` per path whose `d` changed, the arrows that followed included (§6, *Sticky arrows*), bottom to top; none if nothing moved. A handle turns the one opposite it, if they were in line to within a degree. An arrow's tip and its tail's last point move as one, and its head turns by as much as its tail's end direction does, unless its barbs are moved without its tip. One undo step |
+| Delete points with direct selection | Per path, bottom to top: `PATCH {d}` with the points either side of each gap joined, keeping their handles, an arrow's head kept on its tail's new end; or `DELETE`, if fewer than two points are left. The arrows attached to it stay put. One undo step |
 | Alt-drag a selection | While dragging, `edit` (with the copies' new IDs) then `transform` messages. On release, `editEnd`, then one `POST /api/paths` per copy, in new groups as for a duplicate |
 | Delete a selection | One `DELETE` per path |
-| Copy a selection | None; the paths go to the system clipboard, their groups as nested `<g>` elements, without IDs |
+| Copy a selection | None; the paths, whole even if only some of their points are selected, go to the system clipboard, their groups as nested `<g>` elements, without IDs |
 | Cut a selection | As copying, then as deleting it: one `DELETE` per path |
 | Paste paths | One `POST /api/paths` per pasted path, bottom to top, each with a new `id`, so they go on top in their order, and `groupIds` with a new ID for each group pasted, if any (§2, *Groups*). A group whose paths weren't adjacent pastes with them adjacent |
 | Duplicate a selection (Cmd/Ctrl+D) | As pasting it: one `POST /api/paths` per path, bottom to top, each with a new `id` and new group IDs; the clipboard is left alone |
-| Nudge a selection with the arrow keys | One `PATCH {d}` per selected path on each press, and per arrow attached to it (§6, *Sticky arrows*), bottom to top. A run of presses is one undo step, so undoing it sends one `PATCH {d}` per path, back to its data before the run |
+| Nudge a selection, or its selected points, with the arrow keys | One `PATCH {d}` per selected path on each press, and per arrow attached to it that moves (§6, *Sticky arrows*), bottom to top. A run of presses is one undo step, so undoing it sends one `PATCH {d}` per path, back to its data before the run |
 | Escape during a drag | None, as a drag only writes when it ends: a stroke's `strokeEnd` or an edit's `editEnd` is sent cancelled (§6, *Presence*) |
-| Select, deselect, select all, marquee, choose a tool (by its button or key), pan | None. A click or marquee that reaches a grouped path selects every path of its outermost group |
+| Select, deselect, select all, marquee, choose a tool (by its button or key), pan | None. A click or marquee that reaches a grouped path selects every path of its outermost group, but with direct selection, only the points it reaches |
 | Group a selection (Cmd/Ctrl+G, two or more items) | One `PATCH {groupIds}` per path of the selected items, bottom to top, each with one new group ID prepended. Nothing is restacked |
 | Ungroup a selection (Shift+Cmd/Ctrl+G, a group selected) | One `PATCH {groupIds}` per path of the selected groups, bottom to top, each with its first group ID removed (`[]` once in none) |
 | Erase | While dragging, `erase` messages with the sweep (§6, *Presence*). On release, `editEnd`, then per path erased, `PATCH {d}` if ink is left, else `DELETE`. The pieces stay subpaths of the **same** path, so erasing never creates one, and they stay in its groups. |
