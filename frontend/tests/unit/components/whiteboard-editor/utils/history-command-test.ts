@@ -2,7 +2,7 @@ import { module, test } from 'qunit';
 import {
   historyCommand,
   historyShortcuts,
-} from 'whiteboard-frontend/components/whiteboard-editor';
+} from 'whiteboard-frontend/components/whiteboard-editor/utils/shortcuts';
 
 /**
  * @param key - the key

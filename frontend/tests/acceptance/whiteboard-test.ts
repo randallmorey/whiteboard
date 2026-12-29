@@ -53,7 +53,7 @@ import {
   type ClientMessage,
 } from 'whiteboard-frontend/utils/presence';
 import { CLIENT_ID } from 'whiteboard-frontend/utils/client-id';
-import { IS_APPLE } from 'whiteboard-frontend/components/whiteboard-editor';
+import { IS_APPLE } from 'whiteboard-frontend/components/whiteboard-editor/utils/shortcuts';
 import type { StoredPath } from 'whiteboard-frontend/services/api';
 import type PathQueueService from 'whiteboard-frontend/services/path-queue';
 

@@ -51,17 +51,18 @@ import {
   type Subpath,
 } from 'whiteboard-frontend/utils/path-data';
 import { smoothPath } from 'whiteboard-frontend/components/whiteboard-editor/utils/smooth-path';
-import WhiteboardEditor, {
-  DRAG_THRESHOLD_PX,
-  ERASER_RADIUS_PX,
-  HISTORY_DEPTH,
+import WhiteboardEditor from 'whiteboard-frontend/components/whiteboard-editor';
+import { HISTORY_DEPTH } from 'whiteboard-frontend/components/whiteboard-editor/edit-history';
+import { PASTE_OFFSET } from 'whiteboard-frontend/components/whiteboard-editor/editor-clipboard';
+import { POINT_REACH_PX } from 'whiteboard-frontend/components/whiteboard-editor/gestures/press-direct';
+import type { RemotePaths } from 'whiteboard-frontend/components/whiteboard-editor/remote-paths';
+import { ERASER_RADIUS_PX } from 'whiteboard-frontend/components/whiteboard-editor/utils/eraser';
+import { DRAG_THRESHOLD_PX } from 'whiteboard-frontend/components/whiteboard-editor/gestures/gesture';
+import {
   IS_APPLE,
   NUDGE,
-  PASTE_OFFSET,
-  POINT_REACH_PX,
   SHIFT_NUDGE,
-  type RemotePaths,
-} from 'whiteboard-frontend/components/whiteboard-editor';
+} from 'whiteboard-frontend/components/whiteboard-editor/utils/shortcuts';
 import {
   COLORS,
   MAX_ZOOM,

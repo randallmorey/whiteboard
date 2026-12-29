@@ -4,6 +4,14 @@
 export type TransformKind = 'scale' | 'rotate';
 
 /**
+ * A corner's cursor:  what a press there does, and the angle of its diagonal.
+ */
+export interface CornerCursor {
+  kind: TransformKind;
+  angle: number;
+}
+
+/**
  * A double arrow along +x, in a 32×32 frame centred on (16, 16), turned to
  * a corner's diagonal when used.
  */

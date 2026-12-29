@@ -1,5 +1,5 @@
 import { module, test } from 'qunit';
-import { wheelZoom } from 'whiteboard-frontend/components/whiteboard-editor';
+import { wheelZoom } from 'whiteboard-frontend/components/whiteboard-editor/utils/wheel-zoom';
 
 /**
  * @param deltaY - how far it scrolls

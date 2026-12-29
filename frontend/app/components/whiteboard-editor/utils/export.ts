@@ -28,6 +28,19 @@ export const RASTER_SCALE = 2;
 export type RasterType = 'image/png' | 'image/jpeg';
 
 /**
+ * What a drawing exports as.
+ */
+export type ExportFormat = 'svg' | 'png' | 'jpeg';
+
+/**
+ * Each image format's type, and the file it's saved as.
+ */
+export const RASTERS = {
+  png: { type: 'image/png', filename: 'whiteboard.png' },
+  jpeg: { type: 'image/jpeg', filename: 'whiteboard.jpg' },
+} as const;
+
+/**
  * From 0 to 1, trading crisp color for size.  Below 1, Chrome's encoder also
  * halves the color's resolution, which smears colored strokes into the white
  * beside them, however high the quality:  measured on fine strokes, a channel

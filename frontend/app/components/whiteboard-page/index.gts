@@ -11,7 +11,7 @@ import WhiteboardEditor from 'whiteboard-frontend/components/whiteboard-editor';
 import RemoteChanges from 'whiteboard-frontend/components/whiteboard-page/remote-changes';
 import { statusOf } from 'whiteboard-frontend/services/api';
 import type Owner from '@ember/owner';
-import type { RemotePaths } from 'whiteboard-frontend/components/whiteboard-editor';
+import type { RemotePaths } from 'whiteboard-frontend/components/whiteboard-editor/remote-paths';
 import type ApiService from 'whiteboard-frontend/services/api';
 import type { StoredPath } from 'whiteboard-frontend/services/api';
 import type PathQueueService from 'whiteboard-frontend/services/path-queue';

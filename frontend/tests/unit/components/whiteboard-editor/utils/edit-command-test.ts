@@ -6,7 +6,7 @@ import {
   isPanKey,
   nudgeOf,
   toolShortcut,
-} from 'whiteboard-frontend/components/whiteboard-editor';
+} from 'whiteboard-frontend/components/whiteboard-editor/utils/shortcuts';
 
 /**
  * @param key - the key
