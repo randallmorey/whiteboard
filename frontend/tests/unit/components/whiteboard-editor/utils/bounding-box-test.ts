@@ -4,6 +4,7 @@ import {
   CORNERS,
   CORNER_SIGNS,
   ROTATE_ZONE_PX,
+  boxContains,
   boxCorners,
   cursorAngle,
   hitBox,
@@ -91,6 +92,16 @@ module('Unit | Utility | bounding-box', function () {
     test('each corner is opposite the one two on', function (assert) {
       assert.deepEqual(CORNERS.map(oppositeCorner), [2, 3, 0, 1]);
     });
+  });
+
+  test('boxContains is measured along the box’s sides, edges included', function (assert) {
+    assert.true(boxContains(BOX, { x: 100, y: 100 }));
+    assert.true(boxContains(BOX, { x: 150, y: 75 }), 'a corner');
+    assert.false(boxContains(BOX, { x: 151, y: 100 }), 'beside it');
+    assert.false(boxContains(BOX, { x: 100, y: 126 }), 'below it');
+
+    assert.true(boxContains(TURNED, { x: 100, y: 145 }));
+    assert.false(boxContains(TURNED, { x: 145, y: 100 }));
   });
 
   module('hitBox', function () {

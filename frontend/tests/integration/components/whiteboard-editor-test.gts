@@ -3646,7 +3646,7 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
         await hover([300 - units(5), 200 - units(5)]);
         assert.true(cursorOver().startsWith('url('), '5px in');
         await hover([300 - units(7), 200]);
-        assert.strictEqual(cursorOver(), 'default', '7px in');
+        assert.strictEqual(cursorOver(), 'pointer', '7px in');
         await hover([300 + units(5), 200 + units(5)]);
         assert.true(cursorOver().startsWith('url('), '5px out');
       });
@@ -3745,6 +3745,208 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
           'mirrored through the opposite corner',
         );
         await p.up();
+      });
+    });
+
+    module('dragging inside the box', function () {
+      // Two of three lines selected, framed from (100, 100) to (200, 300),
+      // with the third, unselected, between them.
+      const ENDS = ['M100 100L200 100', 'M100 300L200 300'];
+      const MIDDLE = 'M100 200L200 200';
+
+      /**
+       * Draws the three lines, and selects the top and bottom ones.
+       *
+       * @param assert - QUnit's
+       */
+      async function selectEnds(assert: Assert): Promise<void> {
+        await setup(THREE_PATHS, 'Select');
+        await clickPath(0, 150, 100);
+        await drag(path(2), SHIFT, [150, 300]);
+        assertSelected(assert, ENDS);
+      }
+
+      /**
+       * @param assert - QUnit's
+       * @param expected - the selected paths' data
+       */
+      function assertSelected(assert: Assert, expected: string[]): void {
+        assert.deepEqual(outlined(), expected);
+      }
+
+      test('a drag from empty canvas inside the box moves every selected path, as one edit', async function (assert) {
+        await selectEnds(assert);
+        await drag([150, 150], [160, 160], [180, 190]);
+
+        const moved = ['M130 140L230 140', 'M130 340L230 340'];
+        assertSelected(assert, moved);
+        assert.deepEqual(pathData(), [moved[0], MIDDLE, moved[1]]);
+        assert.dom(MARQUEE).doesNotExist();
+        assert.deepEqual(edits, [
+          ['update', 'p0', { d: moved[0] }],
+          ['update', 'p2', { d: moved[1] }],
+        ]);
+
+        await undoKey();
+        assert.deepEqual(pathData(), [ENDS[0], MIDDLE, ENDS[1]]);
+        assertSelected(assert, ENDS);
+      });
+
+      test('it moves a lone path, zoomed and panned', async function (assert) {
+        await setup(drawingOf(ELL), 'Select');
+        await wheel([400, 300], { deltaY: -300 });
+        await drag({ button: 1 }, [300, 200], [320, 230]);
+        assert.true(pxPerUnit() > 0.5, 'zoomed in');
+        await clickPath(0, 200, 100);
+        await drag([150, 170], [160, 190]);
+
+        assert.dom(path(0)).hasAttribute('d', 'M110 120L310 120L310 220');
+      });
+
+      test('a turned box is dragged by its inside, not its bounds', async function (assert) {
+        await setup(drawingOf(ELL), 'Select');
+        await clickPath(0, 200, 100);
+        await rotateBy(45);
+
+        // Its bounds' bottom left, outside it.
+        await hover([115, 235]);
+        assert.strictEqual(cursorOver(), 'default');
+        // Near its center, (200, 150).
+        await hover([200, 160]);
+        assert.strictEqual(cursorOver(), 'pointer');
+        await drag([200, 160], [220, 160]);
+        assert.strictEqual(edits.length, 2, 'the turn, then the move');
+        assert.strictEqual(boxDirection(), 45);
+      });
+
+      test('a drag from an unselected path inside the box moves the selection, not it', async function (assert) {
+        await selectEnds(assert);
+        await drag(path(1), [150, 200], [160, 210]);
+
+        assert.dom(path(1)).hasAttribute('d', MIDDLE);
+        assertSelected(assert, ['M110 110L210 110', 'M110 310L210 310']);
+      });
+
+      test('an Alt-drag from inside the box drags copies', async function (assert) {
+        await selectEnds(assert);
+        await drag({ altKey: true }, [150, 150], [160, 160]);
+
+        assert.strictEqual(paths().length, 5);
+        assert.deepEqual(pathData().slice(0, 3), [ENDS[0], MIDDLE, ENDS[1]]);
+        assertSelected(assert, ['M110 110L210 110', 'M110 310L210 310']);
+      });
+
+      test('a click inside the box, even a jittery one, deselects on empty canvas', async function (assert) {
+        await selectEnds(assert);
+        const p = await press([150, 150]);
+        assertSelected(assert, ENDS);
+        for (const [dx, dy] of JITTER) await p.nudge(dx, dy);
+        await p.up();
+
+        assertSelected(assert, []);
+        assert.dom('[aria-label="Delete selected paths"]').isDisabled();
+        assert.deepEqual(edits, []);
+      });
+
+      test('a click inside the box on an unselected path selects only it', async function (assert) {
+        await selectEnds(assert);
+        await drag(path(1), [150, 200]);
+
+        assertSelected(assert, [MIDDLE]);
+        assert.dom('[aria-label="Color"]').hasValue('text-danger-500');
+        assert.deepEqual(edits, []);
+      });
+
+      test('a click inside the box on a selected path keeps the selection', async function (assert) {
+        await selectEnds(assert);
+        await drag(path(0), [150, 100]);
+
+        assertSelected(assert, ENDS);
+        assert.deepEqual(edits, []);
+      });
+
+      test('with Shift, a press inside the box acts as it does anywhere', async function (assert) {
+        await selectEnds(assert);
+        await drag(SHIFT, [150, 150]);
+        assertSelected(assert, ENDS);
+
+        await drag(SHIFT, [130, 150], [160, 250]);
+        assertSelected(assert, [...ENDS, MIDDLE]);
+        assert.deepEqual(edits, [], 'a marquee, not a move');
+
+        await drag(path(1), SHIFT, [150, 200]);
+        assertSelected(assert, ENDS);
+      });
+
+      test('a drag from outside the box is still a marquee', async function (assert) {
+        await selectEnds(assert);
+        const p = await press([50, 180]);
+        await p.move(150, 220);
+        assert.dom(MARQUEE).exists();
+        await p.up();
+
+        assertSelected(assert, [MIDDLE]);
+        assert.deepEqual(edits, []);
+      });
+
+      test('Escape puts a drag from inside the box back, keeping the selection', async function (assert) {
+        await selectEnds(assert);
+        const p = await press([150, 150]);
+        await p.move(180, 190);
+        await pressShortcut('Escape', {}, canvas());
+        await p.up();
+
+        assertSelected(assert, ENDS);
+        assert.deepEqual(pathData(), [ENDS[0], MIDDLE, ENDS[1]]);
+        assert.deepEqual(edits, []);
+      });
+
+      test('the cursor is a pointer inside the box, and through a drag from there', async function (assert) {
+        await selectEnds(assert);
+        await hover([150, 150]);
+        assert.strictEqual(cursorOver(), 'pointer');
+        assert.strictEqual(cursorOver(drawing()), 'pointer');
+        await hover([400, 150]);
+        assert.strictEqual(cursorOver(), 'default', 'outside');
+        await hover([200, 300]);
+        assert.true(cursorOver().startsWith('url('), 'on a handle');
+
+        const p = await press([150, 150]);
+        assert.strictEqual(cursorOver(), 'pointer', 'pressed');
+        await p.move(400, 150);
+        assert.strictEqual(cursorOver(), 'pointer', 'dragged');
+        await p.up();
+        assert.strictEqual(cursorOver(), 'pointer', 'lifted, still inside');
+      });
+
+      test('the cursor goes as the selection does', async function (assert) {
+        await selectEnds(assert);
+        await drag([150, 150]);
+        assert.strictEqual(cursorOver(), 'default', 'a click deselected');
+
+        await selectAgain();
+        await pressShortcut('Escape', {}, canvas());
+        assert.strictEqual(cursorOver(), 'default', 'Escape deselected');
+
+        await selectAgain();
+        await click('[aria-label="Direct selection"]');
+        assert.strictEqual(cursorOver(), 'default', 'direct selection');
+
+        await click('[aria-label="Select"]');
+        await hover([150, 150]);
+        assert.strictEqual(cursorOver(), 'pointer');
+        await click('[aria-label="Marker"]');
+        assert.strictEqual(cursorOver(), 'crosshair', 'the marker');
+
+        /**
+         * Selects the ends again, and hovers inside their box.
+         */
+        async function selectAgain(): Promise<void> {
+          await clickPath(0, 150, 100);
+          await drag(path(2), SHIFT, [150, 300]);
+          await hover([150, 150]);
+          assert.strictEqual(cursorOver(), 'pointer');
+        }
       });
     });
 

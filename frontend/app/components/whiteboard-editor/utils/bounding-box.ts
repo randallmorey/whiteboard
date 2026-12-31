@@ -173,6 +173,20 @@ export function cursorAngle(
 }
 
 /**
+ * @param box - the box
+ * @param point - in drawing coordinates
+ * @returns whether it's within the box's outline, turned as the box is
+ */
+export function boxContains(box: OrientedBox, point: Point): boolean {
+  const { center, width, height, angle } = box;
+  const local = applyMatrix(rotationAbout(center, -angle), point);
+  return (
+    Math.abs(local.x - center.x) <= width / 2 &&
+    Math.abs(local.y - center.y) <= height / 2
+  );
+}
+
+/**
  * Measured in screen px along the box's own axes, so it's the same at any
  * zoom or turn.  The rotate band is outside the box only.  A handle beats
  * a band, so a small box's handles stay grabbable; otherwise the nearest

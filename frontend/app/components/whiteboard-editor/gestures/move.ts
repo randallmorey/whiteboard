@@ -44,6 +44,11 @@ export default class MoveGesture extends TransformGesture {
   private readonly copy: boolean;
 
   /**
+   * See the constructor.
+   */
+  private readonly onClick?: () => void;
+
+  /**
    * Once the copies are made, the paths they copy, which stay put.
    */
   private originals?: SVGPathElement[];
@@ -53,17 +58,21 @@ export default class MoveGesture extends TransformGesture {
    * @param event - the `pointerdown`
    * @param items - what it moves
    * @param copy - whether it moves copies instead
+   * @param onClick - what the press does if it ends without becoming
+   *                  a drag, if anything
    */
   constructor(
     parts: GestureParts,
     event: PointerEvent,
     items: TransformItem[],
     copy: boolean,
+    onClick?: () => void,
   ) {
     super(parts, event, items);
     this.inverse = parts.drawing.screen().inverse();
     this.origin = toDrawing(event, this.inverse);
     this.copy = copy;
+    this.onClick = onClick;
   }
 
   /**
@@ -134,10 +143,12 @@ export default class MoveGesture extends TransformGesture {
   }
 
   /**
-   * As any transform's, but for copies (see `endCopies`).
+   * As any transform's, but for copies (see `endCopies`), or a click with
+   * something to do.
    */
   override end(): void {
-    if (this.originals) this.endCopies(this.originals);
+    if (this.onClick && !this.press.dragging) this.onClick();
+    else if (this.originals) this.endCopies(this.originals);
     else super.end();
   }
 

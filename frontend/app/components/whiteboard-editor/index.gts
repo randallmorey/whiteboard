@@ -206,11 +206,13 @@ interface Signature {
  * and undo over one writes the earlier values back, as the API
  * is last-write-wins.
  *
- * The bounding box (see `box`) scales from the opposite corner by its handles,
- * freely with Shift, mirroring past it, and rotates from just outside
- * a corner, in 45° steps with Shift.  The box turns with its paths until
- * the selection changes, and its angle is never saved.  Both rewrite path
- * data (see `mapNodes`), leaving stroke widths alone.
+ * Dragging anywhere inside the bounding box (see `box`) moves the selection,
+ * even from empty canvas or another path, but a click there does what it does
+ * anywhere (see `pressSelect`).  The box scales from the opposite corner by
+ * its handles, freely with Shift, mirroring past it, and rotates from just
+ * outside a corner, in 45° steps with Shift.  The box turns with its paths
+ * until the selection changes, and its angle is never saved.  Both rewrite
+ * path data (see `mapNodes`), leaving stroke widths alone.
  *
  * Arrows stick to what they point from and to:  an arrow (see `arrowParts`)
  * whose end's ink is close to a path's follows it as it's moved, scaled,
@@ -726,7 +728,7 @@ export default class WhiteboardEditor
     canvas.focus({ preventScroll: true });
     return selection.isDirect
       ? pressDirect(parts, event)
-      : pressSelect(parts, event, cursor.turn);
+      : pressSelect(parts, event, cursor);
   }
 
   /**

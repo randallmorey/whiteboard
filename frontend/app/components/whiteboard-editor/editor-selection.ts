@@ -1,6 +1,7 @@
 import { assert } from '@ember/debug';
 import { cached, tracked } from '@glimmer/tracking';
 import {
+  boxContains,
   hitBox,
   isSmallBox,
   orientedBounds,
@@ -17,6 +18,7 @@ import { pathBounds } from 'whiteboard-frontend/components/whiteboard-editor/uti
 import {
   toDrawing,
   type Hover,
+  type ScreenPoint,
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/pointer';
 import {
   reselect,
@@ -335,6 +337,18 @@ export default class EditorSelection {
       toDrawing({ clientX, clientY }, matrix.inverse()),
       pxPerUnit,
     );
+  }
+
+  /**
+   * Handles aside, which win (see `boxHitAt`).
+   *
+   * @param at - the pointer
+   * @returns whether it's inside the bounding box, if there's one,
+   *          where a drag moves the selection
+   */
+  isInBox(at: ScreenPoint): boolean {
+    const { box } = this;
+    return box !== null && boxContains(box, this.drawing.pointAt(at));
   }
 
   /**

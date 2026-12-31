@@ -28,7 +28,7 @@ export default class CanvasCursor {
   private readonly drawing: LiveDrawing;
 
   /**
-   * The chosen tool, and the bounding box, whose handles have cursors.
+   * The chosen tool, and the bounding box, which has cursors of its own.
    */
   private readonly selection: EditorSelection;
 
@@ -44,16 +44,16 @@ export default class CanvasCursor {
   @tracked spaceHeld = false;
 
   /**
-   * Kept only while there's a bounding box, as only its handles
-   * change the cursor.
+   * Kept only while there's a bounding box, as only its handles and its
+   * inside change the cursor.
    */
   @tracked private hover: Hover | null = null;
 
   /**
-   * Held for the whole scale or rotate, wherever the pointer goes, turning as
-   * the corner does.
+   * A CSS cursor, held for the whole move, scale or rotate,
+   * wherever the pointer goes, the last two's turning as the corner does.
    */
-  @tracked private held: CornerCursor | null = null;
+  @tracked private held: string | null = null;
 
   /**
    * Where the eraser's outline would show, while the pointer is over
@@ -81,21 +81,21 @@ export default class CanvasCursor {
 
   /**
    * Mid-drag, the drag's own cursor wherever the pointer goes;
-   * otherwise the cursor for what a press at the hover would do.  None while
+   * otherwise the cursor for what a press at the hover would do:  a handle's,
+   * else inside the box, a pointer, as a drag there moves it.  None while
    * panning, or while Space is held, as a press would pan.
    *
    * @returns a CSS cursor, or `undefined` for the tool's usual one
    */
   get boxCursor(): string | undefined {
     if (this.isPanning || this.spaceHeld) return undefined;
-    let active = this.held;
+    if (this.held) return this.held;
     const { hover, selection } = this;
     const { box } = selection;
-    if (!active && box && hover) {
-      const hit = selection.boxHitAt(hover);
-      if (hit) active = { kind: hit.kind, angle: cursorAngle(box, hit.corner) };
-    }
-    return active ? transformCursor(active.kind, active.angle) : undefined;
+    if (!box || !hover) return undefined;
+    const hit = selection.boxHitAt(hover);
+    if (hit) return transformCursor(hit.kind, cursorAngle(box, hit.corner));
+    return selection.isInBox(hover) ? 'pointer' : undefined;
   }
 
   /**
@@ -109,7 +109,7 @@ export default class CanvasCursor {
     if (tool === 'marker') return 'cursor-crosshair';
     // Its outline (see `eraserOutline`) is the cursor.
     if (tool === 'eraser') return 'cursor-none';
-    // A transform cursor is set on the canvas (see `boxCursor`), and must win
+    // The box's cursor is set on the canvas (see `boxCursor`), and must win
     // over paths too.
     return this.boxCursor
       ? '[&_*]:cursor-[inherit]'
@@ -176,18 +176,25 @@ export default class CanvasCursor {
   }
 
   /**
-   * A drag starts, whose own cursor shows until it ends (see `turn`),
-   * not the hover's.
+   * A drag starts, whose own cursor shows until it ends (see `grab`
+   * and `turn`), not the hover's.
    */
   startDrag(): void {
     this.hover = null;
   }
 
   /**
+   * A move of the selection starts, which keeps the pointer it's hovered with.
+   */
+  grab(): void {
+    this.held = 'pointer';
+  }
+
+  /**
    * @param cursor - the scale or rotate's, as its corner turns
    */
   turn = (cursor: CornerCursor): void => {
-    this.held = cursor;
+    this.held = transformCursor(cursor.kind, cursor.angle);
   };
 
   /**

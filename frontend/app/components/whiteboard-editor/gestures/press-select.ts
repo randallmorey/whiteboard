@@ -11,6 +11,7 @@ import {
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/bounding-box';
 import { selectPath } from 'whiteboard-frontend/components/whiteboard-editor/utils/selected-path';
 import { transformItems } from 'whiteboard-frontend/components/whiteboard-editor/utils/transform';
+import type CanvasCursor from 'whiteboard-frontend/components/whiteboard-editor/canvas-cursor';
 import type {
   Gesture,
   GestureParts,
@@ -20,23 +21,35 @@ import type { CornerCursor } from 'whiteboard-frontend/components/whiteboard-edi
 /**
  * The select tool's press.  In order:  the box's handles and rotate zones
  * (see `boxHitAt`), even over a path, as they're only there to be pressed;
- * then a path; then empty canvas, which starts a marquee.
+ * then a selected path; then the inside of the box, where a drag moves
+ * the selection (see `grabInside`); then another path; then empty canvas,
+ * which starts a marquee.  With Shift, which builds on the selection,
+ * the inside of the box is like anywhere else.
  *
  * @param parts - what gestures work with
  * @param event - the `pointerdown`
- * @param onTurn - turns the cursor of a scale or rotate, from the press on
+ * @param cursor - shows the cursor of a move, scale or rotate,
+ *                 from the press on
  * @returns the gesture it starts, if any
  */
 export function pressSelect(
   parts: GestureParts,
   event: PointerEvent,
-  onTurn: (cursor: CornerCursor) => void,
+  cursor: Pick<CanvasCursor, 'grab' | 'turn'>,
 ): Gesture | undefined {
   const { selection } = parts;
   const hit = selection.boxHitAt(event);
-  if (hit) return grabBox(parts, event, hit, onTurn);
+  if (hit) return grabBox(parts, event, hit, cursor.turn);
   const path = selection.pathAt(event);
-  return path ? grabPath(parts, event, path) : new MarqueeGesture(parts, event);
+  const selected = selection.current.some((other) => other.path === path);
+  if (!event.shiftKey && !selected && selection.isInBox(event)) {
+    cursor.grab();
+    return grabInside(parts, event, path);
+  }
+  if (!path) return new MarqueeGesture(parts, event);
+  const move = grabPath(parts, event, path);
+  if (move) cursor.grab();
+  return move;
 }
 
 /**
@@ -60,6 +73,32 @@ function grabBox(
   return kind === 'scale'
     ? new ScaleGesture(parts, event, pressed)
     : new RotateGesture(parts, event, pressed);
+}
+
+/**
+ * Pressing inside the box, but not on a selected path, drags the whole
+ * selection, leaving the style shown.  Only a click acts on what's under it,
+ * once it's lifted, as a drag may yet start:  another path is selected alone,
+ * with the rest of its item (see `wholeItems`), and empty canvas deselects.
+ *
+ * @param parts - what gestures work with
+ * @param event - the `pointerdown`
+ * @param path - the unselected path under it, if any
+ * @returns the move it starts
+ */
+function grabInside(
+  parts: GestureParts,
+  event: PointerEvent,
+  path: SVGPathElement | undefined,
+): Gesture {
+  const { selection, style } = parts;
+  const items = transformItems(selection.current);
+  return new MoveGesture(parts, event, items, event.altKey, () => {
+    selection.current = path
+      ? selection.wholeItems([path]).map(selectPath)
+      : [];
+    style.showStyleOf(selection.current);
+  });
 }
 
 /**

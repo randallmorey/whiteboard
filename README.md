@@ -38,7 +38,8 @@ view, edit and delete it.
 - Your tool, color and stroke width are remembered in your browser, so they're
   as you left them after a reload, or on another board.
 - Select strokes, by clicking or by dragging a box, then move, scale, rotate or delete
-  them, or change their color or width.
+  them, or change their color or width. Drag anywhere inside the selection's
+  box to move it.
 - Reshape a stroke with the direct selection tool: select its points, by
   clicking or by dragging a box, then drag, nudge or delete them. With one
   point selected, drag its handles to change its curve. An arrow's head stays
