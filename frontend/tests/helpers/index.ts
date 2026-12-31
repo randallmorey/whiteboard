@@ -5,6 +5,7 @@ import {
   type SetupTestOptions,
 } from 'ember-qunit';
 import { TOOLBAR_KEY } from 'whiteboard-frontend/components/whiteboard-editor/utils/toolbar-choices';
+import { VIEW_KEY_PREFIX } from 'whiteboard-frontend/components/whiteboard-editor/utils/view-settings';
 import { setupChanges } from 'whiteboard-frontend/tests/helpers/changes';
 
 // This file exists to provide wrappers around ember-qunit's
@@ -12,17 +13,28 @@ import { setupChanges } from 'whiteboard-frontend/tests/helpers/changes';
 // needed per test type.
 
 /**
- * Forgets the toolbar's choices, which the editor keeps in storage, so each
- * test starts with the defaults, and leaves none behind.
+ * Forgets every whiteboard's view, which the editor keeps in storage.
+ */
+function forgetViews() {
+  for (const key of Object.keys(window.localStorage)) {
+    if (key.startsWith(VIEW_KEY_PREFIX)) window.localStorage.removeItem(key);
+  }
+}
+
+/**
+ * Forgets the toolbar's choices and the whiteboards' views, which the editor
+ * keeps in storage, so each test starts with the defaults, and leaves
+ * none behind.
  *
  * @param hooks - the QUnit module's hooks
  */
-function setupToolbarChoices(hooks: NestedHooks) {
+function setupEditorStorage(hooks: NestedHooks) {
   /**
    * Forgets them.
    */
   const forget = () => {
     window.localStorage.removeItem(TOOLBAR_KEY);
+    forgetViews();
   };
   hooks.beforeEach(forget);
   hooks.afterEach(forget);
@@ -42,7 +54,7 @@ function setupApplicationTest(hooks: NestedHooks, options?: SetupTestOptions) {
   // a server for.
   setupChanges(hooks);
 
-  setupToolbarChoices(hooks);
+  setupEditorStorage(hooks);
 
   // Additional setup for application tests can be done here.
   //
@@ -70,7 +82,7 @@ function setupApplicationTest(hooks: NestedHooks, options?: SetupTestOptions) {
 function setupRenderingTest(hooks: NestedHooks, options?: SetupTestOptions) {
   upstreamSetupRenderingTest(hooks, options);
 
-  setupToolbarChoices(hooks);
+  setupEditorStorage(hooks);
 
   // Additional setup for rendering tests can be done here.
 }
@@ -129,6 +141,7 @@ function replaceProperty(
 }
 
 export {
+  forgetViews,
   present,
   replaceProperty,
   setupApplicationTest,

@@ -317,6 +317,7 @@ export default class WhiteboardPage extends Component<Signature> {
       {{pageTitle @loaded.whiteboard.slug}}
       <WhiteboardEditor
         class="h-full"
+        @boardSlug={{@loaded.whiteboard.slug}}
         @paths={{this.paths}}
         @onCreate={{this.onCreate}}
         @onUpdate={{this.onUpdate}}

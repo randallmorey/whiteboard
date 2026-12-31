@@ -17,9 +17,9 @@ export interface ViewBox {
 }
 
 /**
- * The area every whiteboard shows as it opens.  Panning moves it and zooming
- * sizes it, but no view is stored, so every board opens on the same area,
- * and its paths where they were drawn.
+ * The area a whiteboard shows as this browser first opens it.  Panning moves
+ * it and zooming sizes it, and the browser keeps that for its next visit
+ * (see `saveView`), but the API doesn't, so everyone starts on the same area.
  */
 export const DEFAULT_VIEW_BOX: Readonly<ViewBox> = {
   x: 0,

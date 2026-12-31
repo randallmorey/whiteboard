@@ -1064,6 +1064,16 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
     assert.strictEqual(path(0).getAttribute('stroke-width'), '16');
   });
 
+  test('without a board slug, the view is not kept', async function (assert) {
+    await setup([], 'Pan');
+    await drag([600, 350], [800, 450]);
+    assert.dom(DRAWING).hasAttribute('viewBox', '-200 -100 1600 900');
+    await clearRender();
+
+    await setup();
+    assert.dom(DRAWING).hasAttribute('viewBox', '0 0 1600 900');
+  });
+
   test('what selecting a path shows in the toolbar is kept too', async function (assert) {
     await setup(TWO_PATHS);
     await pressShortcut('a', MOD);

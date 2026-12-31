@@ -37,6 +37,7 @@ import {
   press,
   separateHead,
   SHIFT,
+  wheel,
   withHead,
 } from 'whiteboard-frontend/tests/helpers/drawing';
 import {
@@ -53,6 +54,7 @@ import {
   type ClientMessage,
 } from 'whiteboard-frontend/utils/presence';
 import { CLIENT_ID } from 'whiteboard-frontend/utils/client-id';
+import { VIEW_KEY_PREFIX } from 'whiteboard-frontend/components/whiteboard-editor/utils/view-settings';
 import { IS_APPLE } from 'whiteboard-frontend/components/whiteboard-editor/utils/shortcuts';
 import type { StoredPath } from 'whiteboard-frontend/services/api';
 import type PathQueueService from 'whiteboard-frontend/services/path-queue';
@@ -369,6 +371,50 @@ module('Acceptance | whiteboard', function (hooks) {
         (stub().requests.at(-1)?.body as StoredPath).whiteboardId,
         'other-id',
       );
+    });
+
+    test('each whiteboard opens on the view it was left on', async function (assert) {
+      /**
+       * @returns the area shown
+       */
+      const view = () => find('svg[data-drawing]')?.getAttribute('viewBox');
+      stub().respond((request) =>
+        request.call === 'GET /api/whiteboards/other'
+          ? { status: 200, json: { id: 'other-id', slug: 'other' } }
+          : request.call === 'GET /api/whiteboards/other/paths'
+            ? { status: 200, json: [] }
+            : answer(request),
+      );
+      await visit('/team-planning');
+      assert.strictEqual(view(), '0 0 1600 900');
+      await click('[aria-label="Pan"]');
+      await drag([600, 350], [800, 450]);
+      await wheel([400, 300], { deltaY: -100 });
+      const left = present(view(), 'the view');
+      const [x, , width] = left.split(' ').map(Number);
+      assert.notStrictEqual(x, 0, 'panned');
+      assert.true((width ?? 0) < 1600, 'zoomed in');
+      assert.notStrictEqual(
+        window.localStorage.getItem(`${VIEW_KEY_PREFIX}team-planning`),
+        null,
+        'kept by its slug',
+      );
+
+      await visit('/other');
+      assert.strictEqual(view(), '0 0 1600 900', 'another has its own');
+      await wheel([400, 300], { deltaY: 100 });
+      const otherLeft = view();
+      assert.notStrictEqual(otherLeft, '0 0 1600 900', 'zoomed out');
+
+      await visit('/team-planning');
+      const reopened = present(view(), 'the view').split(' ').map(Number);
+      left.split(' ').forEach((value, index) => {
+        // The zoom is kept, not the size, so it may be a float error off.
+        assert.true(
+          Math.abs((reopened[index] ?? NaN) - Number(value)) < 1e-6,
+          `${reopened[index]} is ${value}`,
+        );
+      });
     });
   });
 

@@ -30,8 +30,9 @@ view, edit and delete it.
 - Zoom with the scroll wheel or a trackpad pinch, about the pointer, or pinch
   with two fingers on a touch screen, which zooms and pans at once. Zoom goes
   from 10% to 1000%, with any tool, but not in the middle of a drag.
-  Panning and zooming only change your own view, so others don't see them,
-  and they aren't saved.
+  Panning and zooming only change your own view, so others don't see them.
+  Your browser remembers the view of each board separately, so a board opens
+  where you left it.
 - Switch tools from the keyboard: V selects, A selects points, H pans, M draws
   and E erases.
 - Your tool, color and stroke width are remembered in your browser, so they're

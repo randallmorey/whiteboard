@@ -50,6 +50,10 @@ interface Pinch {
  */
 export interface ViewportOptions {
   /**
+   * The area to show first.
+   */
+  view: ViewBox;
+  /**
    * What it shows.
    */
   drawing: LiveDrawing;
@@ -83,7 +87,7 @@ export default class Viewport {
    * The area shown, in drawing units.  Panning moves it and zooming sizes it,
    * keeping its proportions, and the overlay follows to stay aligned.
    */
-  @tracked viewBox: ViewBox = { ...DEFAULT_VIEW_BOX };
+  @tracked viewBox: ViewBox;
 
   /**
    * How wide the view shows on screen, in px (see `measure`):  only resizing
@@ -101,6 +105,7 @@ export default class Viewport {
    */
   constructor(options: ViewportOptions) {
     this.options = options;
+    this.viewBox = options.view;
   }
 
   /**

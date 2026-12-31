@@ -38,6 +38,10 @@ import {
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/export';
 import { pathOf } from 'whiteboard-frontend/components/whiteboard-editor/utils/path-elements';
 import {
+  loadView,
+  saveView,
+} from 'whiteboard-frontend/components/whiteboard-editor/utils/view-settings';
+import {
   loadChoices,
   saveChoices,
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/toolbar-choices';
@@ -52,10 +56,12 @@ import {
 import type { EditorReports } from 'whiteboard-frontend/components/whiteboard-editor/reports';
 import type { Tool } from 'whiteboard-frontend/components/whiteboard-editor/utils/tools';
 import type DownloadsService from 'whiteboard-frontend/services/downloads';
-import type {
-  Path,
-  StrokeColor,
-  StrokeWidth,
+import {
+  DEFAULT_VIEW_BOX,
+  type Path,
+  type StrokeColor,
+  type StrokeWidth,
+  type ViewBox,
 } from 'whiteboard-frontend/utils/drawing';
 import type {
   EditPreview,
@@ -83,6 +89,12 @@ interface Signature {
      * the whiteboard afresh; edits needn't be passed back.
      */
     paths: readonly Path[];
+    /**
+     * The whiteboard's slug, which this browser's view of it is kept under
+     * (see `saveView`).  Another whiteboard needs another editor.  Without it,
+     * the view isn't kept.
+     */
+    boardSlug?: string;
     /**
      * Called as a drag starts, and once it has ended and its edits have been
      * reported:  passing other `@paths` during one would drop it.
@@ -140,7 +152,9 @@ interface Signature {
  *
  * Panning and zooming only change the view (see `viewBox`), so neither is
  * an edit:  they're never reported, undo leaves them be, and the view stays
- * as other `@paths` are drawn, as they're the same whiteboard.
+ * as other `@paths` are drawn, as they're the same whiteboard.  The view is
+ * kept in this browser for each whiteboard (see `keepView`), so it opens as
+ * it was left.
  *
  * Shift extends the selection on every platform, as in most drawing apps:
  * Shift-click toggles, and a Shift-marquee adds.  Mod-a selects every path
@@ -287,6 +301,10 @@ export default class WhiteboardEditor
    * The area shown.
    */
   readonly viewport = new Viewport({
+    view:
+      this.args.boardSlug === undefined
+        ? DEFAULT_VIEW_BOX
+        : loadView(this.args.boardSlug),
     drawing: this.drawing,
     /**
      * @returns whether a pointer is dragging
@@ -405,6 +423,18 @@ export default class WhiteboardEditor
       [tool, color, size]: [Tool, StrokeColor, StrokeWidth],
     ) => {
       saveChoices({ tool, color, size });
+    },
+  );
+
+  /**
+   * Keeps the view for the next visit to this whiteboard, as it changes.
+   */
+  keepView = modifier(
+    (
+      _element: HTMLElement,
+      [boardSlug, view]: [string | undefined, ViewBox],
+    ) => {
+      if (boardSlug !== undefined) saveView(boardSlug, view);
     },
   );
 
@@ -780,6 +810,7 @@ export default class WhiteboardEditor
       {{this.keys.toolKeys}}
       {{this.clipboard.events}}
       {{this.keepChoices this.selection.tool this.style.color this.style.size}}
+      {{this.keepView @boardSlug this.viewport.viewBox}}
     >
       <Toolbar
         @tool={{this.selection.tool}}
