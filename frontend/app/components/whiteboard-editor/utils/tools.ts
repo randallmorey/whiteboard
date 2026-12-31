@@ -68,6 +68,16 @@ export const TOOLS: ToolButton[] = [
 ];
 
 /**
+ * For values from outside the app, such as storage.
+ *
+ * @param value - anything
+ * @returns whether it's a tool from `TOOLS`
+ */
+export function isTool(value: unknown): value is Tool {
+  return TOOLS.some(({ id }) => id === value);
+}
+
+/**
  * @param tool - a toolbar button's
  * @returns its tooltip, with its key, e.g. `Marker (M)`
  */

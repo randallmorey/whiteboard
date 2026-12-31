@@ -5,6 +5,10 @@ import {
   type StrokeColor,
   type StrokeWidth,
 } from 'whiteboard-frontend/utils/drawing';
+import {
+  DEFAULT_CHOICES,
+  type ToolbarChoices,
+} from 'whiteboard-frontend/components/whiteboard-editor/utils/toolbar-choices';
 import type { Selection } from 'whiteboard-frontend/components/whiteboard-editor/utils/selected-path';
 
 /**
@@ -14,12 +18,22 @@ export default class StrokeStyle {
   /**
    * The next stroke's color class.
    */
-  @tracked color: StrokeColor = COLORS[0].stroke;
+  @tracked color: StrokeColor;
 
   /**
    * The next stroke's width, in drawing units.
    */
-  @tracked size: StrokeWidth = SIZES[1].width;
+  @tracked size: StrokeWidth;
+
+  /**
+   * @param initial - the style to start with
+   */
+  constructor(
+    initial: Pick<ToolbarChoices, 'color' | 'size'> = DEFAULT_CHOICES,
+  ) {
+    this.color = initial.color;
+    this.size = initial.size;
+  }
 
   /**
    * Shows the paths' shared color and size in the selects, so picking another

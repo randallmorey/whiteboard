@@ -34,6 +34,8 @@ view, edit and delete it.
   and they aren't saved.
 - Switch tools from the keyboard: V selects, A selects points, H pans, M draws
   and E erases.
+- Your tool, color and stroke width are remembered in your browser, so they're
+  as you left them after a reload, or on another board.
 - Select strokes, by clicking or by dragging a box, then move, scale, rotate or delete
   them, or change their color or width.
 - Reshape a stroke with the direct selection tool: select its points, by

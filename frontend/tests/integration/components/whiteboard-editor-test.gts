@@ -1,5 +1,6 @@
 import { module, test } from 'qunit';
 import {
+  clearRender,
   click,
   find,
   findAll,
@@ -1040,6 +1041,45 @@ module('Integration | Component | whiteboard-editor', function (hooks) {
     assert
       .dom('[aria-label="Size"] selectedcontent .size-3')
       .exists('the size select shows the Medium dot');
+  });
+
+  test('the tool, color and size are kept for the next editor', async function (assert) {
+    await setup([], 'Eraser');
+    await select('[aria-label="Color"]', 'text-danger-500');
+    await select('[aria-label="Size"]', '16');
+    await clearRender();
+
+    await setup();
+    assert.dom('[aria-label="Eraser"]').hasAria('pressed', 'true');
+    assert.dom('[aria-label="Marker"]').hasAria('pressed', 'false');
+    assert.dom('[aria-label="Color"]').hasValue('text-danger-500');
+    assert
+      .dom('[aria-label="Color"] selectedcontent .bg-danger-500')
+      .exists('the color select shows the kept swatch');
+    assert.dom('[aria-label="Size"]').hasValue('16');
+
+    await click('[aria-label="Marker"]');
+    await drag([10, 10]);
+    assert.strictEqual(path(0).getAttribute('class'), 'text-danger-500');
+    assert.strictEqual(path(0).getAttribute('stroke-width'), '16');
+  });
+
+  test('what selecting a path shows in the toolbar is kept too', async function (assert) {
+    await setup(TWO_PATHS);
+    await pressShortcut('a', MOD);
+    const kept = ['Color', 'Size'].map(
+      (label) => (find(`[aria-label="${label}"]`) as HTMLSelectElement).value,
+    );
+    await clearRender();
+
+    await setup();
+    assert.dom('[aria-label="Select"]').hasAria('pressed', 'true');
+    assert.deepEqual(
+      ['Color', 'Size'].map(
+        (label) => (find(`[aria-label="${label}"]`) as HTMLSelectElement).value,
+      ),
+      kept,
+    );
   });
 
   test("the selects show a selected path's style", async function (assert) {

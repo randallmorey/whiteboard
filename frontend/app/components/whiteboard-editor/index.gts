@@ -37,6 +37,10 @@ import {
   type ExportFormat,
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/export';
 import { pathOf } from 'whiteboard-frontend/components/whiteboard-editor/utils/path-elements';
+import {
+  loadChoices,
+  saveChoices,
+} from 'whiteboard-frontend/components/whiteboard-editor/utils/toolbar-choices';
 import type { Hover } from 'whiteboard-frontend/components/whiteboard-editor/utils/pointer';
 import { nudgeOf } from 'whiteboard-frontend/components/whiteboard-editor/utils/shortcuts';
 import pointerDrag from 'whiteboard-frontend/modifiers/pointer-drag';
@@ -256,14 +260,23 @@ export default class WhiteboardEditor
   readonly drawing = new LiveDrawing();
 
   /**
+   * What was chosen in the toolbar when this browser last showed one.
+   */
+  private readonly choices = loadChoices();
+
+  /**
    * The next stroke's color and size.
    */
-  readonly style = new StrokeStyle();
+  readonly style = new StrokeStyle(this.choices);
 
   /**
    * The chosen tool, and what's selected.
    */
-  readonly selection = new EditorSelection(this.drawing, this.style);
+  readonly selection = new EditorSelection(
+    this.drawing,
+    this.style,
+    this.choices.tool,
+  );
 
   /**
    * The pointer's cursor over the canvas.
@@ -381,6 +394,19 @@ export default class WhiteboardEditor
     this.drawing.replace(paths);
     this.remoteEdits.render();
   });
+
+  /**
+   * Keeps what the toolbar shows for the next visit, as it changes,
+   * however it does:  selecting paths changes it too, as does pasting them.
+   */
+  keepChoices = modifier(
+    (
+      _element: HTMLElement,
+      [tool, color, size]: [Tool, StrokeColor, StrokeWidth],
+    ) => {
+      saveChoices({ tool, color, size });
+    },
+  );
 
   /**
    * Hands the parent a `RemotePaths` once the drawing is there.
@@ -753,6 +779,7 @@ export default class WhiteboardEditor
       {{this.keys.historyKeys}}
       {{this.keys.toolKeys}}
       {{this.clipboard.events}}
+      {{this.keepChoices this.selection.tool this.style.color this.style.size}}
     >
       <Toolbar
         @tool={{this.selection.tool}}

@@ -24,6 +24,7 @@ import {
   type Selection,
 } from 'whiteboard-frontend/components/whiteboard-editor/utils/selected-path';
 import { samePaths } from 'whiteboard-frontend/components/whiteboard-editor/utils/selection';
+import { DEFAULT_CHOICES } from 'whiteboard-frontend/components/whiteboard-editor/utils/toolbar-choices';
 import {
   rotationAbout,
   unionRects,
@@ -48,7 +49,7 @@ export default class EditorSelection {
   /**
    * The toolbar's chosen tool.
    */
-  @tracked tool: Tool = 'marker';
+  @tracked tool: Tool;
 
   /**
    * Backs `current`.
@@ -87,10 +88,16 @@ export default class EditorSelection {
   /**
    * @param drawing - what it's of
    * @param style - shows the selection's style
+   * @param tool - the tool to start with
    */
-  constructor(drawing: LiveDrawing, style: StrokeStyle) {
+  constructor(
+    drawing: LiveDrawing,
+    style: StrokeStyle,
+    tool: Tool = DEFAULT_CHOICES.tool,
+  ) {
     this.drawing = drawing;
     this.style = style;
+    this.tool = tool;
   }
 
   /**

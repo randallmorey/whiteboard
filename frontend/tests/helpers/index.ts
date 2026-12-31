@@ -4,11 +4,29 @@ import {
   setupTest as upstreamSetupTest,
   type SetupTestOptions,
 } from 'ember-qunit';
+import { TOOLBAR_KEY } from 'whiteboard-frontend/components/whiteboard-editor/utils/toolbar-choices';
 import { setupChanges } from 'whiteboard-frontend/tests/helpers/changes';
 
 // This file exists to provide wrappers around ember-qunit's
 // test setup functions. This way, you can easily extend the setup that is
 // needed per test type.
+
+/**
+ * Forgets the toolbar's choices, which the editor keeps in storage, so each
+ * test starts with the defaults, and leaves none behind.
+ *
+ * @param hooks - the QUnit module's hooks
+ */
+function setupToolbarChoices(hooks: NestedHooks) {
+  /**
+   * Forgets them.
+   */
+  const forget = () => {
+    window.localStorage.removeItem(TOOLBAR_KEY);
+  };
+  hooks.beforeEach(forget);
+  hooks.afterEach(forget);
+}
 
 /**
  * Wraps ember-qunit's `setupApplicationTest` with this app's
@@ -23,6 +41,8 @@ function setupApplicationTest(hooks: NestedHooks, options?: SetupTestOptions) {
   // Every whiteboard connects to its live changes, which no test has
   // a server for.
   setupChanges(hooks);
+
+  setupToolbarChoices(hooks);
 
   // Additional setup for application tests can be done here.
   //
@@ -49,6 +69,8 @@ function setupApplicationTest(hooks: NestedHooks, options?: SetupTestOptions) {
  */
 function setupRenderingTest(hooks: NestedHooks, options?: SetupTestOptions) {
   upstreamSetupRenderingTest(hooks, options);
+
+  setupToolbarChoices(hooks);
 
   // Additional setup for rendering tests can be done here.
 }
